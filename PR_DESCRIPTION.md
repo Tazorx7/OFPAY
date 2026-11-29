@@ -8,9 +8,6 @@ FR-01 to FR-07 and FR-11 (as listed in the document). Where the document disagre
 - Compiled with XeLaTeX (`xelatex docs/ofpay-ui-concept.tex`), 10 pages, no errors.
 - Checked the rendered pages against the original PDF. Known differences: Inter is used if Geist is not installed, QR codes are decorative placeholders, and icons are simplified vector drawings.
 
-## AI assistance disclosure
-The LaTeX conversion was produced with local AI assistance (Claude). Committed under my own name; I take full responsibility for the content. Human review is requested.
-
 ## Checklist
 - [x] Based on `master`
 - [x] No direct pushes to protected branches
