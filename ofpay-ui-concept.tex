@@ -1,0 +1,591 @@
+% OFPAY: UI/UX concept -- compile with XeLaTeX (or LuaLaTeX):
+%   xelatex ofpay-ui-concept.tex   (run twice is not required)
+% Fonts: uses Geist if installed, otherwise falls back to Inter, then DejaVu Sans.
+\documentclass[10pt]{article}
+\usepackage[a4paper,landscape,margin=1.4cm]{geometry}
+\usepackage{fontspec}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usepackage[most]{tcolorbox}
+\usepackage{tabularx,array,booktabs}
+\usepackage{enumitem}
+\usepackage[hidelinks]{hyperref}
+\usetikzlibrary{arrows.meta,positioning,calc}
+
+% ---------- fonts ----------
+\IfFontExistsTF{Geist}{\setmainfont{Geist}\setsansfont{Geist}}{%
+  \IfFontExistsTF{Inter}{\setmainfont{Inter}\setsansfont{Inter}}{\setmainfont{DejaVu Sans}\setsansfont{DejaVu Sans}}}
+\IfFontExistsTF{Geist Mono}{\setmonofont{Geist Mono}}{\setmonofont{DejaVu Sans Mono}[Scale=MatchLowercase]}
+\newfontfamily\cedifont{DejaVu Sans}
+\newcommand{\cedi}{{\cedifont\char"20B5}}
+\newcommand{\ghs}[1]{GH\cedi\,#1}
+\newcommand{\Ghs}[1]{GH\cedi\,#1}
+
+% ---------- shadcn neutral palette ----------
+\definecolor{bgpage}{HTML}{FAFAFA}
+\definecolor{fg}{HTML}{171717}
+\definecolor{muted}{HTML}{737373}
+\definecolor{mutedbg}{HTML}{F5F5F5}
+\definecolor{border}{HTML}{E5E5E5}
+\definecolor{track}{HTML}{CFCFCF}
+\definecolor{greenfg}{HTML}{166534}\definecolor{greenbg}{HTML}{F0FDF4}\definecolor{greenbd}{HTML}{BBF7D0}
+\definecolor{amberfg}{HTML}{92400E}\definecolor{amberbg}{HTML}{FFFBEB}\definecolor{amberbd}{HTML}{FDE68A}
+\definecolor{redfg}{HTML}{DC2626}\definecolor{redbg}{HTML}{FEF2F2}\definecolor{redbd}{HTML}{FECACA}
+
+\pagecolor{bgpage}
+\color{fg}
+\pagestyle{empty}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0pt}
+\renewcommand{\familydefault}{\sfdefault}
+
+% ---------- text helpers ----------
+\newcommand{\muted}[1]{{\color{muted}#1}}
+\newcommand{\id}[1]{{\ttfamily #1}}
+\newcommand{\pagetitle}[2]{%
+  {\fontsize{20}{24}\selectfont\bfseries #1}\par\vspace{2mm}
+  \begin{minipage}{19cm}\muted{\fontsize{10}{14}\selectfont #2}\end{minipage}\par\vspace{5mm}}
+\newcommand{\clabel}[1]{{\fontsize{8}{10}\selectfont\muted{#1}}\par\vspace{1.5mm}}
+\newcommand{\sect}[1]{{\fontsize{11}{14}\selectfont\bfseries #1}\par\vspace{2mm}}
+
+% ---------- components ----------
+\newcommand{\badge}[2][default]{%
+  \begingroup\fontsize{7}{8}\selectfont
+  \ifnum\pdfstrcmp{#1}{default}=0 \tcbox[on line,boxsep=0pt,left=1.8mm,right=1.8mm,top=0.9mm,bottom=0.9mm,arc=1mm,colback=fg,colframe=fg,boxrule=0.4pt,coltext=white]{\strut #2}\else
+  \ifnum\pdfstrcmp{#1}{secondary}=0 \tcbox[on line,boxsep=0pt,left=1.8mm,right=1.8mm,top=0.9mm,bottom=0.9mm,arc=1mm,colback=mutedbg,colframe=mutedbg,boxrule=0.4pt]{\strut #2}\else
+  \ifnum\pdfstrcmp{#1}{outline}=0 \tcbox[on line,boxsep=0pt,left=1.8mm,right=1.8mm,top=0.9mm,bottom=0.9mm,arc=1mm,colback=white,colframe=border,boxrule=0.4pt]{\strut #2}\else
+  \ifnum\pdfstrcmp{#1}{pending}=0 \tcbox[on line,boxsep=0pt,left=1.8mm,right=1.8mm,top=0.9mm,bottom=0.9mm,arc=1mm,colback=amberbg,colframe=amberbd,boxrule=0.4pt,coltext=amberfg]{\strut #2}\else
+  \ifnum\pdfstrcmp{#1}{confirmed}=0 \tcbox[on line,boxsep=0pt,left=1.8mm,right=1.8mm,top=0.9mm,bottom=0.9mm,arc=1mm,colback=greenbg,colframe=greenbd,boxrule=0.4pt,coltext=greenfg]{\strut #2}\else
+  \tcbox[on line,boxsep=0pt,left=1.8mm,right=1.8mm,top=0.9mm,bottom=0.9mm,arc=1mm,colback=redbg,colframe=redbd,boxrule=0.4pt,coltext=redfg]{\strut #2}%
+  \fi\fi\fi\fi\fi\endgroup}
+
+% inline button (hugs its text)
+\newcommand{\btn}[2][default]{%
+  \begingroup\fontsize{9}{11}\selectfont
+  \ifnum\pdfstrcmp{#1}{default}=0 \tcbox[on line,left=3.5mm,right=3.5mm,top=1.6mm,bottom=1.6mm,arc=1.6mm,colback=fg,colframe=fg,boxrule=0.4pt,coltext=white]{\strut #2}\else
+  \ifnum\pdfstrcmp{#1}{secondary}=0 \tcbox[on line,left=3.5mm,right=3.5mm,top=1.6mm,bottom=1.6mm,arc=1.6mm,colback=mutedbg,colframe=mutedbg,boxrule=0.4pt]{\strut #2}\else
+  \ifnum\pdfstrcmp{#1}{outline}=0 \tcbox[on line,left=3.5mm,right=3.5mm,top=1.6mm,bottom=1.6mm,arc=1.6mm,colback=white,colframe=border,boxrule=0.4pt]{\strut #2}\else
+  \ifnum\pdfstrcmp{#1}{ghost}=0 \tcbox[on line,left=3.5mm,right=3.5mm,top=1.6mm,bottom=1.6mm,arc=1.6mm,colback=bgpage,colframe=bgpage,boxrule=0.4pt]{\strut #2}\else
+  \tcbox[on line,left=3.5mm,right=3.5mm,top=1.6mm,bottom=1.6mm,arc=1.6mm,colback=white,colframe=border,boxrule=0.4pt,coltext=redfg]{\strut #2}%
+  \fi\fi\fi\fi\endgroup}
+
+% full-width button inside phones
+\newcommand{\pbtn}[2][primary]{\par\vspace{1.2mm}%
+  \ifnum\pdfstrcmp{#1}{primary}=0
+  \begin{tcolorbox}[colback=fg,colframe=fg,coltext=white,boxrule=0.3pt,arc=1.2mm,left=0pt,right=0pt,top=1.3mm,bottom=1.3mm,halign=center,boxsep=0pt,nobeforeafter]{\fontsize{6.5}{8}\selectfont\strut #2}\end{tcolorbox}\else
+  \ifnum\pdfstrcmp{#1}{ghost}=0
+  \begin{center}{\fontsize{6.5}{8}\selectfont #2}\end{center}\else
+  \begin{tcolorbox}[colback=white,colframe=border,boxrule=0.5pt,arc=1.2mm,left=0pt,right=0pt,top=1.3mm,bottom=1.3mm,halign=center,boxsep=0pt,nobeforeafter]{\fontsize{6.5}{8}\selectfont\strut #2}\end{tcolorbox}%
+  \fi\fi\par}
+
+% simpler explicit alert macro (avoids arithmetic in font size)
+\newcommand{\alertx}[5][default]{% type, size(pt), icon, title, body
+  \begingroup
+  \ifnum\pdfstrcmp{#1}{ok}=0 \def\ac{greenfg}\def\ab{greenbg}\def\ad{greenbd}\else
+  \ifnum\pdfstrcmp{#1}{bad}=0 \def\ac{redfg}\def\ab{redbg}\def\ad{redbd}\else
+  \def\ac{fg}\def\ab{white}\def\ad{border}\fi\fi
+  \begin{tcolorbox}[colback=\ab,colframe=\ad,boxrule=0.5pt,arc=1.8mm,boxsep=0pt,left=1.8mm,right=1.8mm,top=1.5mm,bottom=1.5mm]
+  \fontsize{#2}{\dimexpr#2pt*13/10\relax}\selectfont
+  \begin{minipage}[t]{3.6mm}\color{\ac}#3\end{minipage}%
+  \begin{minipage}[t]{\dimexpr\linewidth-3.8mm\relax}%
+    {\color{\ac}\bfseries #4}\par
+    \ifnum\pdfstrcmp{#1}{default}=0 \muted{#5}\else{\color{\ac}#5}\fi
+  \end{minipage}
+  \end{tcolorbox}\endgroup}
+
+
+% ---------- simple vector icons (no icon-font dependency) ----------
+\newcommand{\faInfoCircle}{\tikz[baseline=-0.6ex]{\draw[line width=0.4pt](0,0)circle(1.3mm);\node[font=\fontsize{4.5}{5}\selectfont\bfseries]{i};}}
+\newcommand{\faLock}{\tikz[baseline=-0.4ex]{\draw[line width=0.4pt](-0.7mm,0.4mm)arc(180:0:0.7mm);\filldraw[line width=0.3pt](-1.1mm,-1.2mm)rectangle(1.1mm,0.4mm);}}
+\newcommand{\faCheckCircle}{\tikz[baseline=-0.6ex]{\fill(0,0)circle(1.3mm);\node[white,font=\fontsize{4.5}{5}\selectfont\cedifont]{✓};}}
+\newcommand{\faHome}{\tikz[baseline=-0.4ex]{\draw[line width=0.5pt,line join=round](-1.6mm,-1.2mm)--(-1.6mm,0.2mm)--(0,1.6mm)--(1.6mm,0.2mm)--(1.6mm,-1.2mm)--cycle;}}
+\newcommand{\faClock}{\tikz[baseline=-0.5ex]{\draw[line width=0.5pt](0,0)circle(1.6mm);\draw[line width=0.5pt](0,0.9mm)--(0,0)--(0.8mm,-0.4mm);}}
+\newcommand{\faShieldAlt}{\tikz[baseline=-0.4ex]{\draw[line width=0.5pt,line join=round](-1.4mm,1.5mm)--(1.4mm,1.5mm)--(1.4mm,-0.2mm)..controls(1.4mm,-1.2mm)and(0.4mm,-1.5mm)..(0,-1.8mm)..controls(-0.4mm,-1.5mm)and(-1.4mm,-1.2mm)..(-1.4mm,-0.2mm)--cycle;}}
+\newcommand{\faWifi}{{\cedifont\footnotesize ⊘}}
+\newcommand{\faArrowUp}{{\cedifont ↗}}
+\newcommand{\faArrowDown}{{\cedifont ↙}}
+\newcommand{\faQrcode}{\tikz[baseline=0pt]{\foreach\x in{0,1,2,3,4}{\foreach\y in{0,1,2,3,4}{\pgfmathparse{mod(\x*3+\y*5+\x*\y,3)==0?1:0}\ifnum\pgfmathresult=1\fill(\x*1.2mm,\y*1.2mm)rectangle++(1mm,1mm);\fi}}\draw[line width=0.5pt](0,0)rectangle(2.2mm,2.2mm);\draw[line width=0.5pt](3.6mm,3.6mm)rectangle(5.8mm,5.8mm);}}
+
+\newcommand{\iinfo}{{\scriptsize\faInfoCircle}}
+\newcommand{\ilock}{{\scriptsize\faLock}}
+\newcommand{\ibad}{{\scriptsize\faTimesCircle}}
+
+\newcommand{\progress}[2]{% fraction, width
+  \tikz[baseline=0pt]{\fill[track,rounded corners=0.6pt] (0,-0.5mm) rectangle (#2,0.5mm+0.4mm);
+  \fill[fg,rounded corners=0.6pt] (0,-0.5mm) rectangle (#1*#2,0.5mm+0.4mm);}}
+\newcommand{\hsep}{\par\vspace{0.8mm}{\color{border}\hrule height 0.6pt}\vspace{0.8mm}\par}
+
+% ---------- phones ----------
+\newtcolorbox{phone}[1]{enhanced,width=6.05cm,height=10.5cm,valign=scush,
+  colback=white,colframe=border,boxrule=0.9pt,arc=6mm,boxsep=0pt,
+  left=3mm,right=3mm,top=2.2mm,bottom=2mm,
+  fontupper=\fontsize{6.2}{8}\selectfont,
+  before upper={{\bfseries 9:41}\hfill\muted{#1}\par\vspace{2.5mm}}}
+\newcommand{\phonenav}[1]{\vfill{\color{border}\hrule height 0.6pt}\vspace{1.2mm}%
+  \begin{minipage}{\linewidth}\centering\fontsize{5.5}{7}\selectfont
+  \begin{minipage}{0.32\linewidth}\centering{\ifnum#1=1 \color{fg}\bfseries\else\color{muted}\fi{\large\faHome}\\Wallet}\end{minipage}%
+  \begin{minipage}{0.32\linewidth}\centering{\ifnum#1=2 \color{fg}\bfseries\else\color{muted}\fi{\large\faClock}\\Activity}\end{minipage}%
+  \begin{minipage}{0.32\linewidth}\centering{\ifnum#1=3 \color{fg}\bfseries\else\color{muted}\fi{\large\faShieldAlt}\\Security}\end{minipage}%
+  \end{minipage}}
+\newcommand{\pcaption}[2]{\par\vspace{2.5mm}\begin{minipage}{6.05cm}{\fontsize{10}{12}\selectfont\bfseries #1}\par\vspace{1mm}{\fontsize{8.5}{11.5}\selectfont\muted{#2}}\end{minipage}}
+
+\newcommand{\pcard}[1]{\begin{tcolorbox}[colback=white,colframe=border,boxrule=0.6pt,arc=2.5mm,boxsep=0pt,left=2mm,right=2mm,top=2mm,bottom=2mm]#1\end{tcolorbox}\vspace{-1mm}}
+\newcommand{\field}[2]{\muted{#1}\par\vspace{0.6mm}\begin{tcolorbox}[colback=white,colframe=border,boxrule=0.5pt,arc=1.2mm,boxsep=0pt,left=1.5mm,right=1.5mm,top=1.3mm,bottom=1.3mm]#2\end{tcolorbox}\vspace{-0.5mm}}
+\newcommand{\avatar}[1]{\tikz[baseline=-0.7ex]{\node[circle,fill=mutedbg,inner sep=0pt,minimum size=4.4mm,font=\fontsize{4.8}{5}\selectfont]{#1};}}
+\newcommand{\txrow}[5]{% initials name when amount badge-type
+  \par\vspace{1mm}\noindent
+  \begin{minipage}[c]{0.6\linewidth}\avatar{#1}\hspace{1mm}\begin{minipage}[c]{0.72\linewidth}{\bfseries #2}\\\muted{#3}\end{minipage}\end{minipage}%
+  \begin{minipage}[c]{0.38\linewidth}\raggedleft\bfseries #4\\[0.6mm]\badge[#5]{\ifnum\pdfstrcmp{#5}{pending}=0 Pending\else\ifnum\pdfstrcmp{#5}{confirmed}=0 Confirmed\else Rejected\fi\fi}\end{minipage}\par\vspace{0.6mm}}
+\newcommand{\kv}[2]{\muted{#1}\hfill{\bfseries #2}\par}
+
+% QR placeholder (decorative pseudo-random pattern with finder squares)
+\newcommand{\qrcode}[1]{\begin{tikzpicture}
+  \pgfmathsetmacro{\u}{#1/21}
+  \fill[white] (0,0) rectangle (#1 cm,#1 cm);
+  \foreach \x in {0,...,20}{\foreach \y in {0,...,20}{%
+    \pgfmathparse{int(mod(\x*7+\y*13+\x*\y*3,5))}\ifnum\pgfmathresult<2
+    \fill[fg] (\x*\u cm,\y*\u cm) rectangle ++(\u cm,\u cm);\fi}}
+  \foreach \px/\py in {0/0,0/14,14/14}{
+    \fill[white] (\px*\u cm,\py*\u cm) rectangle ++(7*\u cm,7*\u cm);
+    \draw[fg,line width=0.35mm] ({(\px+0.6)*\u cm},{(\py+0.6)*\u cm}) rectangle ++({5.8*\u cm},{5.8*\u cm});
+    \fill[fg] ({(\px+2)*\u cm},{(\py+2)*\u cm}) rectangle ++({3*\u cm},{3*\u cm});}
+\end{tikzpicture}}
+
+% generic card for spec pages
+\newtcolorbox{scard}[1][]{colback=white,colframe=border,boxrule=0.7pt,arc=2.5mm,boxsep=0pt,left=3mm,right=3mm,top=2mm,bottom=2mm,#1}
+
+\begin{document}
+\sloppy
+%=====================================================================
+% PAGE 1
+%=====================================================================
+\pagetitle{OFPAY: UI/UX concept}{A first look at the mobile screens for OFPAY, a cryptographically secured offline peer-to-peer payment prototype on a permissioned blockchain. Built from shadcn/ui components for workstream A (Flutter, Android, QR, SQLite). This is documentation only: a proposal for group discussion, not application code. Screens use simulated GHS balances.}
+
+\begin{minipage}[t]{0.56\linewidth}
+\sect{The payment flow}
+\newcommand{\step}[3]{\begin{minipage}[t]{0.07\linewidth}\tikz[baseline=-0.7ex]{\node[circle,draw=border,fill=white,minimum size=6mm,inner sep=0pt,font=\small\bfseries]{#1};}\end{minipage}%
+  \begin{minipage}[t]{0.88\linewidth}{\bfseries #2}\par\muted{#3}\end{minipage}\par\vspace{3.2mm}}
+\step{1}{Register and get an offline allowance}{The phone creates its own key. OFPAY provides a signed spending allowance.}
+\step{2}{Scan the receiver’s QR code}{The receiver shows a code. The sender scans it and enters an amount.}
+\step{3}{Sign the payment}{The sender confirms and the device key signs the payment.}
+\step{4}{Show the signed payment code}{The sender’s phone shows a QR code for the receiver to scan.}
+\step{5}{Receiver checks and accepts}{The receiver’s phone verifies it locally and stores it as pending.}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.40\linewidth}
+\sect{Design tokens}
+\begin{scard}
+Typeface: \textbf{Geist}. Radius: \textbf{0.625rem}. Theme: shadcn neutral, light. shadcn/ui is a web library, so a Flutter port would carry this look.\par\vspace{3mm}
+\begingroup\fontsize{7.5}{9}\selectfont
+\begin{tabular}{@{}*{6}{c@{\hspace{3mm}}}}
+\tikz\fill[fg,rounded corners=1mm](0,0)rectangle(1.1,0.8); &
+\tikz\fill[fg,rounded corners=1mm](0,0)rectangle(1.1,0.8); &
+\tikz\fill[mutedbg,draw=border,rounded corners=1mm](0,0)rectangle(1.1,0.8); &
+\tikz\draw[border,fill=white,rounded corners=1mm](0,0)rectangle(1.1,0.8); &
+\tikz\fill[greenbg,draw=greenbd,rounded corners=1mm](0,0)rectangle(1.1,0.8); &
+\tikz\fill[amberbg,draw=amberbd,rounded corners=1mm](0,0)rectangle(1.1,0.8); \\
+Foreground & Primary & Muted & Border & Confirmed & Pending
+\end{tabular}\endgroup
+\end{scard}
+\vspace{4mm}
+\sect{shadcn/ui components used}
+\badge[outline]{Card}\ \badge[outline]{Button}\ \badge[outline]{Badge}\ \badge[outline]{Alert}\ \badge[outline]{Input}\ \badge[outline]{Progress}\ \badge[outline]{Separator}
+\vspace{4mm}\par
+\sect{Background behavior}
+When either phone is online, OFPAY validates the payment and records it on the permissioned blockchain. Users have no sync button, setting or progress indicator. They see only each payment’s status.
+\vspace{4mm}\par
+\sect{PRD requirements covered}
+FR-01 to FR-07 and FR-11.
+\end{minipage}
+\newpage
+
+%=====================================================================
+% PAGE 2: COMPONENTS
+%=====================================================================
+\pagetitle{Components}{The shadcn/ui building blocks behind every screen, shown at their default sizes.}
+\begin{minipage}[t]{0.32\linewidth}
+\clabel{Button}
+\btn{Default}\ \btn[secondary]{Secondary}\ \btn[outline]{Outline}\\[2mm]
+\btn[ghost]{Ghost}\ \btn[destructive]{Destructive}\par\vspace{6mm}
+\clabel{Badge}
+\badge{Default}\ \badge[secondary]{Secondary}\ \badge[outline]{Outline}\\[1.5mm]
+\badge[pending]{Pending}\ \badge[confirmed]{Confirmed}\ \badge[rejected]{Rejected}\par\vspace{6mm}
+\clabel{Input}
+\begin{tcolorbox}[colback=white,colframe=border,boxrule=0.6pt,arc=1.8mm,left=2mm,top=1.8mm,bottom=1.8mm]\muted{kwame@example.com}\end{tcolorbox}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.32\linewidth}\fontsize{9}{12}\selectfont
+\clabel{Alert}
+\alertx{9}{\iinfo}{Pending is not final}{A pending payment is final once it is confirmed.}\par\vspace{4mm}
+\clabel{Alert, verified}
+\alertx[ok]{9}{\ilock}{Signature is valid}{Checked on this phone.}\par\vspace{4mm}
+\clabel{Progress}
+\progress{0.64}{5.5cm}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.32\linewidth}
+\clabel{Card}
+\begin{tcolorbox}[colback=white,colframe=border,boxrule=0.6pt,arc=3mm,drop shadow={opacity=0.08},left=2.5mm,right=2.5mm,top=2.5mm,bottom=2.5mm]
+{\bfseries Offline allowance}\par\muted{\ghs{320} of \ghs{500} left to spend}\par\vspace{2mm}
+\progress{0.64}{\linewidth}\hsep
+\begin{minipage}{0.47\linewidth}\pbtn[outline]{Receive}\end{minipage}\hfill\begin{minipage}{0.47\linewidth}\pbtn{Pay}\end{minipage}
+\end{tcolorbox}
+\clabel{Separator}{\color{border}\hrule height 0.8pt}
+\end{minipage}
+\newpage
+
+%=====================================================================
+% PAGE 3: GETTING SET UP
+%=====================================================================
+\pagetitle{Getting set up}{Signing in and requesting an allowance need a connection. After that the wallet works offline. Each payment shows its status, but syncing is never visible and never optional.}
+
+\noindent
+\begin{minipage}[t]{6.05cm}
+\begin{phone}{Online}
+{\fontsize{14}{16}\selectfont\bfseries\vspace{4mm}OFPAY}\par\muted{Pay anywhere. Reconcile everywhere.}\par\vspace{6mm}
+{\bfseries Sign in to your wallet}\par\vspace{2mm}
+\field{Email}{\muted{kwame@example.com}}\par\vspace{1.5mm}
+\field{Password}{\muted{••••••••}}\par\vspace{1.5mm}
+{\fontsize{5.4}{7}\selectfont\muted{You need a connection to sign in. After that, your wallet works offline.}}
+\vfill
+\pbtn{Sign in}\pbtn[outline]{Create an account}
+\end{phone}
+\pcaption{Sign in}{Registering creates the device key and registers its public key.}
+\end{minipage}\hfill
+\begin{minipage}[t]{6.05cm}
+\begin{phone}{No network}
+\muted{Wallet}\hfill\badge[secondary]{\faWifi\,Offline mode}\par{\fontsize{8}{9}\selectfont\bfseries Kwame Mensah}\par\vspace{2mm}
+\pcard{\muted{Wallet balance}\par{\fontsize{13}{15}\selectfont\bfseries\ghs{1,280.50}}}
+\pcard{\muted{Available to spend offline}\par{\fontsize{11}{13}\selectfont\bfseries\ghs{320.00}}\par\vspace{0.8mm}\progress{0.64}{\linewidth}\par\vspace{0.5mm}{\fontsize{5}{6}\selectfont\muted{Of \ghs{500.00}. Expires 5 Dec, 18:00.}}}
+\begin{minipage}{0.48\linewidth}\pbtn{\faArrowUp\ Pay}\end{minipage}\hfill\begin{minipage}{0.48\linewidth}\pbtn[outline]{\faArrowDown\ Receive}\end{minipage}\par
+\vspace{1mm}{\bfseries Recent activity}\par
+\txrow{AA}{Ama Asante}{Today, 8:52}{-\ghs{25.00}}{pending}\hsep
+\txrow{KO}{Kofi Owusu}{Yesterday}{-\ghs{60.00}}{confirmed}
+\phonenav{1}
+\end{phone}
+\pcaption{Wallet}{Simulated balance and offline allowance. Recent payments show their status.}
+\end{minipage}\hfill
+\begin{minipage}[t]{6.05cm}
+\begin{phone}{Online}
+{\fontsize{8}{9}\selectfont\bfseries Request allowance}\par\muted{Reserve part of your balance to spend offline.}\par\vspace{2.5mm}
+\field{Amount}{{\fontsize{12}{14}\selectfont\bfseries\ghs{500.00}}}\par\vspace{1.5mm}
+\pcard{\kv{Wallet balance}{\ghs{1,280.50}}\hsep\kv{Reserved for offline}{\ghs{500.00}}\hsep\kv{Valid until}{Set by OFPAY}}
+\alertx{6.2}{\iinfo}{Offline spending has an expiry}{You can’t spend the allowance offline after it expires.}
+\vfill
+\pbtn{Request allowance}\pbtn[ghost]{Cancel}
+\end{phone}
+\pcaption{Request allowance}{Online only. OFPAY provisions and signs the allowance.}
+\end{minipage}\hfill
+\begin{minipage}[t]{6.05cm}
+\begin{phone}{No network}
+{\fontsize{8}{9}\selectfont\bfseries Activity}\par\vspace{1.5mm}
+\alertx{6.2}{\iinfo}{Pending is not final}{A pending payment is final once it is confirmed.}\par\vspace{1mm}
+\txrow{AA}{Ama Asante}{Today, 8:52}{-\ghs{25.00}}{pending}\hsep
+\txrow{KO}{Kofi Owusu}{Yesterday}{-\ghs{60.00}}{confirmed}\hsep
+\txrow{YB}{Yaa Boateng}{Mon}{+\ghs{40.00}}{confirmed}\hsep
+\txrow{EQ}{Esi Quaye}{Sun}{-\ghs{15.00}}{rejected}
+\phonenav{2}
+\end{phone}
+\pcaption{Activity}{Every payment with its status. Pending is clearly not final.}
+\end{minipage}
+\newpage
+
+%=====================================================================
+% PAGE 4: STARTING A PAYMENT
+%=====================================================================
+\pagetitle{Starting a payment}{The receiver shows a QR code. The sender scans it, enters an amount and confirms. QR codes are the only way to exchange payments.}
+
+\noindent
+\begin{minipage}[t]{6.05cm}
+\begin{phone}{No network}
+{\fontsize{8}{9}\selectfont\bfseries Receive}\par\muted{Ask the sender to scan this code.}\par\vspace{2.5mm}
+\pcard{\centering\qrcode{3.3}\par\vspace{1.5mm}{\bfseries Ama Asante}\par{\fontsize{5.5}{7}\selectfont\id{ama\_7f3a…c91e}}}
+\muted{After the sender confirms, scan their payment code.}
+\vfill
+\pbtn{Scan payment code}\pbtn[ghost]{Cancel}
+\end{phone}
+\pcaption{Receive}{The receiver shows a QR code that identifies their wallet.}
+\end{minipage}\hfill
+\begin{minipage}[t]{6.05cm}
+\begin{phone}{No network}
+{\fontsize{8}{9}\selectfont\bfseries Pay}\par\vspace{2mm}
+\field{Amount}{{\fontsize{12}{14}\selectfont\bfseries\ghs{25.00}}}\par\vspace{2mm}
+\pcard{\centering\vspace{3mm}\faQrcode\par\vspace{1mm}{\bfseries Scan the receiver’s QR code}\par\muted{Point your camera at the code on their phone.}\vspace{3mm}}
+\alertx{6.2}{\iinfo}{You’re offline}{You can still send this payment.}
+\vfill
+\pbtn{Continue}\pbtn[ghost]{Cancel}
+\end{phone}
+\pcaption{Pay}{The sender scans that code and enters an amount.}
+\end{minipage}\hfill
+\begin{minipage}[t]{6.05cm}
+\begin{phone}{No network}
+{\fontsize{8}{9}\selectfont\bfseries Confirm payment}\par\vspace{2mm}
+\pcard{\centering\muted{You’re paying}\par{\fontsize{14}{16}\selectfont\bfseries\ghs{25.00}}\par\muted{to }{\bfseries Ama Asante}}
+\pcard{\kv{Receiver device}{\id{ama\_7f3a…c91e}}\hsep\kv{Fee}{\ghs{0.00}}\hsep\kv{Left to spend offline}{\ghs{295.00}}}
+\alertx{6.2}{\ilock}{Signed on this phone}{Your private key never leaves secure hardware.}
+\vfill
+\pbtn{Confirm with fingerprint}\pbtn[ghost]{Back}
+\end{phone}
+\pcaption{Confirm}{Plain summary, then a fingerprint signs the payment.}
+\end{minipage}
+\newpage
+
+%=====================================================================
+% PAGE 5: COMPLETING A PAYMENT
+%=====================================================================
+\pagetitle{Completing a payment}{The sender shows a signed code and the receiver scans it. Cryptography appears as plain checks the user can read, not as hashes and keys.}
+
+\noindent
+\begin{minipage}[t]{6.05cm}
+\begin{phone}{No network}
+{\fontsize{8}{9}\selectfont\bfseries Payment ready}\par\muted{Ask Ama to scan this code to receive \ghs{25.00}.}\par\vspace{2.5mm}
+\pcard{\centering\qrcode{3.1}\par\vspace{1mm}\fontsize{5.5}{7}\selectfont Only Ama’s phone can accept this payment.}
+\pcard{\kv{Receipt}{\id{tx\_91b2…e04d}}\hsep\kv{Time}{8:52, 28 Nov}}
+\vfill
+\pbtn{Done}
+\end{phone}
+\pcaption{Payment ready}{The signed payment appears as a QR code for the receiver to scan.}
+\end{minipage}\hfill
+\begin{minipage}[t]{6.05cm}
+\begin{phone}{No network}
+{\fontsize{8}{9}\selectfont\bfseries Check payment}\par\muted{\ghs{25.00} from Kwame Mensah}\par\vspace{2mm}
+\alertx[ok]{6.2}{\ilock}{Checked on this phone. Safe to accept.}{}\par\vspace{1mm}
+\pcard{%
+{\color{greenfg}\faCheckCircle}\ Signature is valid\hsep
+{\color{greenfg}\faCheckCircle}\ Sender’s allowance is genuine and has not expired\hsep
+{\color{greenfg}\faCheckCircle}\ Amount is within sender’s allowance\hsep
+{\color{greenfg}\faCheckCircle}\ Not seen on this phone before}
+\muted{You’ll see this payment as Pending until it is confirmed.}
+\vfill
+\pbtn{Accept \ghs{25.00}}\pbtn[ghost]{Decline}
+\end{phone}
+\pcaption{Check payment}{The receiving phone verifies locally. That is not final settlement.}
+\end{minipage}\hfill
+\begin{minipage}[t]{6.05cm}
+\begin{phone}{No network}
+{\fontsize{8}{9}\selectfont\bfseries Security}\par\vspace{2mm}
+\alertx{6.2}{\ilock}{Your keys stay on this phone}{The private key is kept in secure storage and is never shown.}\par\vspace{1mm}
+\pcard{\kv{Device key}{Stored securely}\hsep\kv{Registered with OFPAY}{Yes}\hsep\kv{Allowance expires}{5 Dec, 18:00}}
+\pbtn[outline]{Report lost phone}
+\phonenav{3}
+\end{phone}
+\pcaption{Security}{Device key and allowance, plus a way to report a lost phone.}
+\end{minipage}
+\newpage
+
+%=====================================================================
+% PAGE 6: SPEC SCOPE
+%=====================================================================
+\pagetitle{Specification: scope and design rules}{What anyone building this prototype must follow, including anyone using local AI assistance. Items marked proposed need the team’s confirmation.}
+\fontsize{9}{12.5}\selectfont
+\begin{minipage}[t]{0.47\linewidth}
+\sect{Scope}
+\begin{itemize}[leftmargin=4mm,itemsep=1.5mm,topsep=0pt]
+\item This document is a design proposal for group discussion. It is documentation only. No application code is merged during the governance phase.
+\item Implementation belongs to workstream A (Flutter, Android, QR, SQLite). It starts only after the group agrees the API and database contracts and claims the workstream.
+\item \id{docs/PRD.md} defines scope, architecture and the transaction lifecycle. Where this document disagrees with it, the PRD wins.
+\item Do not add screens, fields, settings or copy that this document does not contain. If a case is not covered, stop and ask the team.
+\end{itemize}
+\vspace{4mm}
+\sect{Never}
+\begin{itemize}[leftmargin=4mm,itemsep=1.5mm,topsep=0pt]
+\item Never build a sync button, setting or progress indicator. Users cannot choose to sync and never see the process. They see only each payment’s status.
+\item Never show a payment as Confirmed before it is RECONCILED. Local verification is not settlement (PRD §8).
+\item Never show, log, export or send the private key.
+\item Never let the receiver accept when any of the four checks fails.
+\item Never block a payment because the phone is offline.
+\end{itemize}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.47\linewidth}
+\sect{Build rules}
+\begin{itemize}[leftmargin=4mm,itemsep=1.5mm,topsep=0pt]
+\item Build the ten screens on pages 3 to 5, in that order, with the components on page 2.
+\item Prototype only. Simulated GHS balances. No real money, bank or mobile-money integrations.
+\item Handle money as integer pesewas, never floating point. 3000 pesewas displays as \ghs{30.00}.
+\item QR codes are the only way to exchange payments. The PRD excludes NFC and Bluetooth from the MVP.
+\item Use the shadcn neutral theme, Geist, and a 0.625rem radius. The only added colors are green, amber and red for payment status.
+\item One primary button per screen, named for what it does. Sentence case.
+\item Show IDs shortened in Geist Mono, like \id{ama\_7f3a…c91e}. Never show full hashes or keys.
+\item Every status has words, not color alone. Support larger text and screen readers.
+\end{itemize}
+\end{minipage}
+\newpage
+
+%=====================================================================
+% PAGE 7: SCREEN BY SCREEN
+%=====================================================================
+\pagetitle{Specification: screen by screen}{Each screen, the components it uses, the states it must handle, and its single primary button. Wording in quotes is the exact copy to use.}
+\begin{tcolorbox}[colback=white,colframe=border,boxrule=0.7pt,arc=2.5mm,boxsep=0pt,left=3mm,right=3mm,top=1mm,bottom=1mm]
+\fontsize{8}{10.5}\selectfont
+\renewcommand{\arraystretch}{1.25}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\begin{tabularx}{\linewidth}{@{}>{\bfseries\raggedright}p{2.2cm}p{3cm}Y>{\raggedright\arraybackslash}p{2.6cm}@{}}
+\muted{Screen} & \muted{Components} & \muted{States and copy} & \muted{Primary button}\\
+\hline
+Sign in & Input, Button & Needs a connection. Wrong details: “Email or password is incorrect.” Create an account uses the same layout. Registering creates the device key and registers its public key. & Sign in\\
+\hline
+Wallet & Card, Progress, Button, Badge & Offline: show the Offline mode badge. Online: hide it. Each recent payment shows Pending, Confirmed or Rejected. Allowance expired: warning alert, “Your offline allowance has expired. Request a new one when you’re online.” & Pay\\
+\hline
+Request allowance & Input, Alert, Button & Online only. Offline: button disabled, “Go online to request an allowance.” Over the wallet balance: “That is more than your wallet balance.” & Request allowance\\
+\hline
+Activity & Alert, Badge & Every payment with its status label from page 8. Empty: “No payments yet. Tap Pay to send your first one.” & None\\
+\hline
+Receive & Card, Button & Shows the receiver’s QR code. Camera access denied: “Allow camera access to scan payment codes.” Unreadable code: “That code isn’t a valid payment code. Ask the sender to show it again.” & Scan payment code\\
+\hline
+Pay & Input, Alert, Button & Continue stays disabled until the amount is above zero and the receiver’s code is scanned. Over the allowance: “That is more than your \ghs{320.00} offline allowance.” Allowance expired: “Your offline allowance has expired. Request a new one when you’re online.” & Continue\\
+\hline
+Confirm & Card, Alert, Button & Fingerprint fails: “Fingerprint not recognised. Try again.” After three failures, return to Wallet and send nothing. Back keeps the amount. & Confirm with fingerprint\\
+\hline
+Payment ready & Card, Button & Shows the signed QR code until the user taps Done. Done returns to Wallet. & Done\\
+\hline
+Check payment & Alert, Card, Button & All checks pass: green alert, Accept enabled, stored as Pending. Any check fails: alert titled “Don’t accept this payment” naming the failed check, Accept removed, Decline stays. & Accept \ghs{amount}\\
+\hline
+Security & Alert, Card, Badge, Button & Allowance expired: warning alert as on Wallet. Report lost phone is a secondary button. & None\\
+\end{tabularx}
+\end{tcolorbox}
+\newpage
+
+%=====================================================================
+% PAGE 8: DATA, LIFECYCLE, CHECKS
+%=====================================================================
+\pagetitle{Specification: data, lifecycle and checks}{The ten transaction states come from PRD §8. How they appear to users, the payment code fields and the receiver checks are proposed.}
+\fontsize{9}{12}\selectfont
+\begin{minipage}[t]{0.46\linewidth}
+\sect{Fields in a payment code (proposed)}
+\begin{scard}
+\renewcommand{\arraystretch}{1.35}
+\begin{tabularx}{\linewidth}{@{}Xr@{}}
+\muted{Transaction ID} & \id{transaction\_id}\\ \hline
+\muted{Sender wallet and device} & \id{sender\_*}\\ \hline
+\muted{Recipient wallet} & \id{recipient\_wallet}\\ \hline
+\muted{Amount, in pesewas} & \id{amount\_minor}\\ \hline
+\muted{Allowance ID} & \id{allowance\_id}\\ \hline
+\muted{Counter} & \id{counter}\\ \hline
+\muted{Time} & \id{timestamp}\\ \hline
+\muted{Signature, Ed25519} & \id{signature}\\
+\end{tabularx}
+\end{scard}
+\vspace{2mm}
+{\fontsize{8}{11}\selectfont\muted{The payment engine owner defines the final canonical encoding and the SHA-256 hash. The backend signs each allowance with a wallet ID, device ID, maximum amount, expiry, allowance ID and nonce (PRD §9).}}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.50\linewidth}
+\sect{Transaction states and how users see them}
+\begin{scard}[top=1mm,bottom=1mm]
+\renewcommand{\arraystretch}{1.5}
+\begin{tabularx}{\linewidth}{@{}Xl@{}}
+\muted{PRD state} & \muted{Shown as}\\ \hline
+{\fontsize{7}{9}\selectfont\ttfamily\bfseries CREATED, LOCALLY\_VERIFIED, PENDING\_SYNC, SERVER\_VALIDATION, BLOCKCHAIN\_SUBMISSION} & \badge[pending]{Pending}\\ \hline
+{\fontsize{7}{9}\selectfont\ttfamily\bfseries RECONCILED} & \badge[confirmed]{Confirmed}\\ \hline
+{\fontsize{7}{9}\selectfont\ttfamily\bfseries REJECTED} & \badge[rejected]{Rejected}\\ \hline
+{\fontsize{7}{9}\selectfont\ttfamily\bfseries CONFLICT} & \badge[rejected]{Conflict}\\ \hline
+{\fontsize{7}{9}\selectfont\ttfamily\bfseries EXPIRED} & \badge[outline]{Expired}\\ \hline
+{\fontsize{7}{9}\selectfont\ttfamily\bfseries REVIEW\_REQUIRED} & \badge[outline]{Under review}\\
+\end{tabularx}
+\end{scard}
+\vspace{4mm}
+\sect{Receiver checks, in this order (proposed)}
+\begin{scard}[top=1mm,bottom=1mm]
+\renewcommand{\arraystretch}{1.4}
+\begin{tabularx}{\linewidth}{@{}X@{}}
+Signature is valid.\\ \hline
+Sender’s allowance is genuine and has not expired.\\ \hline
+Amount is within sender’s allowance.\\ \hline
+Not seen on this phone before.\\
+\end{tabularx}
+\end{scard}
+\end{minipage}
+\newpage
+
+%=====================================================================
+% PAGE 9: WORKING AGREEMENT
+%=====================================================================
+\pagetitle{Working agreement: branches, PRs and AI assistance}{Taken from CONTRIBUTING.md and docs/BRANCHING.md. Those files are authoritative if anything here differs.}
+\fontsize{8.5}{11.5}\selectfont
+\begin{minipage}[t]{0.47\linewidth}
+\sect{Branches}
+\begin{scard}
+\renewcommand{\arraystretch}{1.3}
+\begin{tabularx}{\linewidth}{@{}>{\ttfamily\bfseries\fontsize{7.5}{9}\selectfont}p{3.2cm}X@{}}
+main & Release-ready only. Promotion PRs from master.\\ \hline
+master & Integration and testing. Feature PRs land here.\\ \hline
+feature/<workstream>/ <shortname> & Short-lived, created from master.\\
+\end{tabularx}
+\end{scard}
+\vspace{4mm}
+\begin{tikzpicture}[node distance=3mm,
+  b/.style={draw=border,fill=white,rounded corners=1.5mm,minimum height=7mm,inner sep=2mm,font=\fontsize{7}{8}\selectfont\bfseries},
+  l/.style={font=\fontsize{6}{7}\selectfont,text=muted},
+  >={Stealth[length=1.6mm]}]
+\node[b](f){Feature branch};
+\node[b,right=11mm of f](m){master};
+\node[b,right=11mm of m](t){Test};
+\node[b,right=11mm of t](mm){main};
+\draw[->](f)--node[l,above]{PR and review}(m);
+\draw[->](m)--(t);
+\draw[->](t)--node[l,above]{PR and review}(mm);
+\end{tikzpicture}
+\vspace{4mm}\par
+\sect{Pull request rules}
+\begin{itemize}[leftmargin=4mm,itemsep=1mm,topsep=0pt]
+\item Never push directly to main or master. Every change goes through a pull request.
+\item Feature PRs target master. A PR targets main only to promote a tested master commit, or for an admin-approved emergency fix.
+\item At least one approving review from a code owner other than the author. Resolve every conversation before merging.
+\item Never force-push. Never delete a branch without explicit approval from the admin (@Tazorx7), recorded in the PR or issue.
+\item Describe what changed, how it was tested and which PRD requirement it supports.
+\item Once CI exists, never merge with failing checks.
+\end{itemize}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.47\linewidth}
+\sect{AI assistance}
+\begin{itemize}[leftmargin=4mm,itemsep=1mm,topsep=0pt]
+\item Copilot and any other automated agent are not contributors. Never credit them in the contributor list.
+\item Do not assign issues to Copilot, mention @copilot, or use a cloud agent to open PRs or author commits.
+\item Never add Co-authored-by trailers for Copilot or any bot or AI.
+\item Local AI assistance is allowed. Commit under your own name, disclose the assistance in the PR description, and take full responsibility.
+\item Human review is always required. Owners may decline or revert a contribution that breaks these rules.
+\end{itemize}
+\vspace{4mm}
+\sect{Before you open a PR}
+\begin{itemize}[leftmargin=5mm,itemsep=1mm,topsep=0pt,label={\tikz[baseline=0pt]\draw[muted,line width=0.5pt,rounded corners=0.4mm](0,0)rectangle(2.4mm,2.4mm);}]
+\item Based on master, unless it is a promotion PR to main.
+\item No direct pushes to protected branches.
+\item Matches the PRD scope. No real money, bank or mobile-money integrations.
+\item Tests or demonstration steps described.
+\item No Copilot or bot authorship or co-authorship.
+\item No branch deletion requested without admin approval.
+\item Documentation updated where behaviour or process changed.
+\end{itemize}
+\end{minipage}
+\newpage
+
+%=====================================================================
+% PAGE 10: SIGN-OFF
+%=====================================================================
+\pagetitle{Specification: sign-off}{How a build is judged done, and what the team still needs to decide. Scenario wording follows PRD §15.}
+\fontsize{9}{12.5}\selectfont
+\begin{minipage}[t]{0.50\linewidth}
+\sect{Acceptance criteria}
+\begin{itemize}[leftmargin=4mm,itemsep=1.3mm,topsep=0pt]
+\item Each screen matches its mockup at 390\,px wide and uses only the components on page 2.
+\item A full payment completes in airplane mode using QR codes only.
+\item A modified payment code is rejected by the receiver (invalid signature).
+\item Scanning the same payment code twice is refused (replay attempt).
+\item An expired allowance cannot authorise a new payment.
+\item A payment shows Pending until it is RECONCILED, then Confirmed. Local verification never shows as Confirmed.
+\item No sync button, setting, progress indicator or message exists. Users cannot choose to sync.
+\item No Bluetooth or NFC code, permission or screen exists in the app.
+\item Money is handled as integer pesewas with no floating point.
+\item No key material appears in the UI, logs or screenshots.
+\item Integration, security and double-spending scenarios from PRD §15 pass on master before anything is promoted to main.
+\item The PR description discloses any AI assistance and says how the change was tested.
+\end{itemize}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.44\linewidth}
+\sect{To confirm with the team}
+\begin{itemize}[leftmargin=4mm,itemsep=1.8mm,topsep=0pt]
+\item Whether sign-in uses email and password. The PRD names the endpoints but not the credentials.
+\item Whether fingerprint confirmation is in scope. The PRD does not mention it.
+\item Whether the wording on page 8 is right for the ten PRD states, and what a user can do after Rejected, Conflict or Under review.
+\item How an allowance is requested: the amount the user picks, or a fixed amount, and how long it lasts.
+\item Whether a Flutter port of shadcn/ui (the \id{shadcn\_ui} package) is acceptable for workstream A.
+\item Where this PDF lives in the repository (suggested: \id{docs/}).
+\end{itemize}
+\end{minipage}
+\end{document}
