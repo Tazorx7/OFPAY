@@ -33,8 +33,14 @@ class _ConfirmPaymentScreenState extends State<ConfirmPaymentScreen> {
   int _failureCount = 0;
   String? _authError;
   bool _isSigning = false;
+  bool _simulateFailure = false;
 
   void _handleFingerprintConfirm() async {
+    if (_simulateFailure) {
+      simulateFingerprintFailure();
+      return;
+    }
+
     setState(() {
       _isSigning = true;
       _authError = null;
@@ -216,6 +222,33 @@ class _ConfirmPaymentScreenState extends State<ConfirmPaymentScreen> {
                 ),
               ],
 
+              if (_simulateFailure) ...[
+                const SizedBox(height: 10),
+                const OfpayAlert(
+                  title: 'Fingerprint failure mode enabled',
+                  body:
+                      'Tap "Confirm with fingerprint" to simulate a failed scan. After three failures the payment is aborted and nothing is sent.',
+                  variant: OfpayAlertVariant.defaultAlert,
+                  icon: Icon(Icons.info_outline),
+                ),
+              ],
+
+              Row(
+                children: [
+                  Switch(
+                    value: _simulateFailure,
+                    onChanged: (val) => setState(() => _simulateFailure = val),
+                  ),
+                  const SizedBox(width: 8),
+                  const Expanded(
+                    child: Text(
+                      'Simulate fingerprint failure',
+                      style: TextStyle(fontSize: 11, color: OfpayColors.muted),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
               const Spacer(),
               OfpayButton(
                 text: 'Confirm with fingerprint',

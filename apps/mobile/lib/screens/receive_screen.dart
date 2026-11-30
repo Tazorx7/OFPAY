@@ -3,10 +3,13 @@ import 'package:qr_flutter/qr_flutter.dart';
 import '../core/theme.dart';
 import '../models/qr_payload.dart';
 import '../state/wallet_state.dart';
+import '../widgets/ofpay_alert.dart';
 import '../widgets/ofpay_button.dart';
 import '../widgets/ofpay_card.dart';
 
-class ReceiveScreen extends StatelessWidget {
+enum _ReceiveState { normal, cameraDenied, unreadableCode }
+
+class ReceiveScreen extends StatefulWidget {
   final WalletState walletState;
   final VoidCallback onScanPaymentCode;
   final VoidCallback onCancel;
@@ -19,12 +22,20 @@ class ReceiveScreen extends StatelessWidget {
   });
 
   @override
+  State<ReceiveScreen> createState() => _ReceiveScreenState();
+}
+
+class _ReceiveScreenState extends State<ReceiveScreen> {
+  _ReceiveState _state = _ReceiveState.normal;
+
+  @override
   Widget build(BuildContext context) {
     final payload = RecipientQrPayload(
-      walletId: walletState.walletId,
-      deviceId: walletState.deviceId,
-      recipientName: walletState.userName,
+      walletId: widget.walletState.walletId,
+      deviceId: widget.walletState.deviceId,
+      recipientName: widget.walletState.userName,
     );
+    final isNormal = _state == _ReceiveState.normal;
 
     return Scaffold(
       backgroundColor: OfpayColors.bgPage,
@@ -33,7 +44,7 @@ class ReceiveScreen extends StatelessWidget {
         elevation: 0,
         leading: IconButton(
           icon: const Icon(Icons.arrow_back, color: OfpayColors.fg, size: 20),
-          onPressed: onCancel,
+          onPressed: widget.onCancel,
         ),
         title: Row(
           children: [
@@ -47,7 +58,7 @@ class ReceiveScreen extends StatelessWidget {
             ),
             const Spacer(),
             Text(
-              walletState.isOnline ? 'Online' : 'No network',
+              widget.walletState.isOnline ? 'Online' : 'No network',
               style: const TextStyle(
                 color: OfpayColors.muted,
                 fontSize: 11,
@@ -96,7 +107,7 @@ class ReceiveScreen extends StatelessWidget {
                     ),
                     const SizedBox(height: 12),
                     Text(
-                      walletState.userName,
+                      widget.walletState.userName,
                       style: const TextStyle(
                         fontSize: 13,
                         fontWeight: FontWeight.bold,
@@ -117,6 +128,27 @@ class ReceiveScreen extends StatelessWidget {
               ),
               const SizedBox(height: 12),
 
+              // Camera access denied state
+              if (_state == _ReceiveState.cameraDenied) ...[
+                const OfpayAlert(
+                  title: 'Allow camera access to scan payment codes.',
+                  variant: OfpayAlertVariant.bad,
+                  icon: Icon(Icons.camera_alt_outlined),
+                ),
+                const SizedBox(height: 12),
+              ],
+
+              // Unreadable code state
+              if (_state == _ReceiveState.unreadableCode) ...[
+                const OfpayAlert(
+                  title:
+                      "That code isn't a valid payment code. Ask the sender to show it again.",
+                  variant: OfpayAlertVariant.bad,
+                  icon: Icon(Icons.qr_code_2_outlined),
+                ),
+                const SizedBox(height: 12),
+              ],
+
               const Text(
                 'After the sender confirms, scan their payment code.',
                 style: TextStyle(
@@ -128,15 +160,56 @@ class ReceiveScreen extends StatelessWidget {
               ),
 
               const Spacer(),
+
+              // State simulation toggles (demo only)
+              if (isNormal) ...[
+                Row(
+                  children: [
+                    Switch(
+                      value: _state == _ReceiveState.cameraDenied,
+                      onChanged: (_) => setState(() =>
+                          _state = _ReceiveState.cameraDenied),
+                    ),
+                    const SizedBox(width: 8),
+                    const Expanded(
+                      child: Text(
+                        'Simulate camera access denied',
+                        style: TextStyle(
+                            fontSize: 11, color: OfpayColors.muted),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Row(
+                  children: [
+                    Switch(
+                      value: _state == _ReceiveState.unreadableCode,
+                      onChanged: (_) => setState(() =>
+                          _state = _ReceiveState.unreadableCode),
+                    ),
+                    const SizedBox(width: 8),
+                    const Expanded(
+                      child: Text(
+                        'Simulate unreadable code',
+                        style: TextStyle(
+                            fontSize: 11, color: OfpayColors.muted),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+              ],
+
               OfpayButton(
                 text: 'Scan payment code',
-                onPressed: onScanPaymentCode,
+                onPressed: widget.onScanPaymentCode,
               ),
               const SizedBox(height: 8),
               OfpayButton(
                 text: 'Cancel',
                 variant: OfpayButtonVariant.ghost,
-                onPressed: onCancel,
+                onPressed: widget.onCancel,
               ),
             ],
           ),
