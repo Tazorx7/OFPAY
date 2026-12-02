@@ -1,6 +1,6 @@
 # OFPAY API contract
 
-**Status:** agreed P0 and P1 decisions (see `PRD.md` §§20–21). This document replaces the tentative proposals in PRD §11 where they differ. No implementation code exists yet.
+**Status:** agreed P0 and P1 decisions (see `PRD.md` §§20–21). This document replaces the tentative proposals in PRD §11 where they differ. The engine and its C ABI are implemented (`crates/payment-engine`, `crates/payment-engine-ffi`, see [`FFI.md`](FFI.md)); the Axum service and database are not yet, so this is the contract they will implement.
 
 ## 1. Conventions
 
@@ -169,6 +169,6 @@ Locked values (P1 confirmations; see PRD §21):
 
 ## 5. QR payload and on-chain contract (P1-2 / P1-5)
 
-- QR encodes **raw binary CBOR** in byte mode with a small `OFPAY1` magic/version header; base64url text is only for logs and golden vectors.
+- QR encodes **raw binary CBOR** in byte mode with a small `OFPAY1` magic/version header; base64url text is only for logs and golden vectors. The exact encoding, decode/verify and creation calls Dart uses are in [`FFI.md`](FFI.md).
 - Budget: **600 bytes target / 800 bytes hard cap** at ECC level **M**; the golden-vector CI check fails above target. Compact 8-byte `key_id` is the first mitigation. No animated/multi-frame QR in MVP.
 - The Solidity contract stores **`bytes32 txId` only** (the P0-03 SHA-256 hash), emits `TransactionRegistered(txId indexed, submitter, timestamp)`, reverts with `AlreadyRegistered` on duplicates (backend maps a matching-hash revert to success), is callable only by an allowlisted backend signer, and has **no pause/admin function** in MVP. No amounts, wallet IDs or identities on-chain.

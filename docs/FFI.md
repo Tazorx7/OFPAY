@@ -1,0 +1,323 @@
+# OFPAY engine FFI (C ABI) reference
+
+**Status:** describes `crates/payment-engine-ffi` as implemented on `master`, plus the
+creation/preflight additions proposed in PR #19. Functions are marked with their status:
+
+- **stable** — exported on `master` and covered by tests.
+- **v2 (pending #19)** — proposed in PR #19; the symbol does not exist on `master` yet.
+  Calling it there fails at the dynamic-link stage (undefined symbol).
+
+The engine is the **only** owner of canonical CBOR, domain separation, hashing and
+Ed25519. Dart/Flutter calls this ABI and never builds or hashes signed bytes itself.
+The sibling rule and component boundaries are in [`architecture.md`](architecture.md).
+
+## 1. Build and load
+
+`payment-engine-ffi` builds as both `cdylib` and `rlib` (`crates/payment-engine-ffi/Cargo.toml`):
+
+```bash
+cargo build -p payment-engine-ffi --release
+# target/release/libpayment_engine_ffi.so   (Linux/Android)
+# target/release/libpayment_engine_ffi.dylib (macOS/iOS)
+# target/release/payment_engine_ffi.dll     (Windows)
+```
+
+All symbols are `extern "C"` and `#[no_mangle]`. From Dart:
+
+```dart
+final lib = DynamicLibrary.open('libpayment_engine_ffi.so');
+final free = lib.lookupFunction<Void Function(Pointer<Utf8>), void Function(Pointer<Utf8>)>(
+  'ofpay_string_free',
+);
+```
+
+Functions are stateless and reentrant: they take no locks, keep no globals and may be
+called from any thread. Malformed input is returned as an error value; a Rust panic
+aborts rather than unwinding into the caller.
+
+## 2. Memory and string ownership
+
+Every fallible entry point returns a **freshly allocated, NUL-terminated UTF-8 JSON
+string** owned by Rust. Release it exactly once with `ofpay_string_free(ptr)` — never
+with `libc::free`, and never read it after freeing. `ofpay_string_free(null)` is a no-op.
+
+Input pointers must be null or point to a NUL-terminated UTF-8 string valid for the
+duration of the call. A null or non-UTF-8 input never crashes; it returns a
+`PAYLOAD_MALFORMED` error envelope.
+
+> Input-size cap: PR #21 adds a **64 KiB** limit on parsed input, rejected before
+> JSON/CBOR work. Real QRs are ≤ 800 bytes (`QR_HARD_CAP`); keep inputs small.
+
+## 3. Response envelope
+
+Every string-returning function uses one of exactly two shapes:
+
+```json
+{"ok": true,  "data": { }}
+```
+
+```json
+{"ok": false, "error": { "code": "PAYLOAD_MALFORMED", "message": "expected 32-byte hex" } }
+```
+
+- `ok` is always present; `data` and `error` are mutually exclusive.
+- Branch on `error.code` (stable UPPER_SNAKE); treat `message` as human-readable only.
+- No exception or panic crosses the boundary for malformed input; errors are values.
+
+## 4. Conventions
+
+- **Byte fields in JSON are lower-case hex** (`serde` DTOs decode them), never base64.
+- `schema_version` is `u16`; when omitted it defaults to the engine's current
+  `SCHEMA_VERSION` (`1`).
+- Money is integer **pesewas** (`u64`); `currency` is `"GHS"`.
+- Timestamps are **Unix seconds** (`i64`) inside signed payloads.
+- Expected raw lengths: ids/nonce **16 B**, `key_id` **8 B**, hashes/public keys **32 B**,
+  signatures **64 B**. The engine validates lengths where it matters and returns
+  `PAYLOAD_MALFORMED` otherwise.
+- QR payloads are raw binary CBOR with an `OFPAY1` header; hex is only the transport
+  across this ABI. Budget is 600 B target / 800 B hard cap at ECC M.
+
+## 5. Function reference
+
+| Function | Status | Input | Output (`data`) |
+| --- | --- | --- | --- |
+| `ofpay_string_free(ptr)` | stable | pointer | — |
+| `ofpay_tx_id_from_payment_cbor_hex(hex)` | stable | hex string | `{tx_id}` |
+| `ofpay_decode_qr(qr_hex)` | stable | hex string | decoded payment summary |
+| `ofpay_verify_qr(json)` | stable | JSON | `{tx_id, amount_minor, …}` |
+| `ofpay_abi_version()` | v2 (#19) | — | `u32` (not JSON) |
+| `ofpay_payment_signing_bytes(json)` | v2 (#19) | JSON | `{signing_bytes_hex}` |
+| `ofpay_allowance_signing_bytes(json)` | v2 (#19) | JSON | `{signing_bytes_hex}` |
+| `ofpay_allowance_hash(json)` | v2 (#19) | JSON | `{allowance_hash_hex}` |
+| `ofpay_tx_id_from_payment_json(json)` | v2 (#19) | JSON | `{tx_id}` |
+| `ofpay_encode_qr(json)` | v2 (#19) | JSON | `{qr_hex}` |
+| `ofpay_check_tx_id(json)` | v2 (#19) | JSON | `{valid: true}` |
+
+### 5.1 `ofpay_decode_qr(qr_hex)` — stable
+
+Decodes an `OFPAY1` QR without verifying signatures. Use it for previews only; never
+treat its output as trusted.
+
+```json
+// data
+{
+  "tx_id": "457a8168…",
+  "amount_minor": 3000,
+  "counter": 7,
+  "currency": "GHS",
+  "sender_wallet_id_hex": "c3c3…",
+  "recipient_wallet_id_hex": "e5e5…",
+  "sender_device_id_hex": "d4d4…",
+  "allowance_id_hex": "a1a1…",
+  "payment_signature_hex": "e3b3…",
+  "allowance_signature_hex": "f812…"
+}
+```
+
+`tx_id` is recomputed as `hex(SHA-256(domain ‖ canonical_payment_bytes))`; it is not a
+signed field. Malformed CBOR, wrong header, wrong array length, non-canonical bytes or
+an unsupported `schema_version` return `PAYLOAD_MALFORMED` / `SCHEMA_UNSUPPORTED`.
+
+### 5.2 `ofpay_verify_qr(json)` — stable
+
+Offline verification performed by the recipient before showing `LOCALLY_VERIFIED`.
+
+```json
+{
+  "qr_hex": "4f4650415931…",
+  "issuer_public_hex": "d04ab2…",        // pinned backend issuer key (32 B)
+  "device_public_hex": "a09aa5…",        // sender's registered device key (32 B)
+  "server_now": 1700000000,              // last-known server time (advisory)
+  "expected_chain_context": "ofpay-devnet"
+}
+```
+
+```json
+// data
+{
+  "tx_id": "457a8168…",
+  "amount_minor": 3000,
+  "sender_wallet_id_hex": "c3c3…",
+  "recipient_wallet_id_hex": "e5e5…",
+  "counter": 7
+}
+```
+
+Checks, in order: issuer signature over the allowance; sender signature over the
+payment; both `key_id`s equal `key_id(device_public)`; payment↔allowance binding
+(ids, nonce, wallet/device); `allowance_hash`; amount/currency/cap; `chain_context`;
+expiry. Failures map to `SIGNATURE_INVALID`, `ALLOWANCE_MISMATCH`, `AMOUNT_INVALID`,
+`PAYLOAD_MALFORMED` (chain context) or `EXPIRED`. `server_now` is advisory — the backend
+remains the authority on expiry.
+
+### 5.3 `ofpay_tx_id_from_payment_cbor_hex(hex)` — stable
+
+Takes the **plain struct CBOR** of a `Payment` (short keys such as `v`/`ai`/`a`), not the
+domain-prefixed signed bytes. The engine re-encodes it canonically and hashes
+`domain ‖ canonical_bytes`. Prefer `ofpay_tx_id_from_payment_json` (v2) when you have
+field values rather than CBOR.
+
+### 5.4 Creation/preflight functions — v2 (pending #19)
+
+These let the sender produce a real QR. Byte fields are hex; the engine converts the
+JSON to engine structs, so Dart never touches CBOR.
+
+**`ofpay_payment_signing_bytes(json)`** → `{ "signing_bytes_hex": "6f66706179…" }`
+returns the exact domain-prefixed bytes (`ofpay/payment/v1` + canonical CBOR) the
+device key signs. The output equals `payment.canonical_hex` in the golden vectors.
+
+**`ofpay_allowance_signing_bytes(json)`** → `{ "signing_bytes_hex": "…" }` — the same for
+an allowance (issuer-signed). Equals `allowance.canonical_hex`.
+
+**`ofpay_allowance_hash(json)`** → `{ "allowance_hash_hex": "…" }` — `SHA-256` of the
+allowance signing bytes. A payment binds this value, so the sender can fill
+`allowance_hash` without hashing anything itself.
+
+**`ofpay_tx_id_from_payment_json(json)`** → `{ "tx_id": "…" }` — tx_id from a payment
+object, no CBOR in Dart.
+
+**`ofpay_check_tx_id(json)`** — backend-style preflight:
+
+```json
+{ "payment": { /* Payment */ }, "submitted_tx_id": "457a8168…" }
+```
+
+Matching id → `{ "valid": true }`; mismatch → `TX_ID_MISMATCH`.
+
+**`ofpay_encode_qr(json)`** assembles the `OFPAY1` QR:
+
+```json
+{
+  "payment": { /* Payment */ },
+  "payment_signature_hex": "e3b3…",   // 64 B, device key over payment signing bytes
+  "allowance": { /* Allowance */ },
+  "allowance_signature_hex": "f812…"  // 64 B, issuer key over allowance signing bytes
+}
+```
+
+Returns `{ "qr_hex": "4f4650415931…" }`. Re-encoding the committed vector reproduces the
+exact `payment_qr.hex` bytes, so this path is byte-identical to the reference encoder.
+
+**`ofpay_abi_version()`** returns `2` and takes no arguments. Call it once at load and
+refuse to run against a mismatch. (`master` has no version symbol; adding it is the
+first v2 step.)
+
+### 5.5 Payment and Allowance JSON
+
+Used by every v2 function. Field names are the Rust struct names; the CBOR short key is
+shown for reference only — Dart sends the long names.
+
+`Payment`:
+
+| JSON field | Type | CBOR | Notes |
+| --- | --- | --- | --- |
+| `schema_version` | u16 | `v` | defaults to `1` |
+| `allowance_id` | hex 16 B | `ai` | |
+| `allowance_nonce` | hex 16 B | `an` | |
+| `allowance_hash` | hex 32 B | `ah` | from `ofpay_allowance_hash` |
+| `sender_wallet_id` | hex 16 B | `sw` | |
+| `sender_device_id` | hex 16 B | `sd` | |
+| `sender_key_id` | hex 8 B | `sk` | `key_id(device_public)` |
+| `recipient_wallet_id` | hex 16 B | `rw` | |
+| `amount_minor` | u64 | `a` | pesewas, `> 0` |
+| `currency` | string | `c` | `"GHS"` |
+| `counter` | u64 | `co` | device-wide, monotonic |
+| `created_at_device` | i64 | `ct` | Unix seconds, advisory |
+| `expires_at` | i64 | `ex` | Unix seconds |
+| `chain_context` | string | `cc` | e.g. `"ofpay-devnet"` |
+
+`Allowance`:
+
+| JSON field | Type | CBOR | Notes |
+| --- | --- | --- | --- |
+| `schema_version` | u16 | `v` | defaults to `1` |
+| `issuer_key_id` | hex 8 B | `ik` | |
+| `allowance_id` | hex 16 B | `ai` | |
+| `nonce` | hex 16 B | `n` | |
+| `wallet_id` | hex 16 B | `w` | |
+| `device_id` | hex 16 B | `di` | |
+| `key_id` | hex 8 B | `k` | |
+| `max_amount_minor` | u64 | `am` | allowance cap |
+| `currency` | string | `c` | `"GHS"` |
+| `not_before` | i64 | `nb` | Unix seconds |
+| `expires_at` | i64 | `ex` | Unix seconds |
+| `mode` | string | `m` | `"multi_spend"` (default) or `"single_use"` |
+
+Caps (allowance 10,000 pesewas, wallet 500,000, 5-minute contest window) are enforced
+by the API/database layer, not by this structural ABI.
+
+## 6. Error codes
+
+The FFI reuses `EngineError::api_code()` and adds `PAYLOAD_MALFORMED` for parse,
+hex-length and pointer failures. Codes seen at this boundary:
+
+| Code | Meaning |
+| --- | --- |
+| `PAYLOAD_MALFORMED` | Null/non-UTF-8 input, bad hex, bad CBOR/JSON, non-canonical bytes, chain-context mismatch |
+| `SCHEMA_UNSUPPORTED` | `schema_version` ≠ engine `SCHEMA_VERSION` |
+| `SIGNATURE_INVALID` | Ed25519 verification failed (`verify_strict`) |
+| `TX_ID_MISMATCH` | Recomputed `tx_id` ≠ submitted |
+| `AMOUNT_INVALID` | Zero amount, wrong currency, or exceeds allowance cap |
+| `ALLOWANCE_MISMATCH` | Field binding / `key_id` / `allowance_hash` mismatch |
+| `EXPIRED` | Payment or allowance expired (strict, no grace) |
+| `RECIPIENT_UNKNOWN` | Reserved; recipient resolution is a server concern |
+| `DUPLICATE_TX`, `DUPLICATE_TX_DIFFERENT_PAYLOAD` | Stateful; server/DB layer |
+| `COUNTER_REPLAY`, `ALLOWANCE_EXHAUSTED` | Stateful; `validate_payment`/server layer |
+| `IDEMPOTENCY_CONFLICT` | Stateful; server layer |
+
+Stateful codes share the enum so the backend and FFI speak one vocabulary, but this ABI
+does not itself track counters or balances.
+
+## 7. Flows
+
+### 7.1 Recipient: verify a scanned QR (stable)
+
+1. `ofpay_decode_qr(qr_hex)` for an optional preview.
+2. `ofpay_verify_qr({qr_hex, issuer_public_hex, device_public_hex, server_now, expected_chain_context})`.
+3. On `ok: true`, show the amount and store the item as `PENDING_SYNC`. Never imply settlement.
+
+### 7.2 Sender: build a QR (v2, pending #19)
+
+1. Call `ofpay_allowance_hash(allowance)` → `allowance_hash_hex`.
+2. Build the `Payment` JSON (recipient wallet, amount, counter, expiry, `allowance_hash`).
+3. `ofpay_payment_signing_bytes(payment)` → sign those bytes with the device Ed25519 key → 64-byte signature.
+4. `ofpay_encode_qr({payment, payment_signature_hex, allowance, allowance_signature_hex})` → `qr_hex`.
+5. Render `qr_hex` as bytes in the QR. The engine has done all canonical encoding.
+
+`ofpay_allowance_signing_bytes` is for the issuer side (backend) or for tests; the device
+only ever signs payment bytes.
+
+## 8. Tests and golden vectors
+
+- `crates/payment-engine-ffi/tests/vectors_ffi.rs` — decode/verify against `tests/vectors/v1/vectors.json`.
+- `crates/payment-engine-ffi/tests/creation_ffi.rs` (PR #19) — signing bytes equal
+  `canonical_hex`, `allowance_hash` equals the payment binding, `encode_qr` reproduces
+  `payment_qr.hex`, `tx_id` matches, `check_tx_id` accepts/rejects, null inputs rejected.
+- `crates/payment-engine-ffi/tests/hardening_ffi.rs` (PR #21) — oversized/non-UTF-8/empty
+  input, envelope shape, and a stable `EngineError → code` map.
+
+```bash
+cargo test -p payment-engine -p payment-engine-ffi
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+CI (`.github/workflows/ci.yml`) runs the same on every PR; `ci-gate` is required on
+`main` and `master`. `tests/vectors/v1/` is frozen — only the engine generator writes it,
+and a schema bump creates `v2/`.
+
+## 9. Versioning
+
+The ABI is additive where possible. Breaking changes (renamed fields, changed envelope,
+different signing bytes) bump `OFPAY_FFI_ABI`; v2 introduces `ofpay_abi_version()` so
+Dart can refuse an incompatible library at load. Until #19 lands, `master` has no version
+symbol; consumers should probe for `ofpay_abi_version` and fall back to the stable
+decode/verify surface only.
+
+## 10. Pending changes
+
+| PR | Adds | Doc impact |
+| --- | --- | --- |
+| #19 | v2 creation/preflight symbols, `ofpay_abi_version()`, Payment/Allowance DTOs | flip v2 rows to stable; remove load-guard caveat |
+| #20 | engine RFC 8032 KATs + zeroizing primitives (no ABI change) | none here |
+| #21 | 64 KiB input cap, envelope/error-contract tests | confirm the §2 cap note |

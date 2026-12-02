@@ -1,20 +1,21 @@
 # OFPAY architecture (agreed P0 and P1 decisions)
 
-**Status:** agreed P0 and P1 decisions (see `PRD.md` §§20–21). This is a design record only — no application code exists yet. It refines PRD §§6, 8, 12 and 14. The §5 blockchain gate is **reaffirmed**: Besu/QBFT stays in the MVP; DevOps will add initial infrastructure later.
+**Status:** agreed P0 and P1 decisions (see `PRD.md` §§20–21). This refines PRD §§6, 8, 12 and 14. The **payment engine, its FFI layer, golden vectors and CI are implemented on `master`**; the Axum service, database migrations and chain worker are not yet. The §5 blockchain gate is **reaffirmed**: Besu/QBFT stays in the MVP; DevOps will add initial infrastructure later.
 
 ## 1. Components and boundaries
 
 | Path | Owns | Depends on |
 | --- | --- | --- |
 | `apps/mobile/` (Flutter) | UI, QR, SQLite, key storage, local states `CREATED → LOCALLY_VERIFIED → PENDING_SYNC` | `payment-engine` via FFI; API over HTTP |
-| `crates/payment-engine/` (Rust) | Canonical CBOR, domain separation, Ed25519 sign/verify, SHA-256, allowance/payment structural validation, counter-check primitives, golden-vector generator | Crypto/serde crates only — no HTTP, SQL, clock or chain |
+| `crates/payment-engine/` (Rust) | Canonical CBOR, domain separation, Ed25519 sign/verify, SHA-256, `key_id`, allowance/payment structural validation, counter-check primitives, golden-vector generator | Crypto/serde crates only — no HTTP, SQL, clock or chain |
+| `crates/payment-engine-ffi/` (Rust, `cdylib` + `rlib`) | JSON-over-C ABI for Dart: DTO↔engine conversion, response/error envelope, ABI version; all canonical encoding stays in `payment-engine` | `payment-engine` only |
 | `services/api/` (Rust/Axum) | Auth, wallets, devices, key rotation/revocation, allowances, sync validation, conflict/review, admin management, chain outbox, status APIs | `payment-engine`, Postgres, contract ABI |
 | `database/` | SQL migrations and seeds | Postgres |
 | `blockchain/` | Besu/QBFT config, Solidity contract, deploy scripts | Accepted claims only |
-| `infrastructure/` | Podman compose, CI (added later by DevOps) | All of the above |
+| `infrastructure/` | Podman compose, CI (initial CI lives in `.github/workflows/ci.yml`) | All of the above |
 | `tests/vectors/v1/` | Golden vectors: canonical bytes, signatures, hashes, negative cases, QR-size fixture | Engine generator; shared by backend/mobile |
 
-**Rule:** canonical encoding and validation primitives exist **only** in `payment-engine`. Dart and Axum call them; they never reimplement them. Anchor: PRD §19 — no offline consensus; chain is a notary, not a validator.
+**Rule:** canonical encoding and validation primitives exist **only** in `payment-engine`. Dart and Axum call them; they never reimplement them. The Dart calling convention is the C ABI in [`FFI.md`](FFI.md). Anchor: PRD §19 — no offline consensus; chain is a notary, not a validator.
 
 ## 2. Engine contract (P0 #3–#4, P1 #2–#4)
 
@@ -27,7 +28,7 @@
 - Payment QR envelope carries the **full signed allowance** plus the signed payment; the payment binds `allowance_hash` so substitution is detected offline. QR encoding is raw binary CBOR with an `OFPAY1` header, ECC M, 600 B target / 800 B hard cap (P1-2).
 - Recipient-ID QR is signed with the recipient's device key; binds wallet ID (not device ID) so device rotation does not invalidate it.
 - Mobile obtains issuer public keys from `GET /config/keys` with a pinned copy in the app build.
-- **Golden vectors (P1-4):** full set for allowance, payment, wallet-ID QR and enrolment challenge, plus negative cases (tampering, wrong domain, unknown version, expiry, replayed counter) and a representative GH₵30 QR-size fixture. An engine generator writes checked-in files under `tests/vectors/v1/`; CI fails on drift. Dedicated **test-only** Ed25519 keys plus RFC 8032 primitives. `v1/` is immutable; a schema bump creates `v2/` so outstanding old-format allowances remain regression-tested. When DevOps lands CI, the vectors job becomes a **required** status check on `main` and `master`.
+- **Golden vectors (P1-4):** full set for allowance, payment, wallet-ID QR and enrolment challenge, plus negative cases (tampering, wrong domain, unknown version, expiry, replayed counter) and a representative GH₵30 QR-size fixture. An engine generator writes checked-in files under `tests/vectors/v1/`; CI fails on drift. Dedicated **test-only** Ed25519 keys plus RFC 8032-compatible primitives. `v1/` is immutable; a schema bump creates `v2/` so outstanding old-format allowances remain regression-tested. CI (`.github/workflows/ci.yml`) runs the engine and FFI tests on every PR, drift against the committed vectors is caught by `crates/payment-engine/tests/vectors.rs`, and `ci-gate` is a required status check on `main` and `master`.
 
 ## 3. Data model
 
@@ -112,4 +113,4 @@ Mobile sees the PRD states plus coarse `chain_status` (`held`, `submitted`, `con
 - **PRD §5 gate: RESOLVED.** Besu/QBFT stays in the MVP; DevOps adds initial infrastructure later.
 - App admins named: `Tazorx7`, `asarepok`, `Neequaye279` (all write collaborators); the list is changeable via `/admins`.
 - Caps locked: 10,000 pesewas allowance, 500,000 pesewas wallet, 5-minute contest window.
-- P1 decisions all recorded in PRD §21. Status checks remain unset until DevOps lands CI; the golden-vector job becomes required then.
+- P1 decisions all recorded in PRD §21. CI is live in `.github/workflows/ci.yml`; `ci-gate` (fmt, clippy, workspace tests, `cargo audit`, Flutter, secrets) is required on `main` and `master`.
