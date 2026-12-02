@@ -1,5 +1,24 @@
 //! C ABI for Dart/Flutter. JSON in, JSON out to keep the boundary simple and
 //! avoid reimplementing canonical CBOR in Dart.
+//!
+//! Every fallible entry point returns a freshly allocated JSON string of the form
+//! `{"ok":true,"data":{...}}` or `{"ok":false,"error":{"code":"...","message":"..."}}`.
+//! The caller must release that string with [`ofpay_string_free`]. Byte fields in
+//! input/output JSON are lower-case hex, so Dart never builds canonical CBOR.
+//!
+//! ABI (`ofpay_abi_version()`, currently 2):
+//!
+//! - `ofpay_abi_version() -> u32` — ABI guard, call once at load.
+//! - `ofpay_string_free(ptr)` — release any string returned here.
+//! - `ofpay_tx_id_from_payment_cbor_hex(hex)` — tx_id from raw Payment CBOR.
+//! - `ofpay_tx_id_from_payment_json(json)` — tx_id from a Payment object.
+//! - `ofpay_payment_signing_bytes(json) -> {signing_bytes_hex}` — bytes to sign.
+//! - `ofpay_allowance_signing_bytes(json) -> {signing_bytes_hex}` — bytes to sign.
+//! - `ofpay_allowance_hash(json) -> {allowance_hash_hex}` — 32-byte allowance hash.
+//! - `ofpay_encode_qr(json) -> {qr_hex}` — assemble an `OFPAY1` QR.
+//! - `ofpay_decode_qr(hex) -> {...}` — inspect an `OFPAY1` QR.
+//! - `ofpay_verify_qr(json) -> {...}` — offline signature/structure verification.
+//! - `ofpay_check_tx_id(json) -> {valid:true}` — backend-style tx_id preflight.
 
 use payment_engine::{self as engine, EngineError};
 use serde::{Deserialize, Serialize};
@@ -62,13 +81,29 @@ fn engine_err(e: EngineError) -> *mut c_char {
     err(e.api_code(), format!("{:?}", e))
 }
 
+/// Upper bound on any input string accepted over the ABI. A real OFPAY1 QR is
+/// capped at `engine::QR_HARD_CAP` bytes and its JSON form is a few KiB, so this
+/// only rejects pathological or hostile inputs before they are parsed.
+const MAX_INPUT_BYTES: usize = 64 * 1024;
+
+/// # Safety
+/// `ptr` must be null or point to a NUL-terminated byte sequence that stays
+/// valid for the duration of the call. Non-UTF-8 and oversized inputs are
+/// rejected as `PAYLOAD_MALFORMED`.
 fn read_cstr<'a>(ptr: *const c_char) -> Result<&'a str, *mut c_char> {
     if ptr.is_null() {
         return Err(err("PAYLOAD_MALFORMED", "null pointer"));
     }
-    unsafe { CStr::from_ptr(ptr) }
+    let s = unsafe { CStr::from_ptr(ptr) }
         .to_str()
-        .map_err(|e| err("PAYLOAD_MALFORMED", e.to_string()))
+        .map_err(|e| err("PAYLOAD_MALFORMED", e.to_string()))?;
+    if s.len() > MAX_INPUT_BYTES {
+        return Err(err(
+            "PAYLOAD_MALFORMED",
+            format!("input exceeds {MAX_INPUT_BYTES} bytes"),
+        ));
+    }
+    Ok(s)
 }
 
 /// # Safety
@@ -222,4 +257,299 @@ fn hex32(s: &str) -> Result<[u8; 32], *mut c_char> {
     bytes
         .try_into()
         .map_err(|_| err("PAYLOAD_MALFORMED", "expected 32-byte hex"))
+}
+
+// ---------------------------------------------------------------------------
+// ABI version
+// ---------------------------------------------------------------------------
+
+/// Bumped whenever this JSON-over-C surface changes incompatibly. Dart can call
+/// `ofpay_abi_version()` once at load and refuse to run against a mismatch.
+pub const OFPAY_FFI_ABI: u32 = 2;
+
+/// Returns the ABI version. Takes no arguments, allocates nothing, never fails.
+#[no_mangle]
+pub extern "C" fn ofpay_abi_version() -> u32 {
+    OFPAY_FFI_ABI
+}
+
+// ---------------------------------------------------------------------------
+// Creation / preflight DTOs.
+//
+// Byte fields are hex strings so Dart never builds canonical CBOR itself: it
+// hands over field values, the engine does all canonical encoding.
+// ---------------------------------------------------------------------------
+
+fn schema_version_default() -> u16 {
+    engine::SCHEMA_VERSION
+}
+
+fn hex_vec(s: &str) -> Result<Vec<u8>, *mut c_char> {
+    hex::decode(s).map_err(|e| err("PAYLOAD_MALFORMED", e.to_string()))
+}
+
+fn hex64(s: &str) -> Result<[u8; 64], *mut c_char> {
+    let bytes = hex_vec(s)?;
+    bytes
+        .try_into()
+        .map_err(|_| err("PAYLOAD_MALFORMED", "expected 64-byte hex"))
+}
+
+fn parse_json<T: for<'de> Deserialize<'de>>(ptr: *const c_char) -> Result<T, *mut c_char> {
+    let s = read_cstr(ptr)?;
+    serde_json::from_str(s).map_err(|e| err("PAYLOAD_MALFORMED", e.to_string()))
+}
+
+#[derive(Deserialize)]
+struct PaymentDto {
+    #[serde(default = "schema_version_default")]
+    schema_version: u16,
+    allowance_id: String,
+    allowance_nonce: String,
+    allowance_hash: String,
+    sender_wallet_id: String,
+    sender_device_id: String,
+    sender_key_id: String,
+    recipient_wallet_id: String,
+    amount_minor: u64,
+    currency: String,
+    counter: u64,
+    created_at_device: i64,
+    expires_at: i64,
+    chain_context: String,
+}
+
+impl PaymentDto {
+    fn into_payment(self) -> Result<engine::Payment, *mut c_char> {
+        Ok(engine::Payment {
+            schema_version: self.schema_version,
+            allowance_id: hex_vec(&self.allowance_id)?,
+            allowance_nonce: hex_vec(&self.allowance_nonce)?,
+            allowance_hash: hex_vec(&self.allowance_hash)?,
+            sender_wallet_id: hex_vec(&self.sender_wallet_id)?,
+            sender_device_id: hex_vec(&self.sender_device_id)?,
+            sender_key_id: hex_vec(&self.sender_key_id)?,
+            recipient_wallet_id: hex_vec(&self.recipient_wallet_id)?,
+            amount_minor: self.amount_minor,
+            currency: self.currency,
+            counter: self.counter,
+            created_at_device: self.created_at_device,
+            expires_at: self.expires_at,
+            chain_context: self.chain_context,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct AllowanceDto {
+    #[serde(default = "schema_version_default")]
+    schema_version: u16,
+    issuer_key_id: String,
+    allowance_id: String,
+    nonce: String,
+    wallet_id: String,
+    device_id: String,
+    key_id: String,
+    max_amount_minor: u64,
+    currency: String,
+    not_before: i64,
+    expires_at: i64,
+    /// "multi_spend" (default) or "single_use".
+    #[serde(default)]
+    mode: Option<String>,
+}
+
+impl AllowanceDto {
+    fn into_allowance(self) -> Result<engine::Allowance, *mut c_char> {
+        let mode = match self.mode.as_deref() {
+            None | Some("multi_spend") | Some("multi") => engine::AllowanceMode::MultiSpend,
+            Some("single_use") | Some("single") => engine::AllowanceMode::SingleUse,
+            Some(other) => {
+                return Err(err(
+                    "PAYLOAD_MALFORMED",
+                    format!("unknown allowance mode: {other}"),
+                ))
+            }
+        };
+        Ok(engine::Allowance {
+            schema_version: self.schema_version,
+            issuer_key_id: hex_vec(&self.issuer_key_id)?,
+            allowance_id: hex_vec(&self.allowance_id)?,
+            nonce: hex_vec(&self.nonce)?,
+            wallet_id: hex_vec(&self.wallet_id)?,
+            device_id: hex_vec(&self.device_id)?,
+            key_id: hex_vec(&self.key_id)?,
+            max_amount_minor: self.max_amount_minor,
+            currency: self.currency,
+            not_before: self.not_before,
+            expires_at: self.expires_at,
+            mode,
+        })
+    }
+}
+
+#[derive(Serialize)]
+struct SigningBytesOut {
+    signing_bytes_hex: String,
+}
+
+/// Returns the exact domain-prefixed bytes the sender must sign for a payment,
+/// hex-encoded. Dart signs these bytes with the device key, then passes the
+/// signature to `ofpay_encode_qr`.
+#[no_mangle]
+pub extern "C" fn ofpay_payment_signing_bytes(input_json: *const c_char) -> *mut c_char {
+    let dto: PaymentDto = match parse_json(input_json) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let payment = match dto.into_payment() {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    match engine::signing_bytes(&payment) {
+        Ok(bytes) => ok(SigningBytesOut {
+            signing_bytes_hex: hex::encode(bytes),
+        }),
+        Err(e) => engine_err(e),
+    }
+}
+
+/// Same as `ofpay_payment_signing_bytes`, but for an allowance (issuer signs it).
+#[no_mangle]
+pub extern "C" fn ofpay_allowance_signing_bytes(input_json: *const c_char) -> *mut c_char {
+    let dto: AllowanceDto = match parse_json(input_json) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let allowance = match dto.into_allowance() {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    match engine::signing_bytes(&allowance) {
+        Ok(bytes) => ok(SigningBytesOut {
+            signing_bytes_hex: hex::encode(bytes),
+        }),
+        Err(e) => engine_err(e),
+    }
+}
+
+#[derive(Serialize)]
+struct AllowanceHashOut {
+    allowance_hash_hex: String,
+}
+
+/// SHA-256 of the allowance's domain-prefixed signing bytes, hex-encoded. A
+/// payment binds this value, so the sender needs it without hashing anything
+/// itself. The engine stays the only owner of hashing.
+#[no_mangle]
+pub extern "C" fn ofpay_allowance_hash(input_json: *const c_char) -> *mut c_char {
+    let dto: AllowanceDto = match parse_json(input_json) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let allowance = match dto.into_allowance() {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    match engine::allowance_hash(&allowance) {
+        Ok(hash) => ok(AllowanceHashOut {
+            allowance_hash_hex: hex::encode(hash),
+        }),
+        Err(e) => engine_err(e),
+    }
+}
+
+/// tx_id from a JSON payment object (hex byte fields).
+#[no_mangle]
+pub extern "C" fn ofpay_tx_id_from_payment_json(input_json: *const c_char) -> *mut c_char {
+    let dto: PaymentDto = match parse_json(input_json) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let payment = match dto.into_payment() {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    match engine::tx_id(&payment) {
+        Ok(tx_id) => ok(TxIdOut { tx_id }),
+        Err(e) => engine_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct EncodeQrInput {
+    payment: PaymentDto,
+    payment_signature_hex: String,
+    allowance: AllowanceDto,
+    allowance_signature_hex: String,
+}
+
+#[derive(Serialize)]
+struct EncodeQrOut {
+    qr_hex: String,
+}
+
+/// Assembles an `OFPAY1` QR from a payment, its signature, an allowance and its
+/// signature. All canonical encoding happens here, in the engine.
+#[no_mangle]
+pub extern "C" fn ofpay_encode_qr(input_json: *const c_char) -> *mut c_char {
+    let input: EncodeQrInput = match parse_json(input_json) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let payment = match input.payment.into_payment() {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let allowance = match input.allowance.into_allowance() {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    let payment_signature = match hex64(&input.payment_signature_hex) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let allowance_signature = match hex64(&input.allowance_signature_hex) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    match engine::encode_qr(
+        &payment,
+        &payment_signature,
+        &allowance,
+        &allowance_signature,
+    ) {
+        Ok(bytes) => ok(EncodeQrOut {
+            qr_hex: hex::encode(bytes),
+        }),
+        Err(e) => engine_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct CheckTxIdInput {
+    payment: PaymentDto,
+    submitted_tx_id: String,
+}
+
+#[derive(Serialize)]
+struct CheckTxIdOut {
+    valid: bool,
+}
+
+/// Backend-style preflight: confirms the submitted tx_id matches the payment.
+#[no_mangle]
+pub extern "C" fn ofpay_check_tx_id(input_json: *const c_char) -> *mut c_char {
+    let input: CheckTxIdInput = match parse_json(input_json) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let payment = match input.payment.into_payment() {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    match engine::check_tx_id(&payment, &input.submitted_tx_id) {
+        Ok(()) => ok(CheckTxIdOut { valid: true }),
+        Err(e) => engine_err(e),
+    }
 }

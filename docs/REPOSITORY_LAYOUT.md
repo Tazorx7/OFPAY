@@ -23,10 +23,10 @@ ofpay/
 │   └── payment-engine-ffi/            # C — JSON-over-C ABI consumed by Dart
 │       ├── src/                       # C — cdylib + rlib
 │       └── tests/                     # C — FFI vector/hardening tests
-├── blockchain/                        # D
-│   ├── contracts/                     # D — Solidity notary contract
-│   ├── scripts/                       # D — deploy/call scripts
-│   └── network/                       # D — Besu/QBFT node config
+├── blockchain/                        # D — notary + local QBFT guide
+│   ├── README.md                      # D — Besu Quickstart + deployment/smoke-test guide
+│   ├── contracts/                     # D — Foundry: src/, test/, script/, foundry.toml
+│   └── network/                       # generated locally by Quickstart, gitignored
 ├── database/                          # B
 │   ├── migrations/                    # B — Postgres schema
 │   └── seeds/                         # B — wallet/caps/config seed data
@@ -46,7 +46,7 @@ ofpay/
     └── workflows/                     # DevOps — required ci-gate checks
 ```
 
-Root-level files (`README.md`, `LICENSE`, `.gitignore`) are shared and stay at the root; they are not workstream-owned directories.
+Root-level files (`README.md`, `LICENSE`, `.gitignore`, `.env.example`, `Cargo.toml`, `CONTRIBUTING.md`) are shared and stay at the root; they are not workstream-owned directories. `.env` and generated deployment material are ignored by Git.
 
 ## Collision rules
 

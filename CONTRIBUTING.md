@@ -5,8 +5,9 @@ Thank you for helping build OFPAY — a cryptographically secured offline peer-t
 ## Current phase: engine implemented, service pending
 
 The Rust workstream was unblocked. The cryptographic engine (`crates/payment-engine`),
-its C ABI (`crates/payment-engine-ffi`), golden vectors and CI are on `master`. The
-Flutter app under `apps/mobile/` is in progress.
+its C ABI (`crates/payment-engine-ffi`), golden vectors, CI and the Solidity notary
+(`blockchain/contracts`) are on `master` (the notary initially landed on `main` and is
+synced here). The Flutter app under `apps/mobile/` is in progress.
 
 - The Axum backend, database migrations and chain worker are **not yet implemented**;
   their contracts live in `docs/API.md` and `docs/architecture.md`.
@@ -67,7 +68,7 @@ Workstreams are areas of responsibility, not fixed assignments. Claim one only a
 - **A — Mobile application** (Flutter, Android, QR, SQLite).
 - **B — Backend and database** (Rust/Axum, PostgreSQL, migrations).
 - **C — Cryptographic payment engine** (Rust, Ed25519, hashing, canonical encoding) — implemented on `master`; changes must preserve the golden vectors and FFI contract.
-- **D — Blockchain infrastructure** (Besu/QBFT, Solidity contract) — DevOps will handle initial infrastructure.
+- **D — Blockchain infrastructure** (Besu/QBFT, Solidity contract) — notary contract and local deployment guide implemented; production network/infrastructure stays with DevOps.
 - **E — Integration, testing and documentation**.
 
 Agree on API contracts and database schemas before implementing in parallel (PRD §11–12).
@@ -77,7 +78,7 @@ Agree on API contracts and database schemas before implementing in parallel (PRD
 - [ ] Based on `master` (unless this is a promotion PR to `main`).
 - [ ] No direct pushes to protected branches.
 - [ ] Changes match the PRD scope; no real money, bank or mobile-money integrations.
-- [ ] Tests/demonstration steps described (and the relevant `cargo test` / `flutter test` output).
+- [ ] Tests/demonstration steps described (and the relevant `cargo test` / `flutter test` / `forge test` output).
 - [ ] No Copilot/bot authorship or co-authorship.
 - [ ] Branch deletion not requested without admin approval.
 - [ ] Documentation updated where behaviour or process changed.
