@@ -31,7 +31,7 @@ feature/*     ●───PR────●───────────PR�
 | Block force pushes | on | History cannot be rewritten. |
 | Block branch deletion | on | Branches cannot be deleted. |
 | Enforce protections for administrators | on | The owner is bound by the same rules. |
-| Required status checks | none yet | Will be added when DevOps introduces CI; do not add check names before the workflows exist, otherwise all PRs would be blocked. |
+| Required status checks | `ci-gate` (strict) | Branch must be up to date and the aggregate `ci-gate` check green before merge (fmt, clippy, workspace tests, `cargo audit`, Flutter, secrets/detect). |
 
 To inspect the live settings:
 
@@ -83,4 +83,4 @@ Copilot and other bots are not contributors and must not author or co-author com
 
 ## 7. Ownership
 
-`@Tazorx7` (Prince) is the repository admin and code owner. Workstream ownership and API/database contracts are decided by group discussion before implementation begins; the Rust workstream is currently on hold.
+`@Tazorx7` (Prince) is the repository admin and code owner. Workstream ownership and API/database contracts are decided by group discussion. The Rust engine and FFI layer are implemented; the Axum API, database and chain worker are still open workstreams.
