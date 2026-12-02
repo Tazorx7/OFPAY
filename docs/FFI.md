@@ -66,14 +66,15 @@ Every string-returning function uses one of exactly two shapes:
 
 ## 4. Conventions
 
-- **Byte fields in JSON are lower-case hex** (`serde` DTOs decode them), never base64.
+- **Byte fields in JSON are hex** (lower-case in output; decoding accepts either case), never base64.
 - `schema_version` is `u16`; when omitted it defaults to the engine's current
   `SCHEMA_VERSION` (`1`).
 - Money is integer **pesewas** (`u64`); `currency` is `"GHS"`.
 - Timestamps are **Unix seconds** (`i64`) inside signed payloads.
 - Expected raw lengths: ids/nonce **16 B**, `key_id` **8 B**, hashes/public keys **32 B**,
-  signatures **64 B**. The engine validates lengths where it matters and returns
-  `PAYLOAD_MALFORMED` otherwise.
+  signatures **64 B**. The engine enforces the fixed lengths it depends on (public keys,
+  signatures) and returns `PAYLOAD_MALFORMED` otherwise; the 16-byte UUID lengths are a
+  contract convention checked by the backend and vectors.
 - QR payloads are raw binary CBOR with an `OFPAY1` header; hex is only the transport
   across this ABI. Budget is 600 B target / 800 B hard cap at ECC M.
 
