@@ -7,6 +7,7 @@ use ciborium::value::{CanonicalValue, Value};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 pub mod sync;
 pub mod vectors;
@@ -244,8 +245,36 @@ pub fn verify<T: Signable>(
         .map_err(|_| EngineError::SignatureInvalid)
 }
 
+/// Derives the Ed25519 public key for a 32-byte seed.
+pub fn public_key_from_seed(seed: &[u8; 32]) -> [u8; 32] {
+    let seed = Zeroizing::new(*seed);
+    SigningKey::from_bytes(&seed).verifying_key().to_bytes()
+}
+
+/// Raw RFC 8032 Ed25519 signing over `message` verbatim.
+///
+/// Domain separation lives in [`signing_bytes`], which callers pass as
+/// `message`; this primitive lets the mobile layer sign the same bytes with a
+/// platform key and be verified by [`verify_raw`]. The temporary seed copy and
+/// the derived [`SigningKey`] are both zeroized on drop.
+pub fn sign_raw(seed: &[u8; 32], message: &[u8]) -> [u8; 64] {
+    let seed = Zeroizing::new(*seed);
+    SigningKey::from_bytes(&seed).sign(message).to_bytes()
+}
+
+/// Verifies a raw RFC 8032 Ed25519 signature. Signatures are checked strictly.
+pub fn verify_raw(
+    public_key: &[u8; 32],
+    message: &[u8],
+    signature: &[u8; 64],
+) -> Result<(), EngineError> {
+    let key = VerifyingKey::from_bytes(public_key).map_err(|_| EngineError::SignatureInvalid)?;
+    key.verify_strict(message, &Signature::from_bytes(signature))
+        .map_err(|_| EngineError::SignatureInvalid)
+}
+
 pub fn sign_with_seed<T: Signable>(seed: &[u8; 32], value: &T) -> Result<[u8; 64], EngineError> {
-    sign(&SigningKey::from_bytes(seed), value)
+    Ok(sign_raw(seed, &signing_bytes(value)?))
 }
 
 pub fn verify_with_public<T: Signable>(
@@ -253,8 +282,7 @@ pub fn verify_with_public<T: Signable>(
     value: &T,
     signature: &[u8; 64],
 ) -> Result<(), EngineError> {
-    let key = VerifyingKey::from_bytes(public_key).map_err(|_| EngineError::SignatureInvalid)?;
-    verify(&key, value, signature)
+    verify_raw(public_key, &signing_bytes(value)?, signature)
 }
 
 /// Backend-side structural and business checks. State and balance checks stay in Postgres.
