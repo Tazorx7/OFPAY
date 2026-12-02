@@ -310,13 +310,13 @@ different signing bytes) bump `OFPAY_FFI_ABI`. ABI v2 added `ofpay_abi_version()
 can call it once at load and refuse an incompatible library, and added the
 creation/preflight surface described in §5.4. The current version is `2`.
 
-## 10. Recent changes
+## 10. Merged engine changes
 
 | PR | Adds | Doc impact |
 | --- | --- | --- |
 | #19 (merged) | v2 creation/preflight symbols, `ofpay_abi_version()`, Payment/Allowance DTOs | this document now documents them as stable |
 | #21 (merged) | 64 KiB input cap, envelope/error-contract tests | §2 cap note applies to every entry point |
-| #20 (open) | engine RFC 8032 KATs + zeroizing primitives (no ABI change) | none here |
+| #20 (merged) | engine RFC 8032 KATs + zeroizing Ed25519 primitives (no ABI change) | none here; engine-level only |
 
 Inputs are capped at 64 KiB and every null, non-UTF-8, empty or malformed-hex argument is
 rejected with `PAYLOAD_MALFORMED` rather than aborting across the FFI boundary.
