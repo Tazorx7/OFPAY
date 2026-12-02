@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 
 import 'pay_screen.dart';
-import 'recieve_screen.dart';
+import 'receive_screen.dart';
 import 'check_payment_screen.dart'; // <--- THIS IS IMPORTANT
 
 void main() {
