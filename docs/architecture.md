@@ -1,6 +1,6 @@
 # OFPAY architecture (agreed P0 and P1 decisions)
 
-**Status:** agreed P0 and P1 decisions (see `PRD.md` §§20–21). This refines PRD §§6, 8, 12 and 14. The **payment engine, its FFI layer, golden vectors, CI and the Solidity notary are implemented**; the Axum service, database migrations and chain worker are not yet. The §5 blockchain gate is **reaffirmed**: Besu/QBFT stays in the MVP; production infrastructure will be added later by DevOps.
+**Status:** agreed P0 and P1 decisions (see `PRD.md` §§20–21). This refines PRD §§6, 8, 12 and 14. The **payment engine, its FFI layer, golden vectors, CI and the Solidity notary are implemented**; the API foundation (auth, wallet read, issuer keys, envelope/request-id, core migrations) is implemented in `services/api/`; the remaining endpoints, remaining tables and the chain worker are not yet. The §5 blockchain gate is **reaffirmed**: Besu/QBFT stays in the MVP; production infrastructure will be added later by DevOps.
 
 ## 1. Components and boundaries
 
@@ -9,8 +9,8 @@
 | `apps/mobile/` (Flutter) | UI, QR, SQLite, key storage, local states `CREATED → LOCALLY_VERIFIED → PENDING_SYNC` | `payment-engine` via FFI; API over HTTP |
 | `crates/payment-engine/` (Rust) | Canonical CBOR, domain separation, Ed25519 sign/verify, SHA-256, `key_id`, allowance/payment structural validation, counter-check primitives, golden-vector generator | Crypto/serde crates only — no HTTP, SQL, clock or chain |
 | `crates/payment-engine-ffi/` (Rust, `cdylib` + `rlib`) | JSON-over-C ABI for Dart: DTO↔engine conversion, response/error envelope, ABI version; all canonical encoding stays in `payment-engine` | `payment-engine` only |
-| `services/api/` (Rust/Axum) | Auth, wallets, devices, key rotation/revocation, allowances, sync validation, conflict/review, admin management, chain outbox, status APIs | `payment-engine`, Postgres, contract ABI |
-| `database/` | SQL migrations and seeds | Postgres |
+| `services/api/` (Rust/Axum) | Auth, wallets, devices, key rotation/revocation, allowances, sync validation, conflict/review, admin management, chain outbox, status APIs. **Implemented so far:** envelope/request-id, register/login (opaque sessions), wallet read, issuer-key discovery, `/healthz`, migration runner | `payment-engine`, Postgres, contract ABI |
+| `database/` | SQL migrations and seeds. **Implemented:** `0001_core_auth` (`users`, `wallets`, `sessions`) | Postgres |
 | `blockchain/contracts/` | Solidity notary (`OfpayTransactionNotary`), Foundry tests and deploy script — implemented | Foundry only; no production dependencies |
 | `blockchain/README.md` | Local QBFT network + notary deployment guide | Besu Developer Quickstart, Foundry (`cast`); generated `blockchain/network/` is ignored |
 | `infrastructure/` | Podman compose, CI (initial CI lives in `.github/workflows/ci.yml`) | All of the above |

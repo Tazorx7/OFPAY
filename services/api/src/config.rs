@@ -1,0 +1,237 @@
+//! Server configuration from the environment.
+//!
+//! Caps are locked in `docs/API.md` §4; the values here are the defaults the
+//! demo runs with and can be overridden for tests.
+
+use std::env;
+
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::Engine as _;
+use payment_engine::key_id;
+use serde::Serialize;
+
+pub const DEFAULT_ALLOWANCE_CAP_MINOR: u64 = 10_000;
+pub const DEFAULT_WALLET_SEED_MINOR: u64 = 500_000;
+pub const DEFAULT_CONTEST_WINDOW_SECS: i64 = 300;
+pub const DEFAULT_SESSION_TTL_SECS: i64 = 24 * 60 * 60;
+pub const DEFAULT_BIND: &str = "127.0.0.1:8080";
+
+/// An allowance issuer key exposed by `GET /config/keys`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct IssuerKey {
+    /// Lower-case hex of `payment_engine::key_id(public_key)`.
+    pub key_id: String,
+    /// Base64 (standard, padded) Ed25519 public key.
+    pub public_key_b64: String,
+    pub algorithm: &'static str,
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub bind: String,
+    pub database_url: String,
+    pub allowance_cap_minor: u64,
+    pub wallet_seed_minor: u64,
+    pub contest_window_secs: i64,
+    pub session_ttl_secs: i64,
+    pub issuer_keys: Vec<IssuerKey>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("{0} must be set")]
+    Missing(&'static str),
+    #[error("{0} is not a valid number")]
+    InvalidNumber(&'static str),
+    #[error("{name} must be greater than zero")]
+    NotPositive { name: &'static str },
+    #[error("OFPAY_ISSUER_KEYS contains an invalid entry: {0}")]
+    InvalidIssuerKey(String),
+}
+
+impl Config {
+    /// Reads the environment. `DATABASE_URL` is required; everything else has a
+    /// documented default.
+    pub fn from_env() -> Result<Self, ConfigError> {
+        Self::from_lookup(|name| env::var(name).ok())
+    }
+
+    /// Same as [`Config::from_env`] but with an injectable lookup, so the
+    /// parsing rules are unit-testable without touching process globals.
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+        let database_url = lookup("DATABASE_URL").ok_or(ConfigError::Missing("DATABASE_URL"))?;
+        if database_url.trim().is_empty() {
+            return Err(ConfigError::Missing("DATABASE_URL"));
+        }
+
+        let bind = lookup("OFPAY_BIND").unwrap_or_else(|| DEFAULT_BIND.to_owned());
+        let allowance_cap_minor = number(
+            lookup("OFPAY_ALLOWANCE_CAP_MINOR"),
+            "OFPAY_ALLOWANCE_CAP_MINOR",
+            DEFAULT_ALLOWANCE_CAP_MINOR,
+        )?;
+        if allowance_cap_minor == 0 {
+            return Err(ConfigError::NotPositive {
+                name: "OFPAY_ALLOWANCE_CAP_MINOR",
+            });
+        }
+        let wallet_seed_minor = number(
+            lookup("OFPAY_WALLET_SEED_MINOR"),
+            "OFPAY_WALLET_SEED_MINOR",
+            DEFAULT_WALLET_SEED_MINOR,
+        )?;
+        let contest_window_secs = number(
+            lookup("OFPAY_CONTEST_WINDOW_SECS"),
+            "OFPAY_CONTEST_WINDOW_SECS",
+            DEFAULT_CONTEST_WINDOW_SECS,
+        )?;
+        let session_ttl_secs = number(
+            lookup("OFPAY_SESSION_TTL_SECS"),
+            "OFPAY_SESSION_TTL_SECS",
+            DEFAULT_SESSION_TTL_SECS,
+        )?;
+        if session_ttl_secs <= 0 {
+            return Err(ConfigError::NotPositive {
+                name: "OFPAY_SESSION_TTL_SECS",
+            });
+        }
+
+        let issuer_keys = parse_issuer_keys(lookup("OFPAY_ISSUER_KEYS").as_deref())?;
+
+        Ok(Self {
+            bind,
+            database_url,
+            allowance_cap_minor,
+            wallet_seed_minor,
+            contest_window_secs,
+            session_ttl_secs,
+            issuer_keys,
+        })
+    }
+}
+
+fn number<T>(raw: Option<String>, name: &'static str, default: T) -> Result<T, ConfigError>
+where
+    T: std::str::FromStr,
+{
+    match raw {
+        None => Ok(default),
+        Some(value) if value.trim().is_empty() => Ok(default),
+        Some(value) => value
+            .trim()
+            .parse()
+            .map_err(|_| ConfigError::InvalidNumber(name)),
+    }
+}
+
+/// Parses a comma-separated list of base64 Ed25519 public keys.
+///
+/// Standard and base64url (unpadded) encodings are both accepted so keys can be
+/// copied from the mobile bundle or from `payment-engine` test fixtures.
+pub fn parse_issuer_keys(raw: Option<&str>) -> Result<Vec<IssuerKey>, ConfigError> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+
+    raw.split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            let bytes = STANDARD
+                .decode(entry)
+                .or_else(|_| URL_SAFE_NO_PAD.decode(entry))
+                .map_err(|_| ConfigError::InvalidIssuerKey("not valid base64".to_owned()))?;
+            let public_key: [u8; 32] = bytes.try_into().map_err(|_| {
+                ConfigError::InvalidIssuerKey("expected a 32-byte Ed25519 key".to_owned())
+            })?;
+            Ok(IssuerKey {
+                key_id: hex_lower(&key_id(&public_key)),
+                public_key_b64: STANDARD.encode(public_key),
+                algorithm: "Ed25519",
+            })
+        })
+        .collect()
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(char::from_digit((byte >> 4) as u32, 16).expect("nibble"));
+        out.push(char::from_digit((byte & 0x0f) as u32, 16).expect("nibble"));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lookup(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        move |name| {
+            pairs
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_owned())
+        }
+    }
+
+    #[test]
+    fn defaults_apply_when_only_database_url_is_set() {
+        let config = Config::from_lookup(lookup(&[(
+            "DATABASE_URL",
+            "postgres://localhost/ofpay_test",
+        )]))
+        .expect("valid config");
+
+        assert_eq!(config.bind, DEFAULT_BIND);
+        assert_eq!(config.allowance_cap_minor, 10_000);
+        assert_eq!(config.wallet_seed_minor, 500_000);
+        assert_eq!(config.contest_window_secs, 300);
+        assert_eq!(config.session_ttl_secs, 86_400);
+        assert!(config.issuer_keys.is_empty());
+    }
+
+    #[test]
+    fn database_url_is_required() {
+        let error = Config::from_lookup(|_| None).expect_err("missing database url");
+        assert!(matches!(error, ConfigError::Missing("DATABASE_URL")));
+    }
+
+    #[test]
+    fn rejects_zero_or_negative_settings() {
+        let zero = Config::from_lookup(lookup(&[
+            ("DATABASE_URL", "postgres://localhost/ofpay_test"),
+            ("OFPAY_ALLOWANCE_CAP_MINOR", "0"),
+        ]))
+        .expect_err("zero cap");
+        assert!(matches!(zero, ConfigError::NotPositive { .. }));
+
+        let negative = Config::from_lookup(lookup(&[
+            ("DATABASE_URL", "postgres://localhost/ofpay_test"),
+            ("OFPAY_SESSION_TTL_SECS", "-1"),
+        ]))
+        .expect_err("negative ttl");
+        assert!(matches!(negative, ConfigError::NotPositive { .. }));
+    }
+
+    #[test]
+    fn issuer_keys_use_the_engine_key_id() {
+        let public_key = [7u8; 32];
+        let encoded = STANDARD.encode(public_key);
+        let keys = parse_issuer_keys(Some(&format!(" {encoded} , "))).expect("parsed");
+
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].public_key_b64, encoded);
+        assert_eq!(keys[0].key_id, hex_lower(&key_id(&public_key)));
+        assert_eq!(keys[0].algorithm, "Ed25519");
+    }
+
+    #[test]
+    fn issuer_key_errors_are_explicit() {
+        let not_base64 = parse_issuer_keys(Some("!!!")).expect_err("bad base64");
+        assert!(matches!(not_base64, ConfigError::InvalidIssuerKey(_)));
+
+        let too_short = parse_issuer_keys(Some(&STANDARD.encode([1u8; 31]))).expect_err("31 bytes");
+        assert!(matches!(too_short, ConfigError::InvalidIssuerKey(_)));
+    }
+}
