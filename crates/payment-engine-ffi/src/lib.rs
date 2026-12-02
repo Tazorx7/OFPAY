@@ -81,13 +81,29 @@ fn engine_err(e: EngineError) -> *mut c_char {
     err(e.api_code(), format!("{:?}", e))
 }
 
+/// Upper bound on any input string accepted over the ABI. A real OFPAY1 QR is
+/// capped at `engine::QR_HARD_CAP` bytes and its JSON form is a few KiB, so this
+/// only rejects pathological or hostile inputs before they are parsed.
+const MAX_INPUT_BYTES: usize = 64 * 1024;
+
+/// # Safety
+/// `ptr` must be null or point to a NUL-terminated byte sequence that stays
+/// valid for the duration of the call. Non-UTF-8 and oversized inputs are
+/// rejected as `PAYLOAD_MALFORMED`.
 fn read_cstr<'a>(ptr: *const c_char) -> Result<&'a str, *mut c_char> {
     if ptr.is_null() {
         return Err(err("PAYLOAD_MALFORMED", "null pointer"));
     }
-    unsafe { CStr::from_ptr(ptr) }
+    let s = unsafe { CStr::from_ptr(ptr) }
         .to_str()
-        .map_err(|e| err("PAYLOAD_MALFORMED", e.to_string()))
+        .map_err(|e| err("PAYLOAD_MALFORMED", e.to_string()))?;
+    if s.len() > MAX_INPUT_BYTES {
+        return Err(err(
+            "PAYLOAD_MALFORMED",
+            format!("input exceeds {MAX_INPUT_BYTES} bytes"),
+        ));
+    }
+    Ok(s)
 }
 
 /// # Safety
