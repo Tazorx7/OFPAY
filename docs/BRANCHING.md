@@ -63,6 +63,8 @@ Do not weaken these settings without an explicit decision recorded in an issue o
 
 Use a merge or squash strategy consistently. Because both branches are protected, prefer the PR flow over pushing the same SHA to both refs manually.
 
+**If a change lands on `main` by mistake:** open a backport PR from that change to `master` (cherry-pick the same commits) before further feature work, then promote `master` back to `main` once the trees match. Besides keeping `master` as the integration branch, this matters for CI: `detect` only runs the `contracts` job when `blockchain/contracts/foundry.toml` exists on the branch being tested.
+
 ## 4. Emergency fixes to `main`
 
 `main` is sacred: emergency direct changes are not allowed. If a release blocker is found:

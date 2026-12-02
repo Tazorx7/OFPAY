@@ -1,6 +1,6 @@
 # OFPAY threat model (agreed P0 and P1 decisions)
 
-**Status:** agreed P0 and P1 decisions (see `PRD.md` §§20–21). The engine and its C ABI are implemented; the backend and chain code are not yet. This document makes PRD §9's limitations explicit rather than hiding them.
+**Status:** agreed P0 and P1 decisions (see `PRD.md` §§20–21). The engine, its C ABI and the Solidity notary are implemented; the Axum backend, database and chain worker are not yet. This document makes PRD §9's limitations explicit rather than hiding them.
 
 ## 1. Principle and trust boundaries
 
@@ -33,7 +33,7 @@ Preventive → detective → corrective:
 | Canonicalisation drift / cross-protocol reuse | One Rust engine owns canonical CBOR; domain strings inside signed bytes; fixed field set; immutable `v1/` vectors | Golden vectors in engine/FFI CI (`cargo test --workspace`), committed and checked for drift | `SCHEMA_UNSUPPORTED` / signature failure; no silent field changes; schema bumps get `v2/` |
 | QR size / scan failure | Raw binary CBOR + compact 8-byte `key_id`; 600 B target / 800 B hard cap at ECC M | Golden-vector size fixture fails CI above target | No multi-frame QR in MVP; a real oversize requires review, not silent field changes |
 | Chain failure / stuck submission | Outbox written in same DB commit as validation; held during contest window | Bounded backoff with attempt counter | Retry exhaustion → `REVIEW_REQUIRED`; never `RECONCILED` without receipt |
-| On-chain privacy leak | Contract stores `txId` only + minimal event (`txId`, submitter, time); allowlisted signer | No amount, wallet ID or identity fields in call/event | No pause/admin key in MVP; disputes stay off-chain |
+| On-chain privacy leak | Notary stores `txId` only + minimal event (`txId`, submitter, time); immutable `backendSigner` (zero-address constructor guard) | No amount, wallet ID or identity fields in call/event; Foundry tests cover duplicates and unauthorised callers | No pause/admin/rotation key in MVP; disputes stay off-chain |
 | Malicious or monopolised dispute decision | App-level `admins` table (`Tazorx7`, `asarepok`, `Neequaye279`, changeable via `/admins`); recusal of involved admins | 2-of-3 distinct approvals recorded in append-only `review_decisions`; admin changes append events | Owner alone cannot resolve; late conflicts after chain submission are not reversed |
 
 ## 3. Honest limitations to demonstrate
@@ -60,6 +60,7 @@ Preventive → detective → corrective:
 | Expired allowance | Strict server-time rejection with no grace; reserve released after expiry + contest window |
 | Chain failure | Retry backoff; after 5 attempts `REVIEW_REQUIRED`; no `RECONCILED` without receipt |
 | Key rotation | Old key accepted inside overlap, rejected after; continued counter accepted; revoked key rejected |
+| Notary contract | `forge test`: one registration accepted, duplicate reverts `AlreadyRegistered`, unauthorised caller reverts; local deploy guide verifies bytecode, `backendSigner()` and `isRegistered` |
 | Golden vectors | Engine/backend/mobile decode the same `v1/` fixtures; CI fails on drift or QR oversize |
 
 ## 5. Operational notes
