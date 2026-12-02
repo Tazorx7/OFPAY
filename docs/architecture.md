@@ -1,6 +1,6 @@
 # OFPAY architecture (agreed P0 and P1 decisions)
 
-**Status:** agreed P0 and P1 decisions (see `PRD.md` §§20–21). This refines PRD §§6, 8, 12 and 14. The **payment engine, its FFI layer, golden vectors and CI are implemented on `master`**; the Axum service, database migrations and chain worker are not yet. The §5 blockchain gate is **reaffirmed**: Besu/QBFT stays in the MVP; DevOps will add initial infrastructure later.
+**Status:** agreed P0 and P1 decisions (see `PRD.md` §§20–21). This refines PRD §§6, 8, 12 and 14. The **payment engine, its FFI layer, golden vectors, CI and the Solidity notary are implemented**; the Axum service, database migrations and chain worker are not yet. The §5 blockchain gate is **reaffirmed**: Besu/QBFT stays in the MVP; production infrastructure will be added later by DevOps.
 
 ## 1. Components and boundaries
 
@@ -11,7 +11,8 @@
 | `crates/payment-engine-ffi/` (Rust, `cdylib` + `rlib`) | JSON-over-C ABI for Dart: DTO↔engine conversion, response/error envelope, ABI version; all canonical encoding stays in `payment-engine` | `payment-engine` only |
 | `services/api/` (Rust/Axum) | Auth, wallets, devices, key rotation/revocation, allowances, sync validation, conflict/review, admin management, chain outbox, status APIs | `payment-engine`, Postgres, contract ABI |
 | `database/` | SQL migrations and seeds | Postgres |
-| `blockchain/` | Besu/QBFT config, Solidity contract, deploy scripts | Accepted claims only |
+| `blockchain/contracts/` | Solidity notary (`OfpayTransactionNotary`), Foundry tests and deploy script — implemented | Foundry only; no production dependencies |
+| `blockchain/README.md` | Local QBFT network + notary deployment guide | Besu Developer Quickstart, Foundry (`cast`); generated `blockchain/network/` is ignored |
 | `infrastructure/` | Podman compose, CI (initial CI lives in `.github/workflows/ci.yml`) | All of the above |
 | `tests/vectors/v1/` | Golden vectors: canonical bytes, signatures, hashes, negative cases, QR-size fixture | Engine generator; shared by backend/mobile |
 
@@ -83,7 +84,14 @@ A review requires **2 of 3 designated app admins** (initially `Tazorx7`, `asarep
 
 ### 4.7 Chain worker (P0 #9, P1 #5)
 
-Claim ready outbox rows with `FOR UPDATE SKIP LOCKED`; stale `locked_at` reclaimed after 2 minutes. Submit `tx_id` + network context to the Besu/QBFT contract; the contract stores `bytes32 txId` only, emits `TransactionRegistered(txId indexed, submitter, timestamp)`, reverts `AlreadyRegistered` on duplicates (backend treats a matching-hash revert as success), is restricted to an allowlisted backend signer, and has no pause function. `RECONCILED` only after receipt success + inclusion in one QBFT block (immediate finality). Failure → backoff 10s/1m/5m/15m/1h, 5 attempts; exhaustion → `REVIEW_REQUIRED`. Chain failures never roll back DB validation. No PII or private keys on-chain.
+Claim ready outbox rows with `FOR UPDATE SKIP LOCKED`; stale `locked_at` reclaimed after 2 minutes. Submit `tx_id` + network context to the Besu/QBFT contract. **The contract is implemented** as `OfpayTransactionNotary` (`blockchain/contracts/src/OfpayTransactionNotary.sol`, Solidity 0.8.24):
+
+- `registerTransaction(bytes32 txId)` is restricted to an **immutable `backendSigner`** (no on-chain admin or rotation in MVP); the constructor rejects the zero address (`InvalidBackendSigner`).
+- Duplicate registration reverts `AlreadyRegistered(txId)`; unauthorised calls revert `Unauthorized(caller)`. The backend treats a matching-hash duplicate revert as success.
+- Emits `TransactionRegistered(txId indexed, submitter indexed, timestamp)`; `isRegistered(bytes32)` is a view helper. No balances, wallet IDs, identities or private keys on-chain.
+- Foundry tests (`OfpayTransactionNotary.t.sol`) cover happy path, duplicate rejection and unauthorised callers; `forge fmt --check`, `forge build` and `forge test` run in the `contracts` CI job.
+
+The worker itself is **not implemented yet**; `RECONCILED` must still wait for receipt success + inclusion in one QBFT block (immediate finality). Failure → backoff 10s/1m/5m/15m/1h, 5 attempts; exhaustion → `REVIEW_REQUIRED`. Chain failures never roll back DB validation. Local deployment and smoke-test steps are in [`blockchain/README.md`](../blockchain/README.md).
 
 ### 4.8 Release job
 
@@ -110,7 +118,7 @@ Mobile sees the PRD states plus coarse `chain_status` (`held`, `submitted`, `con
 
 ## 7. Gates and open items
 
-- **PRD §5 gate: RESOLVED.** Besu/QBFT stays in the MVP; DevOps adds initial infrastructure later.
+- **PRD §5 gate: RESOLVED.** Besu/QBFT stays in the MVP. The notary contract and local Quickstart deployment guide are implemented; production network/infrastructure work remains with DevOps.
 - App admins named: `Tazorx7`, `asarepok`, `Neequaye279` (all write collaborators); the list is changeable via `/admins`.
 - Caps locked: 10,000 pesewas allowance, 500,000 pesewas wallet, 5-minute contest window.
 - P1 decisions all recorded in PRD §21. CI is live in `.github/workflows/ci.yml`; `ci-gate` (fmt, clippy, workspace tests, `cargo audit`, Flutter, secrets) is required on `main` and `master`.
