@@ -1,5 +1,5 @@
 name: ofpay_app
-description: "A new Flutter project."
+description: "OFPAY: offline-first, QR-based mobile payments."
 publish_to: 'none'
 
 version: 1.0.0+1
@@ -14,7 +14,7 @@ dependencies:
   google_fonts: ^6.2.1
   qr_flutter: ^4.1.0
 
-  material_ui: any
+  material_ui: ^1.12.0
 dev_dependencies:
   flutter_test:
     sdk: flutter

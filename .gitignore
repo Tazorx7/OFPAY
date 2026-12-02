@@ -31,6 +31,7 @@ migrate_working_dir/
 .pub-cache/
 .pub/
 /build/
+**/build/
 /coverage/
 
 # Symbolication related
@@ -45,3 +46,15 @@ app.*.map.json
 /android/app/release
 
 target/
+
+# Deployment and service credentials.
+.env
+.env.*
+!.env.example
+# Local Besu Quickstart deployment: generated validators, keys, and chain data.
+blockchain/network/
+
+# Foundry compilation and deployment artifacts.
+blockchain/contracts/out/
+blockchain/contracts/cache/
+blockchain/contracts/broadcast/
