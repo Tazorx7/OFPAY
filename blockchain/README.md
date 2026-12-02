@@ -103,25 +103,149 @@ forge build
 forge test
 ```
 
-## Deploy to Besu
+## Deploy and test the notary
 
-1. Copy the root `.env.example` to `.env` and fill in the Besu RPC URL, a
-   funded deployer private key, and the backend signer address.
-2. Load those values in your shell using your approved secret-management
-   workflow (or, for a local development network only, run
-   `set -a; source ../../.env; set +a` from `blockchain/contracts` to load the .env variables into your local environment).
-3. Deploy with:
+Start the local QBFT network and complete the verification above before
+deploying. The following accounts are only for the local Quickstart chain.
+Never reuse them on a public Ethereum network or in production.
+
+### Create local deployment accounts
+
+Create two disposable accounts with Foundry:
 
 ```bash
-cd blockchain/contracts
-forge script script/Deploy.s.sol:Deploy \
-  --rpc-url "$BESU_RPC_URL" \
-  --broadcast
+# Run from the repository root.
+cast wallet new
+cast wallet new
 ```
 
-Record the deployed address as `OFPAY_NOTARY_ADDRESS` in the backend's secret
-configuration. DO NOT commit `.env`, private keys or a deployed production
-address to this repository.
+Use the first account as the **deployer** and the second as the **backend
+signer**. Save each private key in a password manager or another local secret
+store. Do not paste keys into a terminal transcript, issue, pull request, or
+chat.
 
-The deployer account creates the contract. `BACKEND_SIGNER_ADDRESS` is the
-separate account allowed to call `registerTransaction(bytes32)` afterwards.
+The Quickstart includes pre-funded local test accounts. Fund both newly created
+accounts from one of them before deployment: the deployer creates the contract
+and the backend signer later submits `registerTransaction` calls.
+
+### Fund the local accounts
+
+From `blockchain/network/`, print one pre-funded Quickstart test key locally:
+
+```bash
+node -e 'const g=require("./config/besu/genesis.json"); for (const a of Object.values(g.alloc)) if (a.privateKey) { console.log("0x" + a.privateKey.replace(/^0x/, "")); break }'
+```
+
+Copy the displayed key into the following commands. It is valid only for this
+local test chain; do not share it or use it on any public network. From the
+repository root, load your `.env` and fund both OFPAY accounts:
+
+```bash
+set -a; source .env; set +a
+DEPLOYER_ADDRESS=$(cast wallet address --private-key "$DEPLOYER_PRIVATE_KEY")
+
+cast send "$DEPLOYER_ADDRESS" \
+  --value 1ether \
+  --private-key 0x<quickstart-prefunded-test-key> \
+  --rpc-url "$BESU_RPC_URL"
+
+cast send "$BACKEND_SIGNER_ADDRESS" \
+  --value 1ether \
+  --private-key 0x<quickstart-prefunded-test-key> \
+  --rpc-url "$BESU_RPC_URL"
+```
+
+If a deployment was already broadcast before the deployer was funded, it can
+be mined after the funding transfer completes. Check its receipt using the
+transaction hash printed by Foundry.
+
+### Configure the local environment
+
+The root `.env` is ignored by Git. Create it only if it does not already
+exist:
+
+```bash
+# Run from the repository root.
+test -e .env || cp .env.example .env
+chmod 600 .env
+```
+
+Set these values in `.env` with your local account details:
+
+```dotenv
+BESU_RPC_URL=http://127.0.0.1:8545
+DEPLOYER_PRIVATE_KEY=0x<deployer-private-key>
+BACKEND_SIGNER_ADDRESS=0x<backend-signer-address>
+BACKEND_SIGNER_PRIVATE_KEY=0x<backend-signer-private-key>
+OFPAY_NOTARY_ADDRESS=
+```
+
+Load the file and check the non-secret values before deployment:
+
+```bash
+set -a; source .env; set +a
+cast chain-id --rpc-url "$BESU_RPC_URL"
+cast wallet address --private-key "$DEPLOYER_PRIVATE_KEY"
+cast wallet address --private-key "$BACKEND_SIGNER_PRIVATE_KEY"
+printf '%s\n' "$BACKEND_SIGNER_ADDRESS"
+```
+
+The chain ID must be `1337`, and the final two backend-signer addresses must
+match exactly.
+
+### Compile, test, and deploy
+
+```bash
+# From the repository root:
+cd blockchain/contracts
+forge fmt --check
+forge build
+forge test
+
+forge script script/Deploy.s.sol:Deploy \
+  --rpc-url "$BESU_RPC_URL" \
+  --broadcast \
+  --slow
+```
+
+Foundry prints a `Deployed to:` address. Copy that value into
+`OFPAY_NOTARY_ADDRESS` in the root `.env`, then verify the deployed bytecode
+and configured backend signer:
+
+```bash
+cast code "$OFPAY_NOTARY_ADDRESS" --rpc-url "$BESU_RPC_URL"
+
+cast call "$OFPAY_NOTARY_ADDRESS" \
+  'backendSigner()(address)' \
+  --rpc-url "$BESU_RPC_URL"
+```
+
+The first command must return bytecode rather than `0x`; the second must return
+`BACKEND_SIGNER_ADDRESS`.
+
+### Smoke-test a transaction registration
+
+Use the backend signer to register one throwaway 32-byte transaction ID:
+
+```bash
+TEST_TX_ID=0x1111111111111111111111111111111111111111111111111111111111111111
+
+cast send "$OFPAY_NOTARY_ADDRESS" \
+  'registerTransaction(bytes32)' \
+  "$TEST_TX_ID" \
+  --private-key "$BACKEND_SIGNER_PRIVATE_KEY" \
+  --rpc-url "$BESU_RPC_URL"
+
+cast call "$OFPAY_NOTARY_ADDRESS" \
+  'isRegistered(bytes32)(bool)' \
+  "$TEST_TX_ID" \
+  --rpc-url "$BESU_RPC_URL"
+```
+
+The final call must return `true`. The registration transaction and contract
+can also be inspected in Besu Explorer at
+[http://localhost:25000/](http://localhost:25000/).
+
+The deployer creates the contract. `BACKEND_SIGNER_ADDRESS` is the separate
+account allowed to call `registerTransaction(bytes32)` afterwards. Do not
+commit `.env`, private keys, or a production deployment address.
