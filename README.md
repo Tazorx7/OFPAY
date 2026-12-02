@@ -9,7 +9,7 @@ recipient verifies it offline. The chain is a notary, not a validator.
 | Area | State |
 | --- | --- |
 | Cryptographic engine (`crates/payment-engine`) | Implemented: canonical CBOR, domain separation, Ed25519, `tx_id`, offline verify, golden vectors |
-| Engine C ABI (`crates/payment-engine-ffi`) | Implemented: JSON-over-C decode/verify; creation/preflight in PR #19 |
+| Engine C ABI (`crates/payment-engine-ffi`) | Implemented: JSON-over-C decode/verify plus ABI v2 creation/preflight (signing bytes, allowance hash, encode QR, tx_id) |
 | Mobile app (`apps/mobile`) | Flutter UI in progress; Dart FFI wiring and on-device keys pending |
 | API / database | Not yet implemented (contracts in `docs/`) |
 | Blockchain notary (`blockchain/contracts`) | Implemented: Solidity notary, Foundry tests, deploy script and local QBFT guide (`blockchain/README.md`) |
