@@ -51,3 +51,5 @@ target/
 .env
 .env.*
 !.env.example
+# Local Besu Quickstart deployment: generated validators, keys, and chain data.
+blockchain/network/
