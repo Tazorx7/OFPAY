@@ -1,6 +1,6 @@
 # OFPAY threat model (agreed P0 and P1 decisions)
 
-**Status:** agreed P0 and P1 decisions (see `PRD.md` §§20–21). Design record only; no code yet. This document makes PRD §9's limitations explicit rather than hiding them.
+**Status:** agreed P0 and P1 decisions (see `PRD.md` §§20–21). The engine and its C ABI are implemented; the backend and chain code are not yet. This document makes PRD §9's limitations explicit rather than hiding them.
 
 ## 1. Principle and trust boundaries
 
@@ -29,8 +29,8 @@ Preventive → detective → corrective:
 | Tampered QR payload | Signature over canonical CBOR; recipient wallet ID bound; `chain_context`; `OFPAY1` header | Backend re-verifies with registered keys and recomputes `tx_id` | `SIGNATURE_INVALID` / `TX_ID_MISMATCH` → `REJECTED`; UI shows only verified fields |
 | Expired allowance or payment | Signed `expires_at`; short-lived validity | **Strict server-time check, no grace** | `EXPIRED` (422); unused reserve auto-released at expiry + contest window unless under review |
 | Clock skew / backdated claim | Device timestamps signed but advisory only | Server time authoritative; batch ordering by `server_received_at` | A backdated `created_at_device` cannot win "first" status |
-| Key extraction / lost key | StrongBox preferred, software fallback labelled weaker; opaque key handles; zeroized seeds; private key never in Dart | User rotation with new-key proof; admin revocation via `key_id` validity windows | Bounded overlap for old-key allowances (≤24h, ≤expiry); counter continues on same device; recovery = new `device_id`/key; rooted devices out of scope |
-| Canonicalisation drift / cross-protocol reuse | One Rust engine owns canonical CBOR; domain strings inside signed bytes; fixed field set; immutable `v1/` vectors | Golden vectors in engine/backend/mobile CI as a required check once DevOps lands workflows | `SCHEMA_UNSUPPORTED` / signature failure; no silent field changes; schema bumps get `v2/` |
+| Key extraction / lost key | StrongBox preferred, software fallback labelled weaker; opaque key handles; signing keys zeroized on drop (`ed25519-dalek`); private key never in Dart | User rotation with new-key proof; admin revocation via `key_id` validity windows | Bounded overlap for old-key allowances (≤24h, ≤expiry); counter continues on same device; recovery = new `device_id`/key; rooted devices out of scope |
+| Canonicalisation drift / cross-protocol reuse | One Rust engine owns canonical CBOR; domain strings inside signed bytes; fixed field set; immutable `v1/` vectors | Golden vectors in engine/FFI CI (`cargo test --workspace`), committed and checked for drift | `SCHEMA_UNSUPPORTED` / signature failure; no silent field changes; schema bumps get `v2/` |
 | QR size / scan failure | Raw binary CBOR + compact 8-byte `key_id`; 600 B target / 800 B hard cap at ECC M | Golden-vector size fixture fails CI above target | No multi-frame QR in MVP; a real oversize requires review, not silent field changes |
 | Chain failure / stuck submission | Outbox written in same DB commit as validation; held during contest window | Bounded backoff with attempt counter | Retry exhaustion → `REVIEW_REQUIRED`; never `RECONCILED` without receipt |
 | On-chain privacy leak | Contract stores `txId` only + minimal event (`txId`, submitter, time); allowlisted signer | No amount, wallet ID or identity fields in call/event | No pause/admin key in MVP; disputes stay off-chain |
@@ -67,4 +67,4 @@ Preventive → detective → corrective:
 - Admin decisions, admin-list changes, auto-release, key rotation/revocation and conflict outcomes are append-only events; no silent rewrites.
 - Only accepted claims go on-chain; the contract stores `tx_id` (the SHA-256 hash) only — no network field, PII, private keys or sensitive payloads.
 - All server configuration (caps, contest window, backoff, release delay, issuer keys) is versioned and reviewed like code.
-- Status checks remain unset until DevOps lands CI; the golden-vector job then becomes a required check on `main` and `master`.
+- CI is live in `.github/workflows/ci.yml`; the golden-vector and FFI tests run there, and `ci-gate` is required on `main` and `master`.
