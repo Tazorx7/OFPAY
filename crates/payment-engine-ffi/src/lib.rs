@@ -14,6 +14,7 @@
 //! - `ofpay_tx_id_from_payment_json(json)` — tx_id from a Payment object.
 //! - `ofpay_payment_signing_bytes(json) -> {signing_bytes_hex}` — bytes to sign.
 //! - `ofpay_allowance_signing_bytes(json) -> {signing_bytes_hex}` — bytes to sign.
+//! - `ofpay_allowance_hash(json) -> {allowance_hash_hex}` — 32-byte allowance hash.
 //! - `ofpay_encode_qr(json) -> {qr_hex}` — assemble an `OFPAY1` QR.
 //! - `ofpay_decode_qr(hex) -> {...}` — inspect an `OFPAY1` QR.
 //! - `ofpay_verify_qr(json) -> {...}` — offline signature/structure verification.
@@ -411,6 +412,32 @@ pub extern "C" fn ofpay_allowance_signing_bytes(input_json: *const c_char) -> *m
     match engine::signing_bytes(&allowance) {
         Ok(bytes) => ok(SigningBytesOut {
             signing_bytes_hex: hex::encode(bytes),
+        }),
+        Err(e) => engine_err(e),
+    }
+}
+
+#[derive(Serialize)]
+struct AllowanceHashOut {
+    allowance_hash_hex: String,
+}
+
+/// SHA-256 of the allowance's domain-prefixed signing bytes, hex-encoded. A
+/// payment binds this value, so the sender needs it without hashing anything
+/// itself. The engine stays the only owner of hashing.
+#[no_mangle]
+pub extern "C" fn ofpay_allowance_hash(input_json: *const c_char) -> *mut c_char {
+    let dto: AllowanceDto = match parse_json(input_json) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let allowance = match dto.into_allowance() {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    match engine::allowance_hash(&allowance) {
+        Ok(hash) => ok(AllowanceHashOut {
+            allowance_hash_hex: hex::encode(hash),
         }),
         Err(e) => engine_err(e),
     }

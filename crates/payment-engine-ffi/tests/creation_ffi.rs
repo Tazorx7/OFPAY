@@ -110,6 +110,23 @@ fn allowance_signing_bytes_match_committed_vector() {
 }
 
 #[test]
+fn allowance_hash_matches_engine_and_payment_binding() {
+    let d = decoded();
+    let out = call_json(
+        payment_engine_ffi::ofpay_allowance_hash,
+        &allowance_json(&d.allowance).to_string(),
+    );
+    assert_eq!(out["ok"], true, "{out}");
+    let expected = hex::encode(engine::allowance_hash(&d.allowance).unwrap());
+    assert_eq!(out["data"]["allowance_hash_hex"], expected);
+    // The payment binds exactly this hash.
+    assert_eq!(
+        out["data"]["allowance_hash_hex"],
+        hex::encode(&d.payment.allowance_hash)
+    );
+}
+
+#[test]
 fn tx_id_from_json_matches_committed_vector() {
     let v = vectors();
     let d = decoded();
@@ -166,6 +183,7 @@ fn creation_entrypoints_reject_null_pointers() {
     for out in [
         call_null(payment_engine_ffi::ofpay_payment_signing_bytes),
         call_null(payment_engine_ffi::ofpay_allowance_signing_bytes),
+        call_null(payment_engine_ffi::ofpay_allowance_hash),
         call_null(payment_engine_ffi::ofpay_tx_id_from_payment_json),
         call_null(payment_engine_ffi::ofpay_encode_qr),
         call_null(payment_engine_ffi::ofpay_check_tx_id),
