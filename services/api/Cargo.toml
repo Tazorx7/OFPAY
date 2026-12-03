@@ -1,0 +1,46 @@
+[package]
+name = "ofpay-api"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "ofpay_api"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ofpay-api"
+path = "src/main.rs"
+
+[dependencies]
+argon2 = "0.5"
+axum = "0.8"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+payment-engine = { path = "../../crates/payment-engine" }
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Depend on the Postgres driver directly. The `sqlx` facade lists every driver
+# as an optional dependency, so depending on it would put unused SQLite/MySQL
+# crates in Cargo.lock and make `cargo audit` report their advisories.
+sqlx-core = { version = "0.8", default-features = false, features = [
+    "_rt-tokio",
+    "_tls-rustls-ring-webpki",
+    "chrono",
+    "uuid",
+    "migrate",
+] }
+sqlx-postgres = { version = "0.8", default-features = false, features = [
+    "chrono",
+    "uuid",
+    "migrate",
+] }
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }

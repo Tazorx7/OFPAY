@@ -1,6 +1,6 @@
 # OFPAY API contract
 
-**Status:** agreed P0 and P1 decisions (see `PRD.md` §§20–21). This document replaces the tentative proposals in PRD §11 where they differ. The engine and its C ABI are implemented (`crates/payment-engine`, `crates/payment-engine-ffi`, see [`FFI.md`](FFI.md)); the Axum service and database are not yet, so this is the contract they will implement.
+**Status:** agreed P0 and P1 decisions (see `PRD.md` §§20–21). This document replaces the tentative proposals in PRD §11 where they differ. The engine and its C ABI are implemented (`crates/payment-engine`, `crates/payment-engine-ffi`, see [`FFI.md`](FFI.md)); the Axum service is being built in `services/api/` and currently covers authentication, wallet read and issuer-key discovery (§6). The remaining endpoints are the contract they will implement.
 
 ## 1. Conventions
 
@@ -38,6 +38,9 @@ Clients branch on `error.code`, never on `message`. Idempotent replays return th
 | `DUPLICATE_TX_DIFFERENT_PAYLOAD`, `COUNTER_REPLAY`, `ALLOWANCE_EXHAUSTED` | 409 | conflict → `CONFLICT`/`REVIEW_REQUIRED` | Unique/CAS constraint violation |
 | `IDEMPOTENCY_CONFLICT` | 409 | client bug | Same key, different request hash |
 | `DUPLICATE_TX` | 200 | success — prior status returned | Idempotent replay of identical `tx_id` |
+| `PHONE_ALREADY_REGISTERED` | 409 | terminal | `POST /auth/register` for an existing `phone_e164` |
+| `NOT_FOUND` | 404 | terminal | Unknown endpoint or resource |
+| `METHOD_NOT_ALLOWED` | 405 | terminal | Known path, unsupported method |
 | `BLOCKCHAIN_UNAVAILABLE` | 503 | transient — chain query only | Outbox retries; sync still succeeds |
 | `RATE_LIMITED`, `INTERNAL` | 429 / 500 | transient | Retry with backoff |
 
@@ -122,7 +125,9 @@ Rules:
 
 ### 3.4 Idempotency (P1-1)
 
-Three layers, all active:
+Three layers, all active once the transaction endpoints land:
+
+> Implementation status: the foundation slice (`services/api/`) ignores `Idempotency-Key` and stores no idempotency rows yet. The header becomes active with `POST /allowances` and `/transactions/sync`; until then a retry of those endpoints is a new request.
 
 1. `Idempotency-Key` header — scope `(user_id, device_id, route, key)`; stores request hash and response; mismatched hash → `IDEMPOTENCY_CONFLICT`.
 2. `batch_id` in the body — deduplicates a logical batch on retry.
@@ -172,3 +177,21 @@ Locked values (P1 confirmations; see PRD §21):
 - QR encodes **raw binary CBOR** in byte mode with a small `OFPAY1` magic/version header; base64url text is only for logs and golden vectors. The exact encoding, decode/verify and creation calls Dart uses are in [`FFI.md`](FFI.md).
 - Budget: **600 bytes target / 800 bytes hard cap** at ECC level **M**; the golden-vector CI check fails above target. Compact 8-byte `key_id` is the first mitigation. No animated/multi-frame QR in MVP.
 - The notary is implemented as `OfpayTransactionNotary` in `blockchain/contracts/` (Foundry tests and deploy script; local deployment guide in `blockchain/README.md`). It stores **`bytes32 txId` only** (the P0-03 SHA-256 hash), emits `TransactionRegistered(txId indexed, submitter indexed, timestamp)`, and rejects duplicates with `AlreadyRegistered` (backend maps a matching-hash revert to success). `registerTransaction` is restricted to an **immutable** `backendSigner` (constructor rejects the zero address; no pause/admin/rotation function in MVP); `isRegistered(bytes32)` is a view helper. No amounts, wallet IDs or identities on-chain.
+
+## 6. Implementation status
+
+`services/api/` (crate `ofpay-api`, binary `ofpay-api`) is the Axum service. It currently implements the envelope, request-id and error contract plus:
+
+| Endpoint | State |
+| --- | --- |
+| `POST /auth/register` | Implemented — Argon2id password hash, user + seeded wallet + session in one transaction |
+| `POST /auth/login` | Implemented — new opaque token; only `SHA-256(token)` is stored |
+| `GET /wallets/me` | Implemented — `wallet_id`, `available_minor`, `reserved_minor`, `version` |
+| `GET /config/keys` | Implemented — `key_id` computed by `payment-engine::key_id` |
+| `GET /healthz` | Implemented — pings Postgres (liveness) |
+| All other endpoints in §3 | Not yet implemented |
+
+- **Schema:** `database/migrations/0001_core_auth.sql` creates `users`, `wallets` and `sessions`. Migrations run at service start (sqlx) and are also applied by the CI `migrations` job.
+- **Configuration:** `DATABASE_URL` is required. Optional: `OFPAY_BIND` (default `127.0.0.1:8080`), `OFPAY_ALLOWANCE_CAP_MINOR` (10,000), `OFPAY_WALLET_SEED_MINOR` (500,000), `OFPAY_CONTEST_WINDOW_SECS` (300), `OFPAY_SESSION_TTL_SECS` (86,400), `OFPAY_ISSUER_KEYS` (comma-separated base64 Ed25519 public keys). Caps are parsed and validated but not yet enforced, because the endpoints that spend them do not exist.
+- **Framework errors:** unknown path → `NOT_FOUND`, wrong method → `METHOD_NOT_ALLOWED`, malformed or missing JSON → `PAYLOAD_MALFORMED`.
+- **Tests:** unit tests cover config parsing, error-code mapping, envelope and password/token handling; `services/api/tests/auth_flow.rs` drives the router against a Postgres database (unique phone numbers per test) and covers register → wallet, duplicate phone, login, `AUTH_INVALID`/`AUTH_EXPIRED`, malformed JSON and key discovery.

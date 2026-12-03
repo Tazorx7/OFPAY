@@ -1,0 +1,29 @@
+# Database
+
+PostgreSQL migrations for the OFPAY API. The schema contract is
+[`docs/architecture.md` §3](../docs/architecture.md); money is `bigint` pesewas
+with `CHECK >= 0`, timestamps are `timestamptz` (UTC).
+
+| Migration | Contents |
+| --- | --- |
+| `0001_core_auth.sql` | `users`, `wallets`, `sessions` |
+
+## Rules
+
+- **Append-only.** Never edit a migration that has been merged; add the next
+  numbered file. The CI `migrations` job applies every file with
+  `psql -v ON_ERROR_STOP=1` in glob order.
+- **One concern per file.** Name it `<4-digit version>_<snake_case>.sql`.
+- The API runs the same files at startup through the SQLx runtime migrator, so
+  both paths must stay compatible with plain `psql`.
+
+## Apply locally
+
+```bash
+DATABASE_URL=postgres://ofpay:ofpay@127.0.0.1:5432/ofpay_test
+for f in database/migrations/*.sql; do
+  psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f"
+done
+```
+
+Or just start the service: `cargo run -p ofpay-api` applies pending migrations.

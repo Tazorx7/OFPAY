@@ -357,7 +357,7 @@ The mobile devices handle offline payment exchange and local verification. The b
 This distinction is essential to the correctness of the architecture.
 
 20. Agreed Implementation Decisions (P0)
-The following decisions refine the proposals above and are binding for implementation. Full details are in docs/API.md, docs/architecture.md and docs/threat-model.md. These decisions are confirmed; the initial three application admins and final caps are named in §21. **Status: the Rust workstream is unblocked; the engine, FFI layer, golden vectors, CI and notary contract are implemented.**
+The following decisions refine the proposals above and are binding for implementation. Full details are in docs/API.md, docs/architecture.md and docs/threat-model.md. These decisions are confirmed; the initial three application admins and final caps are named in §21. **Status: the Rust workstream is unblocked; the engine, FFI layer, golden vectors, CI and notary contract are implemented, and the API foundation in `services/api/` covers auth, wallet read and issuer keys.**
 
 ID Decision
 P0-01 API: {data,error,meta} envelope; 422 terminal / 409 conflict / 200 duplicate; sync returns one 200 with per-item results; per-item DB transactions; idempotency via request key, batch_id and tx_id.

@@ -11,7 +11,8 @@ recipient verifies it offline. The chain is a notary, not a validator.
 | Cryptographic engine (`crates/payment-engine`) | Implemented: canonical CBOR, domain separation, Ed25519, `tx_id`, offline verify, golden vectors |
 | Engine C ABI (`crates/payment-engine-ffi`) | Implemented: JSON-over-C decode/verify plus ABI v2 creation/preflight (signing bytes, allowance hash, encode QR, tx_id) |
 | Mobile app (`apps/mobile`) | Flutter UI in progress; Dart FFI wiring and on-device keys pending |
-| API / database | Not yet implemented (contracts in `docs/`) |
+| API (`services/api`) | Foundation implemented: envelope + `x-request-id`, `/healthz`, `POST /auth/register`, `POST /auth/login`, `GET /wallets/me`, `GET /config/keys`; remaining endpoints pending |
+| Database (`database/`) | `0001_core_auth` migration (`users`, `wallets`, `sessions`); remaining tables pending |
 | Blockchain notary (`blockchain/contracts`) | Implemented: Solidity notary, Foundry tests, deploy script and local QBFT guide (`blockchain/README.md`) |
 
 `main` and `master` are protected: PR + code-owner review, strict required `ci-gate`.
@@ -23,10 +24,9 @@ Feature work targets `master`; `main` moves only via a promotion PR (see `docs/B
 apps/mobile/              Flutter app
 crates/payment-engine/    canonical bytes, crypto, validation, vector generator
 crates/payment-engine-ffi/ JSON-over-C ABI consumed by Dart
+services/api/             Rust/Axum HTTP service (auth + wallet + keys so far)
+database/                 PostgreSQL migrations (core auth tables so far)
 blockchain/               Solidity notary + Foundry tests (local QBFT network generated, ignored)
-services/api/             Rust/Axum HTTP service (planned)
-database/                 PostgreSQL migrations (planned)
-blockchain/               Besu/QBFT + Solidity notary (planned)
 tests/vectors/v1/         frozen golden vectors
 docs/                     contracts and governance
 ```
@@ -41,6 +41,15 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 ./scripts/ci-local.sh        # adds cargo audit; requires cargo-audit
 ```
+
+API tests need Postgres; set `DATABASE_URL` first (CI starts one automatically):
+
+```bash
+DATABASE_URL=postgres://ofpay:ofpay@127.0.0.1:5432/ofpay_test cargo test -p ofpay-api
+```
+
+The service itself reads `DATABASE_URL` and runs the migrations in `database/migrations/`
+at startup — see [`services/api/README.md`](services/api/README.md).
 
 Solidity (requires Foundry, from `blockchain/contracts`):
 
