@@ -9,8 +9,8 @@
 | `apps/mobile/` (Flutter) | UI, QR, SQLite, key storage, local states `CREATED → LOCALLY_VERIFIED → PENDING_SYNC` | `payment-engine` via FFI; API over HTTP |
 | `crates/payment-engine/` (Rust) | Canonical CBOR, domain separation, Ed25519 sign/verify, SHA-256, `key_id`, allowance/payment structural validation, counter-check primitives, golden-vector generator | Crypto/serde crates only — no HTTP, SQL, clock or chain |
 | `crates/payment-engine-ffi/` (Rust, `cdylib` + `rlib`) | JSON-over-C ABI for Dart: DTO↔engine conversion, response/error envelope, ABI version; all canonical encoding stays in `payment-engine` | `payment-engine` only |
-| `services/api/` (Rust/Axum) | Auth, wallets, devices, key rotation/revocation, allowances, sync validation, conflict/review, admin management, chain outbox, status APIs. **Implemented so far:** envelope/request-id, register/login (opaque sessions), device enrolment + key rotation, wallet read, issuer-key discovery, `/healthz`, migration runner | `payment-engine`, Postgres, contract ABI |
-| `database/` | SQL migrations and seeds. **Implemented:** `0001_core_auth` (`users`, `wallets`, `sessions`), `0002_devices` (`devices`, `device_public_keys`, `device_challenges`) | Postgres |
+| `services/api/` (Rust/Axum) | Auth, wallets, devices, key rotation/revocation, allowances, sync validation, conflict/review, admin management, chain outbox, status APIs. **Implemented so far:** envelope/request-id, register/login (opaque sessions), device enrolment + key rotation, allowance issuance/discovery + idempotent replay, wallet read, issuer-key discovery, `/healthz`, migration runner | `payment-engine`, Postgres, contract ABI |
+| `database/` | SQL migrations and seeds. **Implemented:** `0001_core_auth` (`users`, `wallets`, `sessions`), `0002_devices` (`devices`, `device_public_keys`, `device_challenges`), `0003_allowances` (`offline_allowances`), `0004_idempotency` (`idempotency_keys`) | Postgres |
 | `blockchain/contracts/` | Solidity notary (`OfpayTransactionNotary`), Foundry tests and deploy script — implemented | Foundry only; no production dependencies |
 | `blockchain/README.md` | Local QBFT network + notary deployment guide | Besu Developer Quickstart, Foundry (`cast`); generated `blockchain/network/` is ignored |
 | `infrastructure/` | Podman compose, CI (initial CI lives in `.github/workflows/ci.yml`) | All of the above |
@@ -60,7 +60,7 @@ Register/login → opaque token → `GET /devices/challenge` → device generate
 
 ### 4.2 Allowance issuance (P0 #5/#8)
 
-`POST /allowances` with requested pesewas → server caps against balance/config (max 10,000 pesewas; wallet seeded at 500,000) → in one transaction: `available -= max`, `reserved += max`, insert allowance with `not_before = now − 60s`, server-chosen expiry, unique nonce/id → sign with issuer key → return to mobile. Multiple active allowances per device; multi-spend cumulative mode.
+`POST /allowances` with requested pesewas → server caps against balance/config (max 10,000 pesewas; wallet seeded at 500,000) → in one transaction: `available -= max`, `reserved += max`, insert allowance with `not_before = now − 60s`, server-chosen expiry, unique nonce/id → sign with issuer key → return to mobile. Multiple active allowances per device; multi-spend cumulative mode. The Axum service implements this (`services/api/src/routes/allowances.rs`): the cap is `min(request, OFPAY_ALLOWANCE_CAP_MINOR, available)`, signing uses `payment_engine::sign_with_seed`, `Idempotency-Key` (UUID v4) replays the stored response without reserving twice, and `GET /allowances/active` lists the caller's active, unexpired allowances. The reserve-release job (§4.8) is still pending, so reserved funds currently stay reserved.
 
 ### 4.3 Offline payment (PRD §7, P0 #4)
 
@@ -80,7 +80,7 @@ A review requires **2 of 3 designated app admins** (initially `Tazorx7`, `asarep
 
 ### 4.6 Key rotation and revocation (P1 #3)
 
-`POST /devices/{device_id}/keys` (user, new-key challenge proof) rotates the active key with bounded overlap: the old key still verifies its existing allowances until `min(24h, allowance.expires_at)` but cannot sign new payments. `POST /devices/{device_id}/revoke` (app admin) immediately invalidates the key. The device-wide counter continues across a same-device rotation; a new `device_id` starts a new lineage. Test cases cover old-key acceptance inside overlap, rejection after, continued-counter acceptance, and revoked-key rejection. Rotation is implemented in the Axum service (old key `retired` with a 24 h `valid_to` upper bound until allowances exist); revocation awaits the app-admin guard.
+`POST /devices/{device_id}/keys` (user, new-key challenge proof) rotates the active key with bounded overlap: the old key still verifies its existing allowances until `min(24h, allowance.expires_at)` but cannot sign new payments. `POST /devices/{device_id}/revoke` (app admin) immediately invalidates the key. The device-wide counter continues across a same-device rotation; a new `device_id` starts a new lineage. Test cases cover old-key acceptance inside overlap, rejection after, continued-counter acceptance, and revoked-key rejection. Rotation is implemented in the Axum service (old key `retired` with a 24 h `valid_to` upper bound; tightening it to `min(24h, allowance.expires_at)` is still pending); revocation awaits the app-admin guard.
 
 ### 4.7 Chain worker (P0 #9, P1 #5)
 

@@ -44,6 +44,8 @@ fn test_config() -> Config {
         contest_window_secs: 300,
         session_ttl_secs: 86_400,
         challenge_ttl_secs: 300,
+        allowance_ttl_secs: 1_800,
+        issuer_seed: None,
         issuer_keys: vec![IssuerKey {
             key_id: "0001020304050607".to_owned(),
             public_key_b64: "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=".to_owned(),

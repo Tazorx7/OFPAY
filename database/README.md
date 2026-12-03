@@ -8,6 +8,8 @@ with `CHECK >= 0`, timestamps are `timestamptz` (UTC).
 | --- | --- |
 | `0001_core_auth.sql` | `users`, `wallets`, `sessions` |
 | `0002_devices.sql` | `devices`, `device_public_keys`, `device_challenges` |
+| `0003_allowances.sql` | `offline_allowances` |
+| `0004_idempotency.sql` | `idempotency_keys` |
 
 ## Rules
 
