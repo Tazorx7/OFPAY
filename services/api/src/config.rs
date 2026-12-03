@@ -14,6 +14,7 @@ pub const DEFAULT_ALLOWANCE_CAP_MINOR: u64 = 10_000;
 pub const DEFAULT_WALLET_SEED_MINOR: u64 = 500_000;
 pub const DEFAULT_CONTEST_WINDOW_SECS: i64 = 300;
 pub const DEFAULT_SESSION_TTL_SECS: i64 = 24 * 60 * 60;
+pub const DEFAULT_CHALLENGE_TTL_SECS: i64 = 5 * 60;
 pub const DEFAULT_BIND: &str = "127.0.0.1:8080";
 
 /// An allowance issuer key exposed by `GET /config/keys`.
@@ -34,6 +35,7 @@ pub struct Config {
     pub wallet_seed_minor: u64,
     pub contest_window_secs: i64,
     pub session_ttl_secs: i64,
+    pub challenge_ttl_secs: i64,
     pub issuer_keys: Vec<IssuerKey>,
 }
 
@@ -95,6 +97,16 @@ impl Config {
                 name: "OFPAY_SESSION_TTL_SECS",
             });
         }
+        let challenge_ttl_secs = number(
+            lookup("OFPAY_CHALLENGE_TTL_SECS"),
+            "OFPAY_CHALLENGE_TTL_SECS",
+            DEFAULT_CHALLENGE_TTL_SECS,
+        )?;
+        if challenge_ttl_secs <= 0 {
+            return Err(ConfigError::NotPositive {
+                name: "OFPAY_CHALLENGE_TTL_SECS",
+            });
+        }
 
         let issuer_keys = parse_issuer_keys(lookup("OFPAY_ISSUER_KEYS").as_deref())?;
 
@@ -105,6 +117,7 @@ impl Config {
             wallet_seed_minor,
             contest_window_secs,
             session_ttl_secs,
+            challenge_ttl_secs,
             issuer_keys,
         })
     }
@@ -188,6 +201,7 @@ mod tests {
         assert_eq!(config.wallet_seed_minor, 500_000);
         assert_eq!(config.contest_window_secs, 300);
         assert_eq!(config.session_ttl_secs, 86_400);
+        assert_eq!(config.challenge_ttl_secs, 300);
         assert!(config.issuer_keys.is_empty());
     }
 
@@ -212,6 +226,18 @@ mod tests {
         ]))
         .expect_err("negative ttl");
         assert!(matches!(negative, ConfigError::NotPositive { .. }));
+
+        let challenge = Config::from_lookup(lookup(&[
+            ("DATABASE_URL", "postgres://localhost/ofpay_test"),
+            ("OFPAY_CHALLENGE_TTL_SECS", "0"),
+        ]))
+        .expect_err("zero challenge ttl");
+        assert!(matches!(
+            challenge,
+            ConfigError::NotPositive {
+                name: "OFPAY_CHALLENGE_TTL_SECS"
+            }
+        ));
     }
 
     #[test]
