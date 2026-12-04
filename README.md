@@ -11,8 +11,8 @@ recipient verifies it offline. The chain is a notary, not a validator.
 | Cryptographic engine (`crates/payment-engine`) | Implemented: canonical CBOR, domain separation, Ed25519, `tx_id`, offline verify, golden vectors |
 | Engine C ABI (`crates/payment-engine-ffi`) | Implemented: JSON-over-C decode/verify plus ABI v2 creation/preflight (signing bytes, allowance hash, encode QR, tx_id) |
 | Mobile app (`apps/mobile`) | Flutter UI in progress; Dart FFI wiring and on-device keys pending |
-| API (`services/api`) | Implemented: envelope + `x-request-id`, `/healthz`, `/auth/*`, device enrolment/rotation/revocation, allowance issuance/discovery, allowance reserve release, `POST /transactions/sync` (held outbox), `/admins`, `GET /wallets/me`, `GET /config/keys`; verify/history, reviews and the chain worker pending |
-| Database (`database/`) | `0001_core_auth`, `0002_devices`, `0003_allowances`, `0004_idempotency`, `0005_admins`, `0006_transactions`; review/chain-record tables pending |
+| API (`services/api`) | Implemented: envelope + `x-request-id`, `/healthz`, `/auth/*`, device enrolment/rotation/revocation, allowance issuance/discovery, allowance reserve release, `POST /transactions/sync` (held outbox + frozen reviews), `/reviews` and decisions, `/admins`, `GET /wallets/me`, `GET /config/keys`; verify/history and the chain worker pending |
+| Database (`database/`) | `0001_core_auth` … `0007_reviews`; chain-record tables pending |
 | Blockchain notary (`blockchain/contracts`) | Implemented: Solidity notary, Foundry tests, deploy script and local QBFT guide (`blockchain/README.md`) |
 
 `main` and `master` are protected: PR + code-owner review, strict required `ci-gate`.

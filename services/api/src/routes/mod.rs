@@ -6,6 +6,7 @@ mod auth;
 mod devices;
 mod health;
 mod keys;
+mod reviews;
 mod transactions;
 mod wallets;
 
@@ -33,6 +34,9 @@ pub fn router(state: AppState) -> Router {
         .route("/wallets/me", get(wallets::me))
         .route("/config/keys", get(keys::issuer_keys))
         .route("/transactions/sync", post(transactions::sync))
+        .route("/reviews", get(reviews::list))
+        .route("/reviews/{review_id}", get(reviews::detail))
+        .route("/reviews/{review_id}/decisions", post(reviews::decide))
         .route("/admins", get(admins::list).post(admins::add))
         .route("/admins/{user_id}", axum::routing::delete(admins::remove))
         .fallback(not_found)
