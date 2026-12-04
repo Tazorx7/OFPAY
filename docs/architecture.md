@@ -1,6 +1,6 @@
 # OFPAY architecture (agreed P0 and P1 decisions)
 
-**Status:** agreed P0 and P1 decisions (see `PRD.md` §§20–21). This refines PRD §§6, 8, 12 and 14. The **payment engine, its FFI layer, golden vectors, CI and the Solidity notary are implemented**; the API foundation (auth, wallet read, issuer keys, envelope/request-id, core migrations) is implemented in `services/api/`; the remaining endpoints, remaining tables and the chain worker are not yet. The §5 blockchain gate is **reaffirmed**: Besu/QBFT stays in the MVP; production infrastructure will be added later by DevOps.
+**Status:** agreed P0 and P1 decisions (see `PRD.md` §§20–21). This refines PRD §§6, 8, 12 and 14. The **payment engine, its FFI layer, golden vectors, CI and the Solidity notary are implemented**; the API foundation plus devices, allowances, sync admission, app admins and the held outbox are implemented in `services/api/`; reviews, settlement, the release job, history/verify endpoints and the chain worker are not yet. The §5 blockchain gate is **reaffirmed**: Besu/QBFT stays in the MVP; production infrastructure will be added later by DevOps.
 
 ## 1. Components and boundaries
 
@@ -9,8 +9,8 @@
 | `apps/mobile/` (Flutter) | UI, QR, SQLite, key storage, local states `CREATED → LOCALLY_VERIFIED → PENDING_SYNC` | `payment-engine` via FFI; API over HTTP |
 | `crates/payment-engine/` (Rust) | Canonical CBOR, domain separation, Ed25519 sign/verify, SHA-256, `key_id`, allowance/payment structural validation, counter-check primitives, golden-vector generator | Crypto/serde crates only — no HTTP, SQL, clock or chain |
 | `crates/payment-engine-ffi/` (Rust, `cdylib` + `rlib`) | JSON-over-C ABI for Dart: DTO↔engine conversion, response/error envelope, ABI version; all canonical encoding stays in `payment-engine` | `payment-engine` only |
-| `services/api/` (Rust/Axum) | Auth, wallets, devices, key rotation/revocation, allowances, sync validation, conflict/review, admin management, chain outbox, status APIs. **Implemented so far:** envelope/request-id, register/login (opaque sessions), device enrolment + key rotation, allowance issuance/discovery + idempotent replay, wallet read, issuer-key discovery, `/healthz`, migration runner | `payment-engine`, Postgres, contract ABI |
-| `database/` | SQL migrations and seeds. **Implemented:** `0001_core_auth` (`users`, `wallets`, `sessions`), `0002_devices` (`devices`, `device_public_keys`, `device_challenges`), `0003_allowances` (`offline_allowances`), `0004_idempotency` (`idempotency_keys`) | Postgres |
+| `services/api/` (Rust/Axum) | Auth, wallets, devices, key rotation/revocation, allowances, sync validation, conflict/review, admin management, chain outbox, status APIs. **Implemented so far:** envelope/request-id, register/login (opaque sessions), device enrolment + key rotation + admin revocation, allowance issuance/discovery + idempotent replay, transaction sync admission + held outbox, app-admin management, wallet read, issuer-key discovery, `/healthz`, migration runner | `payment-engine`, Postgres, contract ABI |
+| `database/` | SQL migrations and seeds. **Implemented:** `0001_core_auth` (`users`, `wallets`, `sessions`), `0002_devices` (`devices`, `device_public_keys`, `device_challenges`), `0003_allowances` (`offline_allowances`), `0004_idempotency` (`idempotency_keys`), `0005_admins` (`admins`, `admin_events`), `0006_transactions` (`transactions`, `blockchain_outbox`, `reconciliation_events`) | Postgres |
 | `blockchain/contracts/` | Solidity notary (`OfpayTransactionNotary`), Foundry tests and deploy script — implemented | Foundry only; no production dependencies |
 | `blockchain/README.md` | Local QBFT network + notary deployment guide | Besu Developer Quickstart, Foundry (`cast`); generated `blockchain/network/` is ignored |
 | `infrastructure/` | Podman compose, CI (initial CI lives in `.github/workflows/ci.yml`) | All of the above |
@@ -43,12 +43,12 @@ All money `BIGINT` pesewas with `CHECK >= 0`; all server timestamps `timestamptz
 | `devices` | `device_id uuid PK`, `user_id FK`, `status`, `last_counter bigint` (CAS target) |
 | `device_public_keys` | `key_id bytea(8) PK`, `device_id FK`, `public_key bytea UNIQUE`, `valid_from`, `valid_to`, `status`; partial `UNIQUE(device_id) WHERE status='active'`; rotation keeps old row valid for bounded overlap |
 | `offline_allowances` | `allowance_id UNIQUE`, `nonce UNIQUE`, `wallet_id/device_id/key_id FK`, `max_amount_minor`, `consumed_minor`, `mode`, `expires_at`, `signature bytea`, `status`; `CHECK consumed <= max` |
-| `transactions` | `tx_id UNIQUE`, `payload_hash UNIQUE`, `allowance_id FK`, `sender/recipient wallet FK`, `amount_minor`, `counter`, `created_at_device`, `expires_at`, `state`, `failure_code`, `server_received_at`; `UNIQUE(device_id, counter)`, `UNIQUE(allowance_id, counter)` |
-| `blockchain_outbox` | `tx_id UNIQUE FK`, `status`, `held_until`, `locked_at`, `attempts`, `next_attempt_at`, `decision` |
+| `transactions` | `tx_id text PK`, `payload_hash bytea(32) UNIQUE`, `batch_id`, `allowance_id FK`, `sender/recipient wallet FK`, `sender_device_id`, `sender_key_id bytea(8)`, `amount_minor`, `counter`, `created_at_device`, `payment_expires_at`, `state`, `failure_code`, `server_received_at`; `UNIQUE(sender_device_id, counter)`, `UNIQUE(allowance_id, counter)` |
+| `blockchain_outbox` | `tx_id text PK/FK`, `status`, `held_until` (Unix seconds), `locked_at`, `attempts`, `next_attempt_at`, `decision` |
 | `blockchain_records` | `tx_id UNIQUE FK`, `chain_id`, `blockchain_tx_hash UNIQUE`, `block_number`, `status`, `confirmed_at` |
 | `reconciliation_events` | Append-only `(tx_id, event_type, from_state, to_state, actor, detail jsonb, created_at)` |
 | `idempotency_keys` | `UNIQUE(user_id, device_id, scope, key)`, `request_hash`, response body, `expires_at` (**7-day retention**, P1-1) |
-| `admins` | `user_id`, `added_by`, `added_at`, `status`; initial rows `Tazorx7`, `asarepok`, `Neequaye279`; **changeable later** via `/admins` with append-only events |
+| `admins` | `user_id`, `github_login` (audit), `added_by`, `added_at`, `status`; bootstrap entries come from `OFPAY_INITIAL_ADMINS` (UUID/phone) and initial names `Tazorx7`, `asarepok`, `Neequaye279`; **changeable** via `/admins` with append-only `admin_events` |
 | `review_decisions` | One row per admin approval with decision + recusal check |
 | `config` | Server-side caps, contest window, backoff schedule, release delay, issuer keys |
 
@@ -74,13 +74,15 @@ Sender checks allowance locally (signature, advisory expiry, amount ≤ remainin
 4. Exceptions map to P0 #1 codes: exact duplicate → prior status; different payload / counter replay / exhaustion → conflict; expiry/bad signature → terminal rejection. Idempotency rows live 7 days; replays of status endpoints recompute current state.
 5. Conflicting claims freeze both outbox rows and set `REVIEW_REQUIRED`; unused reserve stays frozen.
 
+Implementation status: `POST /transactions/sync` accepts `{batch_id, items:[{tx_id, qr_b64}]}`. Items are processed in request order, each in its own DB transaction. The route resolves the issuer/device keys and allowance state, calls `payment_engine::sync::evaluate_sync`, advances `devices.last_counter`, updates `offline_allowances.consumed_minor`, inserts `transactions` + a `blockchain_outbox` row at `status='held'` for the contest window, and appends a reconciliation event. Identical `tx_id` replays return the stored state with `DUPLICATE_TX`; counter/exhaustion conflicts are reported as `REVIEW_REQUIRED` but **not persisted yet**; review resolution (§4.5), wallet settlement and the chain worker (§4.7) remain pending. The sender reserve stays reserved at sync time.
+
 ### 4.5 Review and settlement (P0 #7, P1 #5)
 
-A review requires **2 of 3 designated app admins** (initially `Tazorx7`, `asarepok`, `Neequaye279`; list changeable via `/admins`); an admin party to either claim is recused. Outcomes: `CONFIRM_FIRST`, `AWARD_OTHER` (cancel first outbox, release its reserve, submit chosen claim), or `REJECT_BOTH` (release reserves, no chain record). Every decision appends an event. Late conflicts after chain submission are documented, not reversed. Admin-management changes append events and affect new reviews only.
+A review requires **2 of 3 designated app admins** (bootstrap names `Tazorx7`, `asarepok`, `Neequaye279`; list changeable via `/admins`); an admin party to either claim is recused. Outcomes: `CONFIRM_FIRST`, `AWARD_OTHER` (cancel first outbox, release its reserve, submit chosen claim), or `REJECT_BOTH` (release reserves, no chain record). Every decision appends an event. Late conflicts after chain submission are documented, not reversed. Admin-management changes append events and affect new reviews only. **Admin management is implemented; review decisions are not yet.**
 
 ### 4.6 Key rotation and revocation (P1 #3)
 
-`POST /devices/{device_id}/keys` (user, new-key challenge proof) rotates the active key with bounded overlap: the old key still verifies its existing allowances until `min(24h, allowance.expires_at)` but cannot sign new payments. `POST /devices/{device_id}/revoke` (app admin) immediately invalidates the key. The device-wide counter continues across a same-device rotation; a new `device_id` starts a new lineage. Test cases cover old-key acceptance inside overlap, rejection after, continued-counter acceptance, and revoked-key rejection. Rotation is implemented in the Axum service (old key `retired` with a 24 h `valid_to` upper bound; tightening it to `min(24h, allowance.expires_at)` is still pending); revocation awaits the app-admin guard.
+`POST /devices/{device_id}/keys` (user, new-key challenge proof) rotates the active key with bounded overlap: the old key still verifies its existing allowances until `min(24h, allowance.expires_at)` but cannot sign new payments. `POST /devices/{device_id}/revoke` (app admin) immediately invalidates the device and all its keys. The device-wide counter continues across a same-device rotation; a new `device_id` starts a new lineage. Rotation and revocation are implemented in the Axum service: old keys are `retired` with a 24 h `valid_to` upper bound, revocation closes all keys and appends an event. Tightening the overlap to `min(24h, allowance.expires_at)` is still pending.
 
 ### 4.7 Chain worker (P0 #9, P1 #5)
 

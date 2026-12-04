@@ -23,6 +23,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     ofpay_api::db::migrate(&pool).await?;
+    ofpay_api::db::bootstrap_admins(&pool, &config.initial_admins).await?;
 
     let bind = config.bind.clone();
     let listener = tokio::net::TcpListener::bind(&bind).await?;

@@ -52,6 +52,9 @@ fn test_config() -> Config {
             public_key_b64: "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=".to_owned(),
             algorithm: "Ed25519",
         }],
+        chain_context: "ofpay-devnet".to_owned(),
+        max_sync_batch: 100,
+        initial_admins: Vec::new(),
     }
 }
 
