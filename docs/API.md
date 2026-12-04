@@ -104,7 +104,7 @@ POST /allowances      { "device_id": "uuid", "amount_minor": 3000 }
     "signature_b64": "…", "issuer_key_id": "…" }
 ```
 
-Server caps the requested amount at `min(amount_minor, OFPAY_ALLOWANCE_CAP_MINOR, available)`. It reserves the **full cap** immediately (`available → reserved`), signs the allowance with the backend issuer key (`OFPAY_ISSUER_SEED`), and generates id/nonce/expiry. Multiple active allowances per device are allowed. Unused reserved funds are auto-released at `expires_at + contest_window` unless the allowance is under review — the release worker is not implemented yet.
+Server caps the requested amount at `min(amount_minor, OFPAY_ALLOWANCE_CAP_MINOR, available)`. It reserves the **full cap** immediately (`available → reserved`), signs the allowance with the backend issuer key (`OFPAY_ISSUER_SEED`), and generates id/nonce/expiry. Multiple active allowances per device are allowed. Unused reserved funds are auto-released at `expires_at + contest_window` unless the allowance is under review; the job runs inside the API binary every 30 s and appends an `allowance_released` event.
 
 Implementation (`services/api/src/routes/allowances.rs`):
 

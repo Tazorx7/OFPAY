@@ -25,6 +25,10 @@ checks come from `payment-engine`, never from this crate.
 Every response is `{ "data" | "error", "meta": { "request_id", "server_time" } }`
 and carries the same `x-request-id` header.
 
+The binary also starts the allowance reserve-release scan every 30 s (§4.8 of
+[`docs/architecture.md`](../../docs/architecture.md)); the chain worker is still
+pending.
+
 ## Run
 
 ```bash
@@ -67,12 +71,14 @@ DATABASE_URL=postgres://ofpay:ofpay@127.0.0.1:5432/ofpay_test cargo test -p ofpa
 Integration tests run the real router and migrations against `DATABASE_URL`. They
 share the database but generate unique phone numbers, device ids and device keys,
 so runs are repeatable. No external test doubles, so the SQL is exercised as
-shipped.
+shipped. A background loop started by the binary releases unused allowance
+reserve at `expires_at + contest_window` (§4.8); `allowances_flow` tests the job
+directly.
 
 ## Not implemented yet
 
 `POST /transactions/verify`, transaction history/status, reviews, sync
-`Idempotency-Key` replay, the allowance reserve-release worker and the chain
-worker. Conflict cases are reported as `REVIEW_REQUIRED` but not persisted yet;
-admitted transactions stay held. Their contracts are already in `docs/API.md`; do
-not invent different shapes when adding them.
+`Idempotency-Key` replay and the chain worker. Conflict cases are reported as
+`REVIEW_REQUIRED` but not persisted yet; admitted transactions stay held. Their
+contracts are already in `docs/API.md`; do not invent different shapes when
+adding them.

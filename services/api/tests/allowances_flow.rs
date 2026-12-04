@@ -455,3 +455,212 @@ async fn allowances_require_auth() {
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     assert_eq!(body["error"]["code"], "AUTH_INVALID");
 }
+
+async fn allowance_id_from(body: &Value) -> Uuid {
+    body["data"]["allowance_id"]
+        .as_str()
+        .expect("allowance id")
+        .parse()
+        .expect("uuid")
+}
+
+async fn expire_allowance(
+    pool: &PgPool,
+    allowance_id: Uuid,
+    consumed_minor: i64,
+    status: &str,
+    expires_at: i64,
+) {
+    sqlx_core::query::query(
+        "UPDATE offline_allowances \
+         SET not_before = $2 - 1000, expires_at = $2, consumed_minor = $3, status = $4 \
+         WHERE allowance_id = $1",
+    )
+    .bind(allowance_id)
+    .bind(expires_at)
+    .bind(consumed_minor)
+    .bind(status)
+    .execute(pool)
+    .await
+    .expect("expire allowance");
+}
+
+/// Serialises the reserve-release tests. They all drive the same global scan,
+/// so running them concurrently would let one test release another's rows and
+/// make the wallet-balance deltas non-deterministic.
+static RELEASE_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+async fn release_guard() -> tokio::sync::MutexGuard<'static, ()> {
+    RELEASE_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await
+}
+
+/// Runs the release scan with a limit large enough to cover leftovers from
+/// earlier test runs in the shared database.
+async fn run_release(pool: &PgPool) -> u64 {
+    ofpay_api::release::release_expired_allowances(pool, 300, 10_000)
+        .await
+        .expect("release scan")
+}
+
+async fn released_minor(pool: &PgPool, allowance_id: Uuid) -> Option<i64> {
+    let row = sqlx_core::query::query(
+        "SELECT status, released_at, \
+                (SELECT (detail->>'released_minor')::bigint FROM reconciliation_events \
+                 WHERE event_type = 'allowance_released' \
+                   AND detail->>'allowance_id' = $2::text \
+                 ORDER BY created_at DESC LIMIT 1) AS released_minor \
+         FROM offline_allowances WHERE allowance_id = $1",
+    )
+    .bind(allowance_id)
+    .bind(allowance_id.to_string())
+    .fetch_one(pool)
+    .await
+    .expect("allowance row");
+    assert_eq!(
+        row.try_get::<String, _>("status").unwrap(),
+        "released",
+        "allowance should be released"
+    );
+    assert!(row
+        .try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("released_at")
+        .unwrap()
+        .is_some());
+    row.try_get("released_minor").unwrap()
+}
+
+#[tokio::test]
+async fn release_returns_unused_reserve_and_is_idempotent() {
+    let _guard = release_guard().await;
+    let pool = pool().await;
+    let app = test_app(pool.clone(), test_config(500_000, 10_000));
+    let (user_id, token, device_id, _) = user_with_device(&app).await;
+
+    let (status, body) = issue(&app, &token, device_id, 5_000, None).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let allowance_id = allowance_id_from(&body).await;
+
+    let (wallet_id, available, reserved, version) = wallet(&pool, user_id).await;
+    assert_eq!((available, reserved), (495_000, 5_000));
+    let _ = wallet_id;
+
+    // Simulate 2,000 pesewas already spent and the contest window elapsed.
+    expire_allowance(
+        &pool,
+        allowance_id,
+        2_000,
+        "active",
+        chrono::Utc::now().timestamp() - 400,
+    )
+    .await;
+
+    let released = run_release(&pool).await;
+    assert!(released >= 1, "the expired allowance must be released");
+    let (_, available_after, reserved_after, version_after) = wallet(&pool, user_id).await;
+    // The unused 3,000 returns; the spent 2,000 stays reserved for settlement.
+    assert_eq!((available_after, reserved_after), (498_000, 2_000));
+    assert_eq!(version_after, version + 1);
+    assert_eq!(released_minor(&pool, allowance_id).await, Some(3_000));
+
+    // Re-running never releases the same allowance twice.
+    let _ = run_release(&pool).await;
+    let (_, available_final, reserved_final, _) = wallet(&pool, user_id).await;
+    assert_eq!((available_final, reserved_final), (498_000, 2_000));
+}
+
+#[tokio::test]
+async fn release_skips_review_and_not_yet_due_allowances() {
+    let _guard = release_guard().await;
+    let pool = pool().await;
+    let app = test_app(pool.clone(), test_config(500_000, 10_000));
+    let (user_id, token, device_id, _) = user_with_device(&app).await;
+
+    let (_, review_body) = issue(&app, &token, device_id, 1_000, None).await;
+    let review_id = allowance_id_from(&review_body).await;
+    let (_, future_body) = issue(&app, &token, device_id, 1_000, None).await;
+    let future_id = allowance_id_from(&future_body).await;
+
+    expire_allowance(
+        &pool,
+        review_id,
+        0,
+        "review",
+        chrono::Utc::now().timestamp() - 400,
+    )
+    .await;
+    expire_allowance(
+        &pool,
+        future_id,
+        0,
+        "active",
+        chrono::Utc::now().timestamp() + 10_000,
+    )
+    .await;
+
+    let _ = run_release(&pool).await;
+    let (_, available, reserved, _) = wallet(&pool, user_id).await;
+    assert_eq!(
+        (available, reserved),
+        (498_000, 2_000),
+        "review and not-yet-due allowances stay reserved"
+    );
+
+    // Once review clears, the elapsed allowance is released; the future one is not.
+    sqlx_core::query::query(
+        "UPDATE offline_allowances SET status = 'active' WHERE allowance_id = $1",
+    )
+    .bind(review_id)
+    .execute(&pool)
+    .await
+    .expect("clear review");
+    let released = run_release(&pool).await;
+    assert!(released >= 1);
+    let (_, available, reserved, _) = wallet(&pool, user_id).await;
+    assert_eq!((available, reserved), (499_000, 1_000));
+    assert_eq!(released_minor(&pool, review_id).await, Some(1_000));
+
+    // Later the second allowance also expires and is released.
+    sqlx_core::query::query(
+        "UPDATE offline_allowances SET not_before = $2 - 1000, expires_at = $2 WHERE allowance_id = $1",
+    )
+    .bind(future_id)
+    .bind(chrono::Utc::now().timestamp() - 400)
+    .execute(&pool)
+    .await
+    .expect("expire future allowance");
+    let released = run_release(&pool).await;
+    assert!(released >= 1);
+    let (_, available, reserved, _) = wallet(&pool, user_id).await;
+    assert_eq!((available, reserved), (500_000, 0));
+}
+
+#[tokio::test]
+async fn fully_consumed_allowance_is_closed_without_returning_money() {
+    let _guard = release_guard().await;
+    let pool = pool().await;
+    let app = test_app(pool.clone(), test_config(500_000, 10_000));
+    let (user_id, token, device_id, _) = user_with_device(&app).await;
+
+    let (_, body) = issue(&app, &token, device_id, 1_000, None).await;
+    let allowance_id = allowance_id_from(&body).await;
+    expire_allowance(
+        &pool,
+        allowance_id,
+        1_000,
+        "exhausted",
+        chrono::Utc::now().timestamp() - 400,
+    )
+    .await;
+
+    let released = run_release(&pool).await;
+    assert!(released >= 1);
+    let (_, available, reserved, _) = wallet(&pool, user_id).await;
+    assert_eq!(
+        (available, reserved),
+        (499_000, 1_000),
+        "spent funds stay reserved for settlement"
+    );
+    assert_eq!(released_minor(&pool, allowance_id).await, Some(0));
+}
