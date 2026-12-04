@@ -1,8 +1,12 @@
 //! Route table. Every handler returns the `docs/API.md` envelope.
 
+mod admins;
+mod allowances;
 mod auth;
+mod devices;
 mod health;
 mod keys;
+mod transactions;
 mod wallets;
 
 use axum::extract::rejection::JsonRejection;
@@ -20,8 +24,17 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(health::healthz))
         .route("/auth/register", post(auth::register))
         .route("/auth/login", post(auth::login))
+        .route("/devices/challenge", get(devices::challenge))
+        .route("/devices", post(devices::enrol))
+        .route("/devices/{device_id}/revoke", post(devices::revoke))
+        .route("/devices/{device_id}/keys", post(devices::rotate_key))
+        .route("/allowances", post(allowances::issue))
+        .route("/allowances/active", get(allowances::active))
         .route("/wallets/me", get(wallets::me))
         .route("/config/keys", get(keys::issuer_keys))
+        .route("/transactions/sync", post(transactions::sync))
+        .route("/admins", get(admins::list).post(admins::add))
+        .route("/admins/{user_id}", axum::routing::delete(admins::remove))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(middleware::from_fn(with_request_id))
