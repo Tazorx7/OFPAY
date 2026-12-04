@@ -992,6 +992,7 @@ dependencies = [
  "axum",
  "base64",
  "chrono",
+ "hex",
  "http-body-util",
  "payment-engine",
  "rand",
@@ -1005,6 +1006,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

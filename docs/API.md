@@ -1,6 +1,6 @@
 # OFPAY API contract
 
-**Status:** agreed P0 and P1 decisions (see `PRD.md` §§20–21). This document replaces the tentative proposals in PRD §11 where they differ. The engine and its C ABI are implemented (`crates/payment-engine`, `crates/payment-engine-ffi`, see [`FFI.md`](FFI.md)); the Axum service is being built in `services/api/` and currently covers authentication, wallet read and issuer-key discovery (§6). The remaining endpoints are the contract they will implement.
+**Status:** agreed P0 and P1 decisions (see `PRD.md` §§20–21). This document replaces the tentative proposals in PRD §11 where they differ. The engine and its C ABI are implemented (`crates/payment-engine`, `crates/payment-engine-ffi`, see [`FFI.md`](FFI.md)); the Axum service covers authentication, wallet read, issuer-key discovery, device enrolment/rotation/revocation, allowance issuance/discovery, transaction sync, and app-admin management (§6). The remaining endpoints are the contract they will implement.
 
 ## 1. Conventions
 
@@ -39,6 +39,9 @@ Clients branch on `error.code`, never on `message`. Idempotent replays return th
 | `IDEMPOTENCY_CONFLICT` | 409 | client bug | Same key, different request hash |
 | `DUPLICATE_TX` | 200 | success — prior status returned | Idempotent replay of identical `tx_id` |
 | `PHONE_ALREADY_REGISTERED` | 409 | terminal | `POST /auth/register` for an existing `phone_e164` |
+| `FORBIDDEN` | 403 | terminal | Authenticated caller is not an application admin |
+| `CONFLICT` | 409 | terminal | Refused unsafe state change (for example removing the last admin) |
+| `PAYLOAD_TOO_LARGE` | 413 | terminal | Sync batch exceeds `OFPAY_MAX_SYNC_BATCH` |
 | `NOT_FOUND` | 404 | terminal | Unknown endpoint or resource |
 | `METHOD_NOT_ALLOWED` | 405 | terminal | Known path, unsupported method |
 | `BLOCKCHAIN_UNAVAILABLE` | 503 | transient — chain query only | Outbox retries; sync still succeeds |
@@ -88,6 +91,10 @@ POST /devices          { "device_id": "client uuid v4", "key_id": "8-byte hex",
 
 Sessions are opaque random tokens; only their hash is stored (`sessions`). Token expiry (24h) is enforced by server time — no refresh token in MVP. The device's private key never leaves the device. `POST /transactions/sync` requires **both** a valid token (who) and a valid device-key signature (which key authorised the spend). `key_id` is the 8-byte truncated SHA-256 of the public key (P1-3), keeping signed payloads compact.
 
+`GET /devices/challenge` returns standard base64 of a 32-byte nonce scoped to the caller's session. Only the newest unconsumed challenge is valid, it is single-use, and it expires after `OFPAY_CHALLENGE_TTL_SECS` (default 5 minutes). The client builds the engine's `Challenge` object (`v`, user id, device id, public key, nonce), canonical-CBOR encodes it and signs the domain-prefixed bytes (`ofpay/challenge/v1`) with the device key. The server verifies with the same engine call and never reimplements the encoding.
+
+`POST /devices` returns `201` with `status = "active"`. `algorithm` must be `Ed25519`, `key_id` must equal the engine's 8-byte SHA-256 prefix of `public_key_b64`, and `device_id` must be a UUID v4 chosen by the client. A device id and a public key can each be registered once.
+
 ### 3.2 Allowances
 
 ```json
@@ -97,40 +104,72 @@ POST /allowances      { "device_id": "uuid", "amount_minor": 3000 }
     "signature_b64": "…", "issuer_key_id": "…" }
 ```
 
-Server caps the requested amount against available balance and configured maximum. It reserves the **full cap** immediately (`available → reserved`), signs the allowance with the backend issuer key, and generates id/nonce/expiry. Multiple active allowances per device are allowed. Unused reserved funds are auto-released at `expires_at + contest_window` unless the allowance is under review.
+Server caps the requested amount at `min(amount_minor, OFPAY_ALLOWANCE_CAP_MINOR, available)`. It reserves the **full cap** immediately (`available → reserved`), signs the allowance with the backend issuer key (`OFPAY_ISSUER_SEED`), and generates id/nonce/expiry. Multiple active allowances per device are allowed. Unused reserved funds are auto-released at `expires_at + contest_window` unless the allowance is under review — the release worker is not implemented yet.
+
+Implementation (`services/api/src/routes/allowances.rs`):
+
+- `POST /allowances` returns `201`. The device must belong to the caller and be `active`; otherwise `DEVICE_NOT_REGISTERED` / `DEVICE_KEY_REVOKED` (403). `amount_minor = 0` → `AMOUNT_INVALID` (422); no available balance → `ALLOWANCE_EXHAUSTED` (409).
+- If present, `Idempotency-Key` must be a UUID v4. The scope is `(user_id, device_id, "POST /allowances", key)` and the stored response is replayed verbatim, so a retry never reserves twice; a different body under the same key → `IDEMPOTENCY_CONFLICT` (409).
+- The signature is produced by `payment_engine::sign_with_seed` over the engine `Allowance`; the service never reimplements the encoding. `issuer_key_id` is the lower-case hex of the engine key id.
+- `GET /allowances/active` returns the caller's `active`, unexpired allowances, newest first, optionally filtered with `?device_id=`. Another user's allowances are never visible.
 
 ### 3.3 Transaction sync
 
 ```json
 POST /transactions/sync
-{ "batch_id": "uuid",
-  "items": [ { "tx_id": "hex sha256", "payload": { }, "signature_b64": "…",
-               "allowance": { "signed allowance bytes/payload", "signature_b64": "…" } } ] }
+{ "batch_id": "uuid-v4",
+  "items": [ { "tx_id": "hex sha256", "qr_b64": "base64 of OFPAY1 bytes" } ] }
 
-→ 200 { "data": { "batch_id": "uuid", "items": [
-        { "tx_id": "…", "status": "BLOCKCHAIN_SUBMISSION", "code": null, "chain_status": "held" },
-        { "tx_id": "…", "status": "REVIEW_REQUIRED", "code": "COUNTER_REPLAY" } ] }, "meta": {…} }
+→ 200 { "data": { "batch_id": "uuid-v4", "items": [
+        { "tx_id": "…", "status": "BLOCKCHAIN_SUBMISSION", "chain_status": "held" },
+        { "tx_id": "…", "status": "REVIEW_REQUIRED", "code": "COUNTER_REPLAY" },
+        { "tx_id": "…", "status": "REJECTED", "code": "EXPIRED" } ] },
+    "meta": {…} }
 ```
+
+`qr_b64` is standard base64 of the same raw `OFPAY1` bytes returned by the engine
+(`base64url` is also accepted). The client does not send a separate payment or
+allowance body: the QR already carries both canonical objects and both
+signatures.
 
 Rules:
 
-- One HTTP `200` for the batch; envelope-level failures (auth, malformed JSON, batch too large → `413`) use the error shape.
-- Each item commits in its **own DB transaction**. One bad item never blocks the others.
-- Ordering inside a batch: `(server_received_at, tx_id)`. Device-supplied `created_at_device` is advisory only.
-- Validate: recompute `tx_id` from canonical bytes → verify device and issuer signatures → check allowance state, `mode`, cap, strict expiry → CAS `devices.last_counter` (`counter > last_seen`) → unique constraints.
-- Chain submission is **held** for the configurable contest window (default 5 minutes in the demo). A conflicting claim during that window moves both items to `REVIEW_REQUIRED` and freezes their unused reserve.
-- Mobile retry rule: retry only on no response / `5xx` / `429`. Never retry `422` or `409`. Once an item has any accepted status, stop resending it.
+- One HTTP `200` for the batch; envelope-level failures (auth, malformed JSON,
+  too many items → `413 PAYLOAD_TOO_LARGE`) use the error shape.
+- Each item commits in its **own DB transaction**. One bad item never blocks the
+  others.
+- Items are processed in request order. Device-supplied `created_at_device` is
+  advisory only; the server clock is authoritative for expiry.
+- The service derives only DB state and then calls
+  `payment_engine::sync::evaluate_sync`: it never reimplements canonical CBOR,
+  hashing or signature checks. It enforces that the sender device belongs to the
+  authenticated user, the device is active, the key is active or retired within
+  its `valid_to`, the allowance row matches the signed allowance, and the
+  recipient wallet exists.
+- An accepted item sets transaction state `BLOCKCHAIN_SUBMISSION`, inserts a
+  `blockchain_outbox` row with `status='held'` and `held_until = server_now +
+  contest_window`, advances `devices.last_counter`, adds `amount_minor` to
+  `offline_allowances.consumed_minor`, and appends a reconciliation event.
+- An identical replay (`tx_id` and payload hash) returns the stored state and
+  `chain_status` with `code = "DUPLICATE_TX"`. The same `tx_id` with different
+  bytes is a conflict. Item-level conflict codes use `REVIEW_REQUIRED`; rejected
+  items use `REJECTED`.
+- Review persistence, freezing both claims, wallet settlement and chain
+  submission are **not implemented yet**. Conflicts are reported per item but are
+  not stored, and accepted items stay held until the chain worker lands. The
+  sender's reserved balance is not moved at sync time.
 
-`chain_status` values: `held`, `submitted`, `confirming`, `confirmed`, `failed`. Internal attempt counts and errors are never exposed.
+`chain_status` values: `held`, `submitted`, `confirming`, `confirmed`, `failed`.
+Internal attempt counts and errors are never exposed.
 
 ### 3.4 Idempotency (P1-1)
 
 Three layers, all active once the transaction endpoints land:
 
-> Implementation status: the foundation slice (`services/api/`) ignores `Idempotency-Key` and stores no idempotency rows yet. The header becomes active with `POST /allowances` and `/transactions/sync`; until then a retry of those endpoints is a new request.
+> Implementation status: `POST /allowances` honours `Idempotency-Key` (UUID v4) with scope `(user_id, device_id, route, key)` and stores the response in `idempotency_keys` for replay. `POST /transactions/sync` is deduplicated per item by `tx_id`; the `Idempotency-Key` header on sync is **not implemented yet**.
 
-1. `Idempotency-Key` header — scope `(user_id, device_id, route, key)`; stores request hash and response; mismatched hash → `IDEMPOTENCY_CONFLICT`.
-2. `batch_id` in the body — deduplicates a logical batch on retry.
+1. `Idempotency-Key` header — active for `POST /allowances`. Scope `(user_id, device_id, route, key)`; stores request hash and response; mismatched hash → `IDEMPOTENCY_CONFLICT`.
+2. `batch_id` in the body — recorded on admitted transactions and groups a logical retry. Per-item `tx_id` replay is what prevents duplicate effects today.
 3. `tx_id` — natural per-item key (`UNIQUE(tx_id)`); identical replay returns prior status; same `tx_id` with different bytes → `DUPLICATE_TX_DIFFERENT_PAYLOAD`.
 
 Locked P1 behaviour:
@@ -145,15 +184,31 @@ Locked P1 behaviour:
 POST /reviews/{id}/decisions  { "decision": "CONFIRM_FIRST | AWARD_OTHER | REJECT_BOTH" }
 ```
 
-Requires two distinct app-admin approvals; an admin who submitted either claim is recused. When the second approval arrives, the outcome executes in one DB transaction and appends decision events. This workflow can also resolve chain-retry exhaustion, using the same decision codes.
+Requires two distinct app-admin approvals; an admin who submitted either claim is recused. When the second approval arrives, the outcome executes in one DB transaction and appends decision events. This workflow can also resolve chain-retry exhaustion, using the same decision codes. **The review endpoint is not implemented yet.**
 
-Initial application admins: **`Tazorx7`, `asarepok`, `Neequaye279`** (all three are GitHub write collaborators; application admin status itself is stored in the app-level `admins` table, independent of repository roles). The admin list is **changeable later** via `/admins` (add/remove), with every change appended as an event; a change takes effect for new reviews only.
+Initial application admins: **`Tazorx7`, `asarepok`, `Neequaye279`** (all three are GitHub write collaborators; application admin status itself is stored in the app-level `admins` table, independent of repository roles). The API has no GitHub identity, so bootstrap entries in `OFPAY_INITIAL_ADMINS` are matched to app users by UUID or E.164 phone; an optional GitHub login is stored for audit. The admin list is **changeable** via `/admins`, with every change appended to `admin_events`.
+
+```json
+GET /admins
+→ { "admins": [ { "user_id": "uuid", "phone_e164": "+233…",
+                  "github_login": "Tazorx7", "status": "active" } ] }
+
+POST /admins          { "user_id": "uuid" }   // or { "phone_e164": "+233…" }
+→ 201 { "user_id": "…", "phone_e164": "…", "github_login": "…", "status": "active" }
+
+DELETE /admins/{user_id}
+→  200 { "user_id": "…", "phone_e164": "…", "status": "removed" }
+```
+
+Adding an existing active admin is idempotent. Removing the last active admin is
+refused with `CONFLICT`. Admin changes take effect on the next request because the
+guard reads the table every time.
 
 ### 3.6 Key rotation and revocation (P1-3)
 
-- User-initiated `POST /devices/{device_id}/keys`: server issues a new challenge, client signs it with the **new** key, server verifies and updates `key_id` with bounded validity windows.
-- Admin-initiated `POST /devices/{device_id}/revoke`: immediate revocation for compromise/dispute; emits an event and invalidates new payments.
-- **Bounded overlap:** the old key remains verifiable for its *existing* allowances until `min(24h, allowance.expires_at)`, but cannot authorise new payments. Short allowance lifetimes keep the exposure small; admin revocation overrides the overlap immediately.
+- User-initiated `POST /devices/{device_id}/keys`: server issues a new challenge, client signs it with the **new** key, server verifies and updates `key_id` with bounded validity windows. The body is the same as enrolment minus `device_id`; the fresh challenge comes from `GET /devices/challenge`.
+- Admin-initiated `POST /devices/{device_id}/revoke`: immediate revocation for compromise/dispute. It marks the device and all its keys `revoked`, closes any overlap, and appends a `device_revoked` admin event. It is implemented and requires an app admin. It does not release reserves; that is the release job.
+- **Bounded overlap:** the old key remains verifiable for its *existing* allowances until `min(24h, allowance.expires_at)`, but cannot authorise new payments. Short allowance lifetimes keep the exposure small; admin revocation overrides the overlap immediately. Rotation currently stores the 24 h upper bound as the retired key's `valid_to`; tightening it to the allowance expiry is still pending.
 - The device-wide counter **continues** across a same-device rotation; resetting it would look like `COUNTER_REPLAY`. A new `device_id` starts a fresh counter lineage (the P0-06 recovery path).
 - No automatic time-based rotation in MVP — rotation is event-driven.
 
@@ -186,12 +241,20 @@ Locked values (P1 confirmations; see PRD §21):
 | --- | --- |
 | `POST /auth/register` | Implemented — Argon2id password hash, user + seeded wallet + session in one transaction |
 | `POST /auth/login` | Implemented — new opaque token; only `SHA-256(token)` is stored |
+| `GET /devices/challenge` | Implemented — session-scoped 32-byte nonce, single use, configurable TTL |
+| `POST /devices` | Implemented — engine verifies `ofpay/challenge/v1`; creates the device and its active key |
+| `POST /devices/{device_id}/keys` | Implemented — new-key proof, retires the old key with a 24 h overlap, counter preserved |
+| `POST /devices/{device_id}/revoke` | Implemented — app-admin guard; revokes device and keys immediately, appends an event |
+| `POST /allowances` | Implemented — reserves the capped amount, engine-signed allowance, idempotent |
+| `GET /allowances/active` | Implemented — caller's active/unexpired allowances, optional `?device_id=` |
+| `POST /transactions/sync` | Implemented — auth + device/issuer signatures, per-item 200 outcomes, admitted rows + held outbox |
+| `GET/POST/DELETE /admins` | Implemented — active-admin list, idempotent add/reactivate, last-admin protection, audit events |
 | `GET /wallets/me` | Implemented — `wallet_id`, `available_minor`, `reserved_minor`, `version` |
 | `GET /config/keys` | Implemented — `key_id` computed by `payment-engine::key_id` |
 | `GET /healthz` | Implemented — pings Postgres (liveness) |
-| All other endpoints in §3 | Not yet implemented |
+| Remaining endpoints in §3 | Not yet implemented |
 
-- **Schema:** `database/migrations/0001_core_auth.sql` creates `users`, `wallets` and `sessions`. Migrations run at service start (sqlx) and are also applied by the CI `migrations` job.
-- **Configuration:** `DATABASE_URL` is required. Optional: `OFPAY_BIND` (default `127.0.0.1:8080`), `OFPAY_ALLOWANCE_CAP_MINOR` (10,000), `OFPAY_WALLET_SEED_MINOR` (500,000), `OFPAY_CONTEST_WINDOW_SECS` (300), `OFPAY_SESSION_TTL_SECS` (86,400), `OFPAY_ISSUER_KEYS` (comma-separated base64 Ed25519 public keys). Caps are parsed and validated but not yet enforced, because the endpoints that spend them do not exist.
+- **Schema:** `0001_core_auth.sql` creates `users`, `wallets` and `sessions`; `0002_devices.sql` creates `devices`, `device_public_keys` and `device_challenges`; `0003_allowances.sql` creates `offline_allowances`; `0004_idempotency.sql` creates `idempotency_keys`; `0005_admins.sql` creates `admins` and `admin_events`; `0006_transactions.sql` creates `transactions`, `blockchain_outbox` and `reconciliation_events`. Migrations run at service start (sqlx) and are also applied by the CI `migrations` job.
+- **Configuration:** `DATABASE_URL` is required. Optional: `OFPAY_BIND` (default `127.0.0.1:8080`), `OFPAY_ALLOWANCE_CAP_MINOR` (10,000), `OFPAY_WALLET_SEED_MINOR` (500,000), `OFPAY_CONTEST_WINDOW_SECS` (300), `OFPAY_SESSION_TTL_SECS` (86,400), `OFPAY_CHALLENGE_TTL_SECS` (300), `OFPAY_ALLOWANCE_TTL_SECS` (1,800), `OFPAY_ISSUER_SEED` (base64 32-byte Ed25519 seed; derived public key is also served by `GET /config/keys`), `OFPAY_ISSUER_KEYS` (comma-separated base64 Ed25519 public keys), `OFPAY_CHAIN_CONTEXT` (`ofpay-devnet`; every signed payment must match it), `OFPAY_MAX_SYNC_BATCH` (100), and `OFPAY_INITIAL_ADMINS` (comma-separated UUIDs, E.164 phones, or `user_id=…;login=…` entries). The cap and seeded wallet are enforced by `POST /allowances`; without `OFPAY_ISSUER_SEED` issuance returns `INTERNAL`.
 - **Framework errors:** unknown path → `NOT_FOUND`, wrong method → `METHOD_NOT_ALLOWED`, malformed or missing JSON → `PAYLOAD_MALFORMED`.
-- **Tests:** unit tests cover config parsing, error-code mapping, envelope and password/token handling; `services/api/tests/auth_flow.rs` drives the router against a Postgres database (unique phone numbers per test) and covers register → wallet, duplicate phone, login, `AUTH_INVALID`/`AUTH_EXPIRED`, malformed JSON and key discovery.
+- **Tests:** unit tests cover config parsing, error-code mapping, envelope, password/token handling, challenge proof binding and idempotency-key validation; `auth_flow.rs` drives register/login/wallet, `devices_flow.rs` covers the device lifecycle, `allowances_flow.rs` covers issuance/caps/replay, `admin_flow.rs` covers bootstrap/list/add/remove/last-admin and device revocation, and `sync_flow.rs` covers accepted/held, duplicate replay, counter conflict, expiry, bad signatures, unknown recipients, foreign/revoked devices, exhaustion and the batch cap.
