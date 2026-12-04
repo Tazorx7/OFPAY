@@ -14,8 +14,11 @@ checks come from `payment-engine`, never from this crate.
 | `GET /devices/challenge` | Session-scoped 32-byte nonce, single use, configurable TTL |
 | `POST /devices` | Engine-verified `ofpay/challenge/v1` proof; creates device + active key |
 | `POST /devices/{device_id}/keys` | New-key proof; retires the old key with a 24 h overlap, keeps the counter |
+| `POST /devices/{device_id}/revoke` | App-admin only; revokes the device and all keys immediately |
 | `POST /allowances` | Reserves `min(request, cap, available)`; engine-signed allowance; idempotent replay |
 | `GET /allowances/active` | Caller's active/unexpired allowances, optional `?device_id=` |
+| `POST /transactions/sync` | One 200 with per-item outcomes; admitted rows + held outbox; engine-owned admission |
+| `GET/POST/DELETE /admins` | App-admin list/add/remove with last-admin protection and audit events |
 | `GET /wallets/me` | Wallet id, available/reserved pesewas, version |
 | `GET /config/keys` | Issuer public keys with engine-computed `key_id` |
 
@@ -29,6 +32,8 @@ export DATABASE_URL=postgres://ofpay:ofpay@127.0.0.1:5432/ofpay_test
 export OFPAY_BIND=127.0.0.1:8080            # optional
 export OFPAY_ISSUER_SEED='<base64-seed>'    # required for POST /allowances
 export OFPAY_ISSUER_KEYS='<base64-pubkey>'  # optional, comma separated
+export OFPAY_CHAIN_CONTEXT=ofpay-devnet # must match signed payments
+export OFPAY_INITIAL_ADMINS='+233...;login=Tazorx7' # optional bootstrap
 cargo run -p ofpay-api
 ```
 
@@ -43,11 +48,15 @@ Migrations in [`database/migrations`](../../database/migrations) run at startup.
 | `OFPAY_SESSION_TTL_SECS` | `86400` |
 | `OFPAY_CHALLENGE_TTL_SECS` | `300` |
 | `OFPAY_ALLOWANCE_TTL_SECS` | `1800` |
+| `OFPAY_CHAIN_CONTEXT` | `ofpay-devnet` |
+| `OFPAY_MAX_SYNC_BATCH` | `100` |
 | `OFPAY_BIND` | `127.0.0.1:8080` |
 
 `POST /allowances` needs `OFPAY_ISSUER_SEED` (base64 32-byte Ed25519 seed). Its
 derived public key is added to `GET /config/keys`; without the seed issuance
-returns `INTERNAL`.
+returns `INTERNAL`. `OFPAY_INITIAL_ADMINS` is a comma-separated list of user
+UUIDs, E.164 phones, or `user_id=…;login=…` / `phone=…;login=…` entries; it seeds
+`admins` when the referenced user already exists (also lazily after register/login).
 
 ## Test
 
@@ -62,7 +71,8 @@ shipped.
 
 ## Not implemented yet
 
-`POST /devices/{device_id}/revoke` (needs the app-admin guard), `/transactions/*`
-sync/verify/history, reviews, `/admins`, the allowance reserve-release worker and
-the chain worker. Their contracts are already in `docs/API.md`; do not invent
-different shapes when adding them.
+`POST /transactions/verify`, transaction history/status, reviews, sync
+`Idempotency-Key` replay, the allowance reserve-release worker and the chain
+worker. Conflict cases are reported as `REVIEW_REQUIRED` but not persisted yet;
+admitted transactions stay held. Their contracts are already in `docs/API.md`; do
+not invent different shapes when adding them.

@@ -6,6 +6,7 @@ mod auth;
 mod devices;
 mod health;
 mod keys;
+mod transactions;
 mod wallets;
 
 use axum::extract::rejection::JsonRejection;
@@ -31,6 +32,7 @@ pub fn router(state: AppState) -> Router {
         .route("/allowances/active", get(allowances::active))
         .route("/wallets/me", get(wallets::me))
         .route("/config/keys", get(keys::issuer_keys))
+        .route("/transactions/sync", post(transactions::sync))
         .route("/admins", get(admins::list).post(admins::add))
         .route("/admins/{user_id}", axum::routing::delete(admins::remove))
         .fallback(not_found)

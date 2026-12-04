@@ -10,6 +10,8 @@ with `CHECK >= 0`, timestamps are `timestamptz` (UTC).
 | `0002_devices.sql` | `devices`, `device_public_keys`, `device_challenges` |
 | `0003_allowances.sql` | `offline_allowances` |
 | `0004_idempotency.sql` | `idempotency_keys` |
+| `0005_admins.sql` | `admins`, `admin_events` |
+| `0006_transactions.sql` | `transactions`, `blockchain_outbox`, `reconciliation_events` |
 
 ## Rules
 
