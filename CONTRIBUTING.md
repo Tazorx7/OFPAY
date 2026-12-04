@@ -2,15 +2,19 @@
 
 Thank you for helping build OFPAY — a cryptographically secured offline peer-to-peer payment prototype using a permissioned blockchain. Please read [`docs/PRD.md`](docs/PRD.md) before proposing changes. The PRD defines the scope, architecture and transaction lifecycle that all contributions must respect.
 
-## Current phase: engine implemented, service pending
+## Current phase: engine implemented, API foundation in progress
 
 The Rust workstream was unblocked. The cryptographic engine (`crates/payment-engine`),
 its C ABI (`crates/payment-engine-ffi`), golden vectors, CI and the Solidity notary
 (`blockchain/contracts`) are on `master` (the notary initially landed on `main` and is
-synced here). The Flutter app under `apps/mobile/` is in progress.
+synced here). The Axum service in `services/api/` has its foundation — envelope and
+request ids, register/login, wallet read, issuer keys, `/healthz` — with the remaining
+endpoints and the chain worker still to come. The Flutter app under `apps/mobile/` is in
+progress.
 
-- The Axum backend, database migrations and chain worker are **not yet implemented**;
-  their contracts live in `docs/API.md` and `docs/architecture.md`.
+- The remaining API endpoints, most database tables and the chain worker are **not yet
+  implemented**; their contracts live in `docs/API.md` and `docs/architecture.md`.
+- API tests need Postgres: export `DATABASE_URL` (CI starts one for the `rust` job).
 - DevOps owns infrastructure and CI (`.github/workflows/ci.yml`, `scripts/ci-local.sh`).
 - Feature PRs are welcome in the areas above, but respect the component boundaries: only
   the engine may encode canonical CBOR, hash or sign, and Dart/Axum call it rather than

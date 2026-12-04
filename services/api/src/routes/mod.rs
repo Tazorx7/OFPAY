@@ -1,0 +1,45 @@
+//! Route table. Every handler returns the `docs/API.md` envelope.
+
+mod auth;
+mod health;
+mod keys;
+mod wallets;
+
+use axum::extract::rejection::JsonRejection;
+use axum::middleware;
+use axum::routing::{get, post};
+use axum::Json;
+use axum::Router;
+
+use crate::envelope::with_request_id;
+use crate::error::{ApiError, ErrorCode};
+use crate::state::AppState;
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/healthz", get(health::healthz))
+        .route("/auth/register", post(auth::register))
+        .route("/auth/login", post(auth::login))
+        .route("/wallets/me", get(wallets::me))
+        .route("/config/keys", get(keys::issuer_keys))
+        .fallback(not_found)
+        .method_not_allowed_fallback(method_not_allowed)
+        .layer(middleware::from_fn(with_request_id))
+        .with_state(state)
+}
+
+async fn not_found() -> ApiError {
+    ApiError::new(ErrorCode::NotFound, "no such endpoint")
+}
+
+async fn method_not_allowed() -> ApiError {
+    ApiError::new(
+        ErrorCode::MethodNotAllowed,
+        "method not allowed for this endpoint",
+    )
+}
+
+/// Turns an extractor rejection into the documented `PAYLOAD_MALFORMED` error.
+pub(crate) fn json_body<T>(body: Result<Json<T>, JsonRejection>) -> Result<Json<T>, ApiError> {
+    body.map_err(ApiError::from)
+}

@@ -14,7 +14,7 @@ ofpay/
 ├── apps/                              # A
 │   └── mobile/                        # A — Flutter app: QR, SQLite, keys, sync UI
 ├── services/                          # B
-│   └── api/                           # B — Rust/Axum HTTP service
+│   └── api/                           # B — Rust/Axum HTTP service (auth, wallet, keys)
 ├── crates/                            # C
 │   ├── payment-engine/                # C — canonical bytes + crypto contract
 │   │   ├── src/                       # C
@@ -28,8 +28,8 @@ ofpay/
 │   ├── contracts/                     # D — Foundry: src/, test/, script/, foundry.toml
 │   └── network/                       # generated locally by Quickstart, gitignored
 ├── database/                          # B
-│   ├── migrations/                    # B — Postgres schema
-│   └── seeds/                         # B — wallet/caps/config seed data
+│   ├── migrations/                    # B — Postgres schema (0001 core auth so far)
+│   └── seeds/                         # B — wallet/caps/config seed data (planned)
 ├── docs/                              # E — frozen contracts + governance
 │   ├── FFI.md                         # C + E — engine C ABI reference
 │   └── diagrams/                      # E — architecture/flow diagrams (planned)

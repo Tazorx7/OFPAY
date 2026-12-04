@@ -1,0 +1,23 @@
+//! OFPAY HTTP service (Axum).
+//!
+//! This crate only orchestrates: canonical encoding, hashing and signature
+//! verification belong to `payment-engine`. The wire contract (envelope, error
+//! codes, endpoints) is `docs/API.md`.
+
+pub mod auth;
+pub mod config;
+pub mod db;
+pub mod envelope;
+pub mod error;
+pub mod routes;
+pub mod state;
+
+pub use config::Config;
+pub use error::{ApiError, ErrorCode};
+pub use state::AppState;
+
+/// Builds the application router. Callers supply the pool and config so tests
+/// can use a disposable database.
+pub fn app(state: AppState) -> axum::Router {
+    routes::router(state)
+}
