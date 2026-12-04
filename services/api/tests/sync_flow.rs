@@ -1,4 +1,4 @@
-//! Transaction sync integration tests (`docs/API.md` §3.3).
+//! Transaction sync, verify and read integration tests (`docs/API.md` §3.3).
 //!
 //! Requires `DATABASE_URL`. Tests use a shared database but unique users,
 //! devices and allowances; each test owns its SQLx pool.
@@ -571,4 +571,251 @@ async fn batch_cap_is_enforced_and_auth_is_required() {
     let (status, body) = sync(&app, None, Uuid::new_v4(), vec![item("x", "AA")]).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     assert_eq!(body["error"]["code"], "AUTH_INVALID");
+}
+
+async fn verify(
+    app: &Router,
+    token: Option<&str>,
+    tx_id: &str,
+    qr_b64: &str,
+) -> (StatusCode, Value) {
+    let (status, _, body) = call(
+        app,
+        "POST",
+        "/transactions/verify",
+        token,
+        Some(json!({ "tx_id": tx_id, "qr_b64": qr_b64 })),
+    )
+    .await;
+    (status, body)
+}
+
+#[tokio::test]
+async fn verify_preflights_without_writing_and_reports_engine_codes() {
+    let pool = pool().await;
+    let app = app(AppState::new(pool.clone(), test_config(100)));
+    let (user_id, wallet_id, token) = register(&app, &phone()).await;
+    let (_, recipient_wallet_id, _) = register(&app, &phone()).await;
+    let (device_id, device_seed) = enrol_device(&app, user_id, &token).await;
+    let allowance = issue_allowance(&app, &token, device_id, wallet_id, device_seed, 5_000).await;
+
+    let payment = payment_for(
+        &allowance,
+        recipient_wallet_id,
+        3_000,
+        1,
+        allowance.expires_at - 1,
+    );
+    let (tx_id, qr_b64) = signed_qr(&allowance, device_seed, &payment);
+
+    let (status, body) = verify(&app, Some(&token), &tx_id, &qr_b64).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["valid"], true, "{body}");
+    assert_eq!(body["data"]["tx_id"], tx_id);
+    assert!(body["data"]["code"].is_null(), "{body}");
+
+    // No writes: preflight never advances the counter, consumes the allowance or
+    // records a transaction.
+    let row = sqlx_core::query::query(
+        "SELECT d.last_counter, a.consumed_minor, \
+                (SELECT count(*) FROM transactions WHERE tx_id = $3) AS tx_rows \
+         FROM devices d JOIN offline_allowances a ON a.device_id = d.id \
+         WHERE d.id = $1 AND a.allowance_id = $2",
+    )
+    .bind(device_id)
+    .bind(Uuid::from_slice(&allowance.allowance_id).expect("allowance uuid"))
+    .bind(&tx_id)
+    .fetch_one(&pool)
+    .await
+    .expect("read state");
+    assert_eq!(row.try_get::<i64, _>("last_counter").unwrap(), 0);
+    assert_eq!(row.try_get::<i64, _>("consumed_minor").unwrap(), 0);
+    assert_eq!(row.try_get::<i64, _>("tx_rows").unwrap(), 0);
+
+    let mismatched = Uuid::new_v4().simple().to_string();
+    let (status, body) = verify(&app, Some(&token), &mismatched, &qr_b64).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["valid"], false, "{body}");
+    assert_eq!(body["data"]["code"], "TX_ID_MISMATCH", "{body}");
+
+    let expired = payment_for(
+        &allowance,
+        recipient_wallet_id,
+        500,
+        2,
+        chrono::Utc::now().timestamp() - 10,
+    );
+    let (expired_tx, expired_qr) = signed_qr(&allowance, device_seed, &expired);
+    let (status, body) = verify(&app, Some(&token), &expired_tx, &expired_qr).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["valid"], false, "{body}");
+    assert_eq!(body["data"]["code"], "EXPIRED", "{body}");
+
+    let allowance_signature =
+        payment_engine::sign_with_seed(&ISSUER_SEED, &allowance).expect("allowance signature");
+    let wrong_seed = random_seed();
+    let bad_signature =
+        payment_engine::sign_with_seed(&wrong_seed, &payment).expect("bad signature");
+    let (bad_tx, bad_qr) = qr_item(&allowance, allowance_signature, &payment, bad_signature);
+    let (status, body) = verify(&app, Some(&token), &bad_tx, &bad_qr).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["valid"], false, "{body}");
+    assert_eq!(body["data"]["code"], "SIGNATURE_INVALID", "{body}");
+
+    let (status, body) = verify(&app, None, &tx_id, &qr_b64).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+}
+
+#[tokio::test]
+async fn history_and_detail_are_scoped_to_participants_and_paginate() {
+    let pool = pool().await;
+    let app = app(AppState::new(pool.clone(), test_config(100)));
+    let (user_id, wallet_id, token) = register(&app, &phone()).await;
+    let (_, recipient_wallet_id, recipient_token) = register(&app, &phone()).await;
+    let (_, outsider_wallet_id, outsider_token) = register(&app, &phone()).await;
+    let (device_id, device_seed) = enrol_device(&app, user_id, &token).await;
+    let allowance = issue_allowance(&app, &token, device_id, wallet_id, device_seed, 5_000).await;
+
+    let mut synced = Vec::new();
+    for counter in 1..=3u64 {
+        let payment = payment_for(
+            &allowance,
+            recipient_wallet_id,
+            100,
+            counter,
+            allowance.expires_at - 1,
+        );
+        let (tx_id, qr_b64) = signed_qr(&allowance, device_seed, &payment);
+        let (status, body) = sync(
+            &app,
+            Some(&token),
+            Uuid::new_v4(),
+            vec![item(&tx_id, &qr_b64)],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            item_status(&body, &tx_id)["status"],
+            "BLOCKCHAIN_SUBMISSION"
+        );
+        synced.push(tx_id);
+    }
+
+    let (status, _, body) = call(&app, "GET", "/transactions?limit=2", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let page = body["data"]["transactions"]
+        .as_array()
+        .expect("transactions");
+    assert_eq!(page.len(), 2, "{body}");
+    assert_eq!(page[0]["direction"], "sent");
+    assert_eq!(
+        page[0]["counterparty_wallet_id"],
+        recipient_wallet_id.to_string()
+    );
+    assert_eq!(page[0]["status"], "BLOCKCHAIN_SUBMISSION");
+    assert_eq!(page[0]["chain_status"], "held");
+    assert_eq!(page[0]["amount_minor"], 100);
+    let cursor = body["data"]["next_cursor"].as_str().expect("next cursor");
+
+    let (status, _, body) = call(
+        &app,
+        "GET",
+        &format!("/transactions?limit=2&cursor={cursor}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let second = body["data"]["transactions"]
+        .as_array()
+        .expect("transactions");
+    assert_eq!(second.len(), 1, "{body}");
+    assert!(body["data"]["next_cursor"].is_null(), "{body}");
+    assert_ne!(page[0]["tx_id"], second[0]["tx_id"]);
+    assert_ne!(page[1]["tx_id"], second[0]["tx_id"]);
+
+    let (status, _, body) = call(
+        &app,
+        "GET",
+        "/transactions?status=REJECTED",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["data"]["transactions"]
+            .as_array()
+            .expect("transactions")
+            .len(),
+        0
+    );
+
+    let (status, _, body) = call(&app, "GET", "/transactions?limit=0", Some(&token), None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "PAYLOAD_MALFORMED");
+
+    let (status, _, body) = call(
+        &app,
+        "GET",
+        "/transactions?status=BOGUS",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "PAYLOAD_MALFORMED");
+
+    let (status, _, body) = call(
+        &app,
+        "GET",
+        &format!("/transactions/{}", synced[0]),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["tx_id"], synced[0]);
+    assert_eq!(body["data"]["direction"], "sent");
+    assert_eq!(body["data"]["sender_key_id"].as_str().unwrap().len(), 16);
+    assert_eq!(body["data"]["batch_id"].as_str().unwrap().len(), 36);
+
+    let (status, _, body) = call(
+        &app,
+        "GET",
+        &format!("/transactions/{}", synced[0]),
+        Some(&recipient_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["direction"], "received");
+    assert_eq!(
+        body["data"]["counterparty_wallet_id"],
+        wallet_id.to_string()
+    );
+
+    let (status, _, body) = call(
+        &app,
+        "GET",
+        &format!("/transactions/{}", synced[0]),
+        Some(&outsider_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    let (status, _, body) = call(&app, "GET", "/transactions", Some(&outsider_token), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["data"]["transactions"]
+            .as_array()
+            .expect("transactions")
+            .len(),
+        0,
+        "outsider wallet {outsider_wallet_id} must not see others' history"
+    );
+
+    let (status, _, body) = call(&app, "GET", "/transactions", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
 }

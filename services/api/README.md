@@ -18,6 +18,9 @@ checks come from `payment-engine`, never from this crate.
 | `POST /allowances` | Reserves `min(request, cap, available)`; engine-signed allowance; idempotent replay |
 | `GET /allowances/active` | Caller's active/unexpired allowances, optional `?device_id=` |
 | `POST /transactions/sync` | One 200 with per-item outcomes; admitted rows + held outbox; engine-owned admission |
+| `POST /transactions/verify` | Read-only preflight; `data.valid` + engine code, no DB writes |
+| `GET /transactions` | Participant-scoped newest-first history with `status`, `cursor`, `limit` |
+| `GET /transactions/{tx_id}` | Participant-scoped detail; `404` when not a party |
 | `GET/POST/DELETE /admins` | App-admin list/add/remove with last-admin protection and audit events |
 | `GET /wallets/me` | Wallet id, available/reserved pesewas, version |
 | `GET /config/keys` | Issuer public keys with engine-computed `key_id` |
@@ -71,8 +74,8 @@ shipped.
 
 ## Not implemented yet
 
-`POST /transactions/verify`, transaction history/status, reviews, sync
-`Idempotency-Key` replay, the allowance reserve-release worker and the chain
-worker. Conflict cases are reported as `REVIEW_REQUIRED` but not persisted yet;
-admitted transactions stay held. Their contracts are already in `docs/API.md`; do
+`GET /blockchain/transaction/{id}`, reviews, sync `Idempotency-Key` replay, the
+allowance reserve-release worker and the chain worker. Conflict cases are
+reported as `REVIEW_REQUIRED` but not persisted yet; admitted transactions stay
+held. Their contracts are already in `docs/API.md`; do
 not invent different shapes when adding them.
