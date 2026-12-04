@@ -11,6 +11,9 @@ checks come from `payment-engine`, never from this crate.
 | `GET /healthz` | Liveness; pings Postgres |
 | `POST /auth/register` | Argon2id hash, user + seeded wallet + session in one transaction |
 | `POST /auth/login` | New opaque session token; only `SHA-256(token)` stored |
+| `GET /devices/challenge` | Session-scoped 32-byte nonce, single use, configurable TTL |
+| `POST /devices` | Engine-verified `ofpay/challenge/v1` proof; creates device + active key |
+| `POST /devices/{device_id}/keys` | New-key proof; retires the old key with a 24 h overlap, keeps the counter |
 | `GET /wallets/me` | Wallet id, available/reserved pesewas, version |
 | `GET /config/keys` | Issuer public keys with engine-computed `key_id` |
 
@@ -35,6 +38,7 @@ Migrations in [`database/migrations`](../../database/migrations) run at startup.
 | `OFPAY_WALLET_SEED_MINOR` | `500000` |
 | `OFPAY_CONTEST_WINDOW_SECS` | `300` |
 | `OFPAY_SESSION_TTL_SECS` | `86400` |
+| `OFPAY_CHALLENGE_TTL_SECS` | `300` |
 | `OFPAY_BIND` | `127.0.0.1:8080` |
 
 ## Test
@@ -44,11 +48,13 @@ DATABASE_URL=postgres://ofpay:ofpay@127.0.0.1:5432/ofpay_test cargo test -p ofpa
 ```
 
 Integration tests run the real router and migrations against `DATABASE_URL`. They
-share the database but generate unique phone numbers, so runs are repeatable. No
-external test doubles, so the SQL is exercised as shipped.
+share the database but generate unique phone numbers, device ids and device keys,
+so runs are repeatable. No external test doubles, so the SQL is exercised as
+shipped.
 
 ## Not implemented yet
 
-Devices/enrolment, allowances, `/transactions/*`, reviews, `/admins`, idempotency
-storage and the chain worker. Their contracts are already in `docs/API.md`; do not
-invent different shapes when adding them.
+`POST /devices/{device_id}/revoke` (needs the app-admin guard), allowances,
+`/transactions/*`, reviews, `/admins`, idempotency storage and the chain worker.
+Their contracts are already in `docs/API.md`; do not invent different shapes when
+adding them.

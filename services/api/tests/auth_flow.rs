@@ -43,6 +43,7 @@ fn test_config() -> Config {
         wallet_seed_minor: 500_000,
         contest_window_secs: 300,
         session_ttl_secs: 86_400,
+        challenge_ttl_secs: 300,
         issuer_keys: vec![IssuerKey {
             key_id: "0001020304050607".to_owned(),
             public_key_b64: "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=".to_owned(),

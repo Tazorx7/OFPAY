@@ -9,8 +9,8 @@
 | `apps/mobile/` (Flutter) | UI, QR, SQLite, key storage, local states `CREATED → LOCALLY_VERIFIED → PENDING_SYNC` | `payment-engine` via FFI; API over HTTP |
 | `crates/payment-engine/` (Rust) | Canonical CBOR, domain separation, Ed25519 sign/verify, SHA-256, `key_id`, allowance/payment structural validation, counter-check primitives, golden-vector generator | Crypto/serde crates only — no HTTP, SQL, clock or chain |
 | `crates/payment-engine-ffi/` (Rust, `cdylib` + `rlib`) | JSON-over-C ABI for Dart: DTO↔engine conversion, response/error envelope, ABI version; all canonical encoding stays in `payment-engine` | `payment-engine` only |
-| `services/api/` (Rust/Axum) | Auth, wallets, devices, key rotation/revocation, allowances, sync validation, conflict/review, admin management, chain outbox, status APIs. **Implemented so far:** envelope/request-id, register/login (opaque sessions), wallet read, issuer-key discovery, `/healthz`, migration runner | `payment-engine`, Postgres, contract ABI |
-| `database/` | SQL migrations and seeds. **Implemented:** `0001_core_auth` (`users`, `wallets`, `sessions`) | Postgres |
+| `services/api/` (Rust/Axum) | Auth, wallets, devices, key rotation/revocation, allowances, sync validation, conflict/review, admin management, chain outbox, status APIs. **Implemented so far:** envelope/request-id, register/login (opaque sessions), device enrolment + key rotation, wallet read, issuer-key discovery, `/healthz`, migration runner | `payment-engine`, Postgres, contract ABI |
+| `database/` | SQL migrations and seeds. **Implemented:** `0001_core_auth` (`users`, `wallets`, `sessions`), `0002_devices` (`devices`, `device_public_keys`, `device_challenges`) | Postgres |
 | `blockchain/contracts/` | Solidity notary (`OfpayTransactionNotary`), Foundry tests and deploy script — implemented | Foundry only; no production dependencies |
 | `blockchain/README.md` | Local QBFT network + notary deployment guide | Besu Developer Quickstart, Foundry (`cast`); generated `blockchain/network/` is ignored |
 | `infrastructure/` | Podman compose, CI (initial CI lives in `.github/workflows/ci.yml`) | All of the above |
@@ -56,7 +56,7 @@ All money `BIGINT` pesewas with `CHECK >= 0`; all server timestamps `timestamptz
 
 ### 4.1 Enrolment (P0 #2)
 
-Register/login → opaque token → `GET /devices/challenge` → device generates Ed25519 key, signs `domain‖user_id‖challenge‖device_id‖public_key` → `POST /devices` → active key registered. Only public keys reach the server. Key storage prefers Android Keystore/StrongBox with a documented software fallback for devices/emulators without hardware support (P1-3).
+Register/login → opaque token → `GET /devices/challenge` → device generates Ed25519 key, signs `domain‖user_id‖challenge‖device_id‖public_key` → `POST /devices` → active key registered. Only public keys reach the server. Key storage prefers Android Keystore/StrongBox with a documented software fallback for devices/emulators without hardware support (P1-3). The Axum service implements this: the nonce is session-scoped, single-use and expires after `OFPAY_CHALLENGE_TTL_SECS`; verification calls `payment-engine`.
 
 ### 4.2 Allowance issuance (P0 #5/#8)
 
@@ -80,7 +80,7 @@ A review requires **2 of 3 designated app admins** (initially `Tazorx7`, `asarep
 
 ### 4.6 Key rotation and revocation (P1 #3)
 
-`POST /devices/{device_id}/keys` (user, new-key challenge proof) rotates the active key with bounded overlap: the old key still verifies its existing allowances until `min(24h, allowance.expires_at)` but cannot sign new payments. `POST /devices/{device_id}/revoke` (app admin) immediately invalidates the key. The device-wide counter continues across a same-device rotation; a new `device_id` starts a new lineage. Test cases cover old-key acceptance inside overlap, rejection after, continued-counter acceptance, and revoked-key rejection.
+`POST /devices/{device_id}/keys` (user, new-key challenge proof) rotates the active key with bounded overlap: the old key still verifies its existing allowances until `min(24h, allowance.expires_at)` but cannot sign new payments. `POST /devices/{device_id}/revoke` (app admin) immediately invalidates the key. The device-wide counter continues across a same-device rotation; a new `device_id` starts a new lineage. Test cases cover old-key acceptance inside overlap, rejection after, continued-counter acceptance, and revoked-key rejection. Rotation is implemented in the Axum service (old key `retired` with a 24 h `valid_to` upper bound until allowances exist); revocation awaits the app-admin guard.
 
 ### 4.7 Chain worker (P0 #9, P1 #5)
 

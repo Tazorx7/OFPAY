@@ -7,6 +7,7 @@ with `CHECK >= 0`, timestamps are `timestamptz` (UTC).
 | Migration | Contents |
 | --- | --- |
 | `0001_core_auth.sql` | `users`, `wallets`, `sessions` |
+| `0002_devices.sql` | `devices`, `device_public_keys`, `device_challenges` |
 
 ## Rules
 

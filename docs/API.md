@@ -1,6 +1,6 @@
 # OFPAY API contract
 
-**Status:** agreed P0 and P1 decisions (see `PRD.md` §§20–21). This document replaces the tentative proposals in PRD §11 where they differ. The engine and its C ABI are implemented (`crates/payment-engine`, `crates/payment-engine-ffi`, see [`FFI.md`](FFI.md)); the Axum service is being built in `services/api/` and currently covers authentication, wallet read and issuer-key discovery (§6). The remaining endpoints are the contract they will implement.
+**Status:** agreed P0 and P1 decisions (see `PRD.md` §§20–21). This document replaces the tentative proposals in PRD §11 where they differ. The engine and its C ABI are implemented (`crates/payment-engine`, `crates/payment-engine-ffi`, see [`FFI.md`](FFI.md)); the Axum service is being built in `services/api/` and currently covers authentication, wallet read, issuer-key discovery and device enrolment/key rotation (§6). The remaining endpoints are the contract they will implement.
 
 ## 1. Conventions
 
@@ -88,6 +88,10 @@ POST /devices          { "device_id": "client uuid v4", "key_id": "8-byte hex",
 
 Sessions are opaque random tokens; only their hash is stored (`sessions`). Token expiry (24h) is enforced by server time — no refresh token in MVP. The device's private key never leaves the device. `POST /transactions/sync` requires **both** a valid token (who) and a valid device-key signature (which key authorised the spend). `key_id` is the 8-byte truncated SHA-256 of the public key (P1-3), keeping signed payloads compact.
 
+`GET /devices/challenge` returns standard base64 of a 32-byte nonce scoped to the caller's session. Only the newest unconsumed challenge is valid, it is single-use, and it expires after `OFPAY_CHALLENGE_TTL_SECS` (default 5 minutes). The client builds the engine's `Challenge` object (`v`, user id, device id, public key, nonce), canonical-CBOR encodes it and signs the domain-prefixed bytes (`ofpay/challenge/v1`) with the device key. The server verifies with the same engine call and never reimplements the encoding.
+
+`POST /devices` returns `201` with `status = "active"`. `algorithm` must be `Ed25519`, `key_id` must equal the engine's 8-byte SHA-256 prefix of `public_key_b64`, and `device_id` must be a UUID v4 chosen by the client. A device id and a public key can each be registered once.
+
 ### 3.2 Allowances
 
 ```json
@@ -151,9 +155,9 @@ Initial application admins: **`Tazorx7`, `asarepok`, `Neequaye279`** (all three 
 
 ### 3.6 Key rotation and revocation (P1-3)
 
-- User-initiated `POST /devices/{device_id}/keys`: server issues a new challenge, client signs it with the **new** key, server verifies and updates `key_id` with bounded validity windows.
-- Admin-initiated `POST /devices/{device_id}/revoke`: immediate revocation for compromise/dispute; emits an event and invalidates new payments.
-- **Bounded overlap:** the old key remains verifiable for its *existing* allowances until `min(24h, allowance.expires_at)`, but cannot authorise new payments. Short allowance lifetimes keep the exposure small; admin revocation overrides the overlap immediately.
+- User-initiated `POST /devices/{device_id}/keys`: server issues a new challenge, client signs it with the **new** key, server verifies and updates `key_id` with bounded validity windows. The body is the same as enrolment minus `device_id`; the fresh challenge comes from `GET /devices/challenge`.
+- Admin-initiated `POST /devices/{device_id}/revoke`: immediate revocation for compromise/dispute; emits an event and invalidates new payments. Not yet implemented — it depends on the app-admin table/guard from `/admins`.
+- **Bounded overlap:** the old key remains verifiable for its *existing* allowances until `min(24h, allowance.expires_at)`, but cannot authorise new payments. Short allowance lifetimes keep the exposure small; admin revocation overrides the overlap immediately. Until allowances land, rotation stores the 24 h upper bound as the retired key's `valid_to`.
 - The device-wide counter **continues** across a same-device rotation; resetting it would look like `COUNTER_REPLAY`. A new `device_id` starts a fresh counter lineage (the P0-06 recovery path).
 - No automatic time-based rotation in MVP — rotation is event-driven.
 
@@ -186,12 +190,16 @@ Locked values (P1 confirmations; see PRD §21):
 | --- | --- |
 | `POST /auth/register` | Implemented — Argon2id password hash, user + seeded wallet + session in one transaction |
 | `POST /auth/login` | Implemented — new opaque token; only `SHA-256(token)` is stored |
+| `GET /devices/challenge` | Implemented — session-scoped 32-byte nonce, single use, configurable TTL |
+| `POST /devices` | Implemented — engine verifies `ofpay/challenge/v1`; creates the device and its active key |
+| `POST /devices/{device_id}/keys` | Implemented — new-key proof, retires the old key with a 24 h overlap, counter preserved |
+| `POST /devices/{device_id}/revoke` | Not yet — needs the app-admin table/guard (`/admins`) |
 | `GET /wallets/me` | Implemented — `wallet_id`, `available_minor`, `reserved_minor`, `version` |
 | `GET /config/keys` | Implemented — `key_id` computed by `payment-engine::key_id` |
 | `GET /healthz` | Implemented — pings Postgres (liveness) |
-| All other endpoints in §3 | Not yet implemented |
+| Remaining endpoints in §3 | Not yet implemented |
 
-- **Schema:** `database/migrations/0001_core_auth.sql` creates `users`, `wallets` and `sessions`. Migrations run at service start (sqlx) and are also applied by the CI `migrations` job.
-- **Configuration:** `DATABASE_URL` is required. Optional: `OFPAY_BIND` (default `127.0.0.1:8080`), `OFPAY_ALLOWANCE_CAP_MINOR` (10,000), `OFPAY_WALLET_SEED_MINOR` (500,000), `OFPAY_CONTEST_WINDOW_SECS` (300), `OFPAY_SESSION_TTL_SECS` (86,400), `OFPAY_ISSUER_KEYS` (comma-separated base64 Ed25519 public keys). Caps are parsed and validated but not yet enforced, because the endpoints that spend them do not exist.
+- **Schema:** `database/migrations/0001_core_auth.sql` creates `users`, `wallets` and `sessions`; `0002_devices.sql` creates `devices`, `device_public_keys` and `device_challenges`. Migrations run at service start (sqlx) and are also applied by the CI `migrations` job.
+- **Configuration:** `DATABASE_URL` is required. Optional: `OFPAY_BIND` (default `127.0.0.1:8080`), `OFPAY_ALLOWANCE_CAP_MINOR` (10,000), `OFPAY_WALLET_SEED_MINOR` (500,000), `OFPAY_CONTEST_WINDOW_SECS` (300), `OFPAY_SESSION_TTL_SECS` (86,400), `OFPAY_CHALLENGE_TTL_SECS` (300), `OFPAY_ISSUER_KEYS` (comma-separated base64 Ed25519 public keys). Caps are parsed and validated but not yet enforced, because the endpoints that spend them do not exist.
 - **Framework errors:** unknown path → `NOT_FOUND`, wrong method → `METHOD_NOT_ALLOWED`, malformed or missing JSON → `PAYLOAD_MALFORMED`.
-- **Tests:** unit tests cover config parsing, error-code mapping, envelope and password/token handling; `services/api/tests/auth_flow.rs` drives the router against a Postgres database (unique phone numbers per test) and covers register → wallet, duplicate phone, login, `AUTH_INVALID`/`AUTH_EXPIRED`, malformed JSON and key discovery.
+- **Tests:** unit tests cover config parsing, error-code mapping, envelope, password/token handling and challenge proof binding; `services/api/tests/auth_flow.rs` drives register/login/wallet against Postgres, and `services/api/tests/devices_flow.rs` covers challenge single-use, enrolment, bad proofs, expiry, rotation, bounded overlap and revoked/foreign device rejection.

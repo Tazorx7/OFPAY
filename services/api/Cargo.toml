@@ -16,6 +16,7 @@ argon2 = "0.5"
 axum = "0.8"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
+hex = "0.4"
 payment-engine = { path = "../../crates/payment-engine" }
 rand = "0.8"
 serde = { version = "1", features = ["derive"] }
