@@ -390,7 +390,7 @@ fn verify_proof(
     })
 }
 
-fn parse_device_id(raw: &str) -> Result<Uuid, ApiError> {
+pub(super) fn parse_device_id(raw: &str) -> Result<Uuid, ApiError> {
     let id =
         Uuid::parse_str(raw.trim()).map_err(|_| malformed(DEVICE_ID_FIELD, "expected a UUID"))?;
     if id.get_version() != Some(Version::Random) {

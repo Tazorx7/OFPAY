@@ -1,5 +1,6 @@
 //! Route table. Every handler returns the `docs/API.md` envelope.
 
+mod allowances;
 mod auth;
 mod devices;
 mod health;
@@ -24,6 +25,8 @@ pub fn router(state: AppState) -> Router {
         .route("/devices/challenge", get(devices::challenge))
         .route("/devices", post(devices::enrol))
         .route("/devices/{device_id}/keys", post(devices::rotate_key))
+        .route("/allowances", post(allowances::issue))
+        .route("/allowances/active", get(allowances::active))
         .route("/wallets/me", get(wallets::me))
         .route("/config/keys", get(keys::issuer_keys))
         .fallback(not_found)

@@ -5,16 +5,18 @@
 
 use std::env;
 
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use payment_engine::key_id;
 use serde::Serialize;
+use zeroize::Zeroizing;
 
 pub const DEFAULT_ALLOWANCE_CAP_MINOR: u64 = 10_000;
 pub const DEFAULT_WALLET_SEED_MINOR: u64 = 500_000;
 pub const DEFAULT_CONTEST_WINDOW_SECS: i64 = 300;
 pub const DEFAULT_SESSION_TTL_SECS: i64 = 24 * 60 * 60;
 pub const DEFAULT_CHALLENGE_TTL_SECS: i64 = 5 * 60;
+pub const DEFAULT_ALLOWANCE_TTL_SECS: i64 = 30 * 60;
 pub const DEFAULT_BIND: &str = "127.0.0.1:8080";
 
 /// An allowance issuer key exposed by `GET /config/keys`.
@@ -27,6 +29,27 @@ pub struct IssuerKey {
     pub algorithm: &'static str,
 }
 
+/// The backend's Ed25519 signing seed. Never logged: the custom `Debug` is
+/// redacted and the bytes are zeroed on drop.
+#[derive(Clone)]
+pub struct IssuerSeed(Zeroizing<[u8; 32]>);
+
+impl IssuerSeed {
+    pub fn from_seed(seed: [u8; 32]) -> Self {
+        Self(Zeroizing::new(seed))
+    }
+
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for IssuerSeed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("IssuerSeed(redacted)")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub bind: String,
@@ -36,6 +59,8 @@ pub struct Config {
     pub contest_window_secs: i64,
     pub session_ttl_secs: i64,
     pub challenge_ttl_secs: i64,
+    pub allowance_ttl_secs: i64,
+    pub issuer_seed: Option<IssuerSeed>,
     pub issuer_keys: Vec<IssuerKey>,
 }
 
@@ -49,6 +74,8 @@ pub enum ConfigError {
     NotPositive { name: &'static str },
     #[error("OFPAY_ISSUER_KEYS contains an invalid entry: {0}")]
     InvalidIssuerKey(String),
+    #[error("OFPAY_ISSUER_SEED is invalid: {0}")]
+    InvalidIssuerSeed(String),
 }
 
 impl Config {
@@ -107,8 +134,30 @@ impl Config {
                 name: "OFPAY_CHALLENGE_TTL_SECS",
             });
         }
+        let allowance_ttl_secs = number(
+            lookup("OFPAY_ALLOWANCE_TTL_SECS"),
+            "OFPAY_ALLOWANCE_TTL_SECS",
+            DEFAULT_ALLOWANCE_TTL_SECS,
+        )?;
+        if allowance_ttl_secs <= 0 {
+            return Err(ConfigError::NotPositive {
+                name: "OFPAY_ALLOWANCE_TTL_SECS",
+            });
+        }
 
-        let issuer_keys = parse_issuer_keys(lookup("OFPAY_ISSUER_KEYS").as_deref())?;
+        let issuer_seed = parse_issuer_seed(lookup("OFPAY_ISSUER_SEED").as_deref())?;
+        let mut issuer_keys = parse_issuer_keys(lookup("OFPAY_ISSUER_KEYS").as_deref())?;
+        if let Some(seed) = &issuer_seed {
+            let public_key = payment_engine::public_key_from_seed(seed.as_bytes());
+            let derived = IssuerKey {
+                key_id: hex_lower(&payment_engine::key_id(&public_key)),
+                public_key_b64: STANDARD.encode(public_key),
+                algorithm: "Ed25519",
+            };
+            if !issuer_keys.iter().any(|key| key.key_id == derived.key_id) {
+                issuer_keys.insert(0, derived);
+            }
+        }
 
         Ok(Self {
             bind,
@@ -118,6 +167,8 @@ impl Config {
             contest_window_secs,
             session_ttl_secs,
             challenge_ttl_secs,
+            allowance_ttl_secs,
+            issuer_seed,
             issuer_keys,
         })
     }
@@ -175,11 +226,34 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
+/// Parses the base64 Ed25519 seed used to sign allowances. Empty means "not
+/// configured": the service still runs, but `POST /allowances` returns
+/// `INTERNAL` until a seed is supplied.
+pub fn parse_issuer_seed(raw: Option<&str>) -> Result<Option<IssuerSeed>, ConfigError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+
+    let bytes = STANDARD
+        .decode(raw)
+        .or_else(|_| URL_SAFE_NO_PAD.decode(raw))
+        .or_else(|_| URL_SAFE.decode(raw))
+        .map_err(|_| ConfigError::InvalidIssuerSeed("not valid base64".to_owned()))?;
+    let seed: [u8; 32] = bytes.try_into().map_err(|_| {
+        ConfigError::InvalidIssuerSeed("expected a 32-byte Ed25519 seed".to_owned())
+    })?;
+    Ok(Some(IssuerSeed::from_seed(seed)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn lookup(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+    fn lookup<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
         move |name| {
             pairs
                 .iter()
@@ -202,6 +276,8 @@ mod tests {
         assert_eq!(config.contest_window_secs, 300);
         assert_eq!(config.session_ttl_secs, 86_400);
         assert_eq!(config.challenge_ttl_secs, 300);
+        assert_eq!(config.allowance_ttl_secs, 1_800);
+        assert!(config.issuer_seed.is_none());
         assert!(config.issuer_keys.is_empty());
     }
 
@@ -238,6 +314,18 @@ mod tests {
                 name: "OFPAY_CHALLENGE_TTL_SECS"
             }
         ));
+
+        let allowance = Config::from_lookup(lookup(&[
+            ("DATABASE_URL", "postgres://localhost/ofpay_test"),
+            ("OFPAY_ALLOWANCE_TTL_SECS", "-5"),
+        ]))
+        .expect_err("negative allowance ttl");
+        assert!(matches!(
+            allowance,
+            ConfigError::NotPositive {
+                name: "OFPAY_ALLOWANCE_TTL_SECS"
+            }
+        ));
     }
 
     #[test]
@@ -250,6 +338,40 @@ mod tests {
         assert_eq!(keys[0].public_key_b64, encoded);
         assert_eq!(keys[0].key_id, hex_lower(&key_id(&public_key)));
         assert_eq!(keys[0].algorithm, "Ed25519");
+    }
+
+    #[test]
+    fn issuer_seed_derives_the_public_key_and_is_not_logged() {
+        let seed = [11u8; 32];
+        let encoded = STANDARD.encode(seed);
+        let config = Config::from_lookup(lookup(&[
+            ("DATABASE_URL", "postgres://localhost/ofpay_test"),
+            ("OFPAY_ISSUER_SEED", &encoded),
+        ]))
+        .expect("valid config");
+
+        let public_key = payment_engine::public_key_from_seed(&seed);
+        let seed = config.issuer_seed.expect("seed parsed");
+        assert_eq!(seed.as_bytes(), &[11u8; 32]);
+        assert!(!format!("{seed:?}").contains("11"));
+
+        assert_eq!(config.issuer_keys.len(), 1);
+        assert_eq!(
+            config.issuer_keys[0].public_key_b64,
+            STANDARD.encode(public_key)
+        );
+        assert_eq!(
+            config.issuer_keys[0].key_id,
+            hex_lower(&key_id(&public_key))
+        );
+
+        let wrong_seed = STANDARD.encode([1u8; 31]);
+        let invalid = Config::from_lookup(lookup(&[
+            ("DATABASE_URL", "postgres://localhost/ofpay_test"),
+            ("OFPAY_ISSUER_SEED", &wrong_seed),
+        ]))
+        .expect_err("wrong seed length");
+        assert!(matches!(invalid, ConfigError::InvalidIssuerSeed(_)));
     }
 
     #[test]

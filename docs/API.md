@@ -1,6 +1,6 @@
 # OFPAY API contract
 
-**Status:** agreed P0 and P1 decisions (see `PRD.md` §§20–21). This document replaces the tentative proposals in PRD §11 where they differ. The engine and its C ABI are implemented (`crates/payment-engine`, `crates/payment-engine-ffi`, see [`FFI.md`](FFI.md)); the Axum service is being built in `services/api/` and currently covers authentication, wallet read, issuer-key discovery and device enrolment/key rotation (§6). The remaining endpoints are the contract they will implement.
+**Status:** agreed P0 and P1 decisions (see `PRD.md` §§20–21). This document replaces the tentative proposals in PRD §11 where they differ. The engine and its C ABI are implemented (`crates/payment-engine`, `crates/payment-engine-ffi`, see [`FFI.md`](FFI.md)); the Axum service is being built in `services/api/` and currently covers authentication, wallet read, issuer-key discovery, device enrolment/key rotation and allowance issuance/discovery (§6). The remaining endpoints are the contract they will implement.
 
 ## 1. Conventions
 
@@ -101,7 +101,14 @@ POST /allowances      { "device_id": "uuid", "amount_minor": 3000 }
     "signature_b64": "…", "issuer_key_id": "…" }
 ```
 
-Server caps the requested amount against available balance and configured maximum. It reserves the **full cap** immediately (`available → reserved`), signs the allowance with the backend issuer key, and generates id/nonce/expiry. Multiple active allowances per device are allowed. Unused reserved funds are auto-released at `expires_at + contest_window` unless the allowance is under review.
+Server caps the requested amount at `min(amount_minor, OFPAY_ALLOWANCE_CAP_MINOR, available)`. It reserves the **full cap** immediately (`available → reserved`), signs the allowance with the backend issuer key (`OFPAY_ISSUER_SEED`), and generates id/nonce/expiry. Multiple active allowances per device are allowed. Unused reserved funds are auto-released at `expires_at + contest_window` unless the allowance is under review — the release worker is not implemented yet.
+
+Implementation (`services/api/src/routes/allowances.rs`):
+
+- `POST /allowances` returns `201`. The device must belong to the caller and be `active`; otherwise `DEVICE_NOT_REGISTERED` / `DEVICE_KEY_REVOKED` (403). `amount_minor = 0` → `AMOUNT_INVALID` (422); no available balance → `ALLOWANCE_EXHAUSTED` (409).
+- If present, `Idempotency-Key` must be a UUID v4. The scope is `(user_id, device_id, "POST /allowances", key)` and the stored response is replayed verbatim, so a retry never reserves twice; a different body under the same key → `IDEMPOTENCY_CONFLICT` (409).
+- The signature is produced by `payment_engine::sign_with_seed` over the engine `Allowance`; the service never reimplements the encoding. `issuer_key_id` is the lower-case hex of the engine key id.
+- `GET /allowances/active` returns the caller's `active`, unexpired allowances, newest first, optionally filtered with `?device_id=`. Another user's allowances are never visible.
 
 ### 3.3 Transaction sync
 
@@ -131,7 +138,7 @@ Rules:
 
 Three layers, all active once the transaction endpoints land:
 
-> Implementation status: the foundation slice (`services/api/`) ignores `Idempotency-Key` and stores no idempotency rows yet. The header becomes active with `POST /allowances` and `/transactions/sync`; until then a retry of those endpoints is a new request.
+> Implementation status: `POST /allowances` honours `Idempotency-Key` (UUID v4) with scope `(user_id, device_id, route, key)` and stores the response in `idempotency_keys` for replay. The transaction endpoints are not implemented yet, so their idempotency remains pending.
 
 1. `Idempotency-Key` header — scope `(user_id, device_id, route, key)`; stores request hash and response; mismatched hash → `IDEMPOTENCY_CONFLICT`.
 2. `batch_id` in the body — deduplicates a logical batch on retry.
@@ -194,12 +201,14 @@ Locked values (P1 confirmations; see PRD §21):
 | `POST /devices` | Implemented — engine verifies `ofpay/challenge/v1`; creates the device and its active key |
 | `POST /devices/{device_id}/keys` | Implemented — new-key proof, retires the old key with a 24 h overlap, counter preserved |
 | `POST /devices/{device_id}/revoke` | Not yet — needs the app-admin table/guard (`/admins`) |
+| `POST /allowances` | Implemented — reserves the capped amount, engine-signed allowance, idempotent |
+| `GET /allowances/active` | Implemented — caller's active/unexpired allowances, optional `?device_id=` |
 | `GET /wallets/me` | Implemented — `wallet_id`, `available_minor`, `reserved_minor`, `version` |
 | `GET /config/keys` | Implemented — `key_id` computed by `payment-engine::key_id` |
 | `GET /healthz` | Implemented — pings Postgres (liveness) |
 | Remaining endpoints in §3 | Not yet implemented |
 
-- **Schema:** `database/migrations/0001_core_auth.sql` creates `users`, `wallets` and `sessions`; `0002_devices.sql` creates `devices`, `device_public_keys` and `device_challenges`. Migrations run at service start (sqlx) and are also applied by the CI `migrations` job.
-- **Configuration:** `DATABASE_URL` is required. Optional: `OFPAY_BIND` (default `127.0.0.1:8080`), `OFPAY_ALLOWANCE_CAP_MINOR` (10,000), `OFPAY_WALLET_SEED_MINOR` (500,000), `OFPAY_CONTEST_WINDOW_SECS` (300), `OFPAY_SESSION_TTL_SECS` (86,400), `OFPAY_CHALLENGE_TTL_SECS` (300), `OFPAY_ISSUER_KEYS` (comma-separated base64 Ed25519 public keys). Caps are parsed and validated but not yet enforced, because the endpoints that spend them do not exist.
+- **Schema:** `0001_core_auth.sql` creates `users`, `wallets` and `sessions`; `0002_devices.sql` creates `devices`, `device_public_keys` and `device_challenges`; `0003_allowances.sql` creates `offline_allowances`; `0004_idempotency.sql` creates `idempotency_keys`. Migrations run at service start (sqlx) and are also applied by the CI `migrations` job.
+- **Configuration:** `DATABASE_URL` is required. Optional: `OFPAY_BIND` (default `127.0.0.1:8080`), `OFPAY_ALLOWANCE_CAP_MINOR` (10,000), `OFPAY_WALLET_SEED_MINOR` (500,000), `OFPAY_CONTEST_WINDOW_SECS` (300), `OFPAY_SESSION_TTL_SECS` (86,400), `OFPAY_CHALLENGE_TTL_SECS` (300), `OFPAY_ALLOWANCE_TTL_SECS` (1,800), `OFPAY_ISSUER_SEED` (base64 32-byte Ed25519 seed; derived public key is also served by `GET /config/keys`), `OFPAY_ISSUER_KEYS` (comma-separated base64 Ed25519 public keys). The cap and seeded wallet are enforced by `POST /allowances`; without `OFPAY_ISSUER_SEED` it returns `INTERNAL`.
 - **Framework errors:** unknown path → `NOT_FOUND`, wrong method → `METHOD_NOT_ALLOWED`, malformed or missing JSON → `PAYLOAD_MALFORMED`.
-- **Tests:** unit tests cover config parsing, error-code mapping, envelope, password/token handling and challenge proof binding; `services/api/tests/auth_flow.rs` drives register/login/wallet against Postgres, and `services/api/tests/devices_flow.rs` covers challenge single-use, enrolment, bad proofs, expiry, rotation, bounded overlap and revoked/foreign device rejection.
+- **Tests:** unit tests cover config parsing, error-code mapping, envelope, password/token handling, challenge proof binding and idempotency-key validation; `auth_flow.rs` drives register/login/wallet, `devices_flow.rs` covers the device lifecycle, and `allowances_flow.rs` covers issuance, cap/available enforcement, signature verification with the engine, idempotent replay, active listing and foreign/revoked-device rejection.
