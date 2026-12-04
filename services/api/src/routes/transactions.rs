@@ -5,8 +5,8 @@
 //! keys, allowance consumption, last counter, prior payload hash), then lets
 //! `payment_engine::sync::evaluate_sync` make the decision. Every admitted item
 //! commits in its own DB transaction with an outbox row held for the contest
-//! window. Persisting REVIEW_REQUIRED cases and the chain worker are later
-//! slices; conflicts are reported per item but not yet stored.
+//! window. Conflicts are frozen as reviews (`reviews` + `review_claims`) so app
+//! admins can resolve them; the chain worker is a later slice.
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::State;
@@ -52,6 +52,8 @@ pub struct SyncItemResult {
     pub code: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chain_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_id: Option<Uuid>,
 }
 
 /// `POST /transactions/sync` — one 200 response for a valid batch; per-item
@@ -126,6 +128,7 @@ async fn process_item(
         user,
         batch_id,
         &submitted,
+        &item.qr_b64,
         &qr_bytes,
         &qr,
         issuer_public,
@@ -135,7 +138,10 @@ async fn process_item(
     {
         Ok(result) => result,
         Err(ItemFailure::Rejected(code)) => rejected(&submitted, code),
-        Err(ItemFailure::Conflict(code)) => conflict(&submitted, code),
+        Err(ItemFailure::Conflict { code, review_id }) => conflict(&submitted, code, review_id),
+        Err(ItemFailure::ReviewRejected { code, review_id }) => {
+            review_rejected(&submitted, code, review_id)
+        }
         Err(ItemFailure::Internal(error)) => {
             tracing::error!(
                 tx_id = %submitted,
@@ -154,6 +160,7 @@ async fn process_item_db(
     user: &AuthenticatedUser,
     batch_id: Uuid,
     submitted: &str,
+    qr_b64: &str,
     qr_bytes: &[u8],
     qr: &QrPayload,
     issuer_public: [u8; 32],
@@ -293,10 +300,16 @@ async fn process_item_db(
         return Err(ItemFailure::Rejected("ALLOWANCE_MISMATCH"));
     }
     if allowance_status == "review" {
-        return Err(ItemFailure::Conflict("CONFLICT"));
+        return Err(ItemFailure::Conflict {
+            code: "CONFLICT",
+            review_id: None,
+        });
     }
     if allowance_status == "released" {
-        return Err(ItemFailure::Conflict("ALLOWANCE_EXHAUSTED"));
+        return Err(ItemFailure::Conflict {
+            code: "ALLOWANCE_EXHAUSTED",
+            review_id: None,
+        });
     }
     if allowance_status == "expired" {
         return Err(ItemFailure::Rejected("EXPIRED"));
@@ -410,7 +423,10 @@ async fn process_item_db(
                 ItemFailure::Internal(ApiError::from_db(error, "advance device counter"))
             })?;
             if advanced.rows_affected() != 1 {
-                return Err(ItemFailure::Conflict("COUNTER_REPLAY"));
+                return Err(ItemFailure::Conflict {
+                    code: "COUNTER_REPLAY",
+                    review_id: None,
+                });
             }
 
             let consumed_result = sqlx_core::query::query(
@@ -430,7 +446,10 @@ async fn process_item_db(
                 ItemFailure::Internal(ApiError::from_db(error, "consume allowance"))
             })?;
             if consumed_result.rows_affected() != 1 {
-                return Err(ItemFailure::Conflict("ALLOWANCE_EXHAUSTED"));
+                return Err(ItemFailure::Conflict {
+                    code: "ALLOWANCE_EXHAUSTED",
+                    review_id: None,
+                });
             }
 
             sqlx_core::query::query(
@@ -497,6 +516,7 @@ async fn process_item_db(
                 status: "BLOCKCHAIN_SUBMISSION".to_owned(),
                 code: None,
                 chain_status: Some("held".to_owned()),
+                review_id: None,
             })
         }
         payment_engine::sync::SyncOutcome::Duplicate { tx_id } => {
@@ -508,13 +528,43 @@ async fn process_item_db(
                 status: prior_state.unwrap_or_else(|| "BLOCKCHAIN_SUBMISSION".to_owned()),
                 code: Some("DUPLICATE_TX"),
                 chain_status: prior_chain_status,
+                review_id: None,
             })
         }
         payment_engine::sync::SyncOutcome::Conflict(error) => {
-            transaction.rollback().await.map_err(|rollback| {
-                ItemFailure::Internal(ApiError::from_db(rollback, "rollback conflict"))
+            let code = engine_code(error);
+            let outcome = persist_review(
+                &mut transaction,
+                qr,
+                submitted,
+                payload_hash,
+                batch_id,
+                allowance_id,
+                sender_wallet_id,
+                recipient_wallet_id,
+                sender_device_id,
+                sender_key_id,
+                code,
+                qr_b64,
+            )
+            .await?;
+            transaction.commit().await.map_err(|error| {
+                ItemFailure::Internal(ApiError::from_db(error, "commit review"))
             })?;
-            Err(ItemFailure::Conflict(engine_code(error)))
+            match outcome {
+                ReviewOutcome::None => Err(ItemFailure::Conflict {
+                    code,
+                    review_id: None,
+                }),
+                ReviewOutcome::Open { review_id } => Err(ItemFailure::Conflict {
+                    code,
+                    review_id: Some(review_id),
+                }),
+                ReviewOutcome::Rejected { review_id } => Err(ItemFailure::ReviewRejected {
+                    code: "CONFLICT",
+                    review_id,
+                }),
+            }
         }
         payment_engine::sync::SyncOutcome::Rejected(error) => {
             transaction.rollback().await.map_err(|rollback| {
@@ -525,11 +575,186 @@ async fn process_item_db(
     }
 }
 
+/// Freezes a conflicting claim as a review. Returns `None` when there is no
+/// accepted transaction to hold it against, or when the conflict is a
+/// different-bytes duplicate that is not a legitimate offline race.
+#[allow(clippy::too_many_arguments)]
+async fn persist_review(
+    conn: &mut sqlx_postgres::PgConnection,
+    qr: &QrPayload,
+    submitted: &str,
+    payload_hash: [u8; 32],
+    batch_id: Uuid,
+    allowance_id: Uuid,
+    sender_wallet_id: Uuid,
+    recipient_wallet_id: Uuid,
+    sender_device_id: Uuid,
+    sender_key_id: [u8; 8],
+    reason: &'static str,
+    qr_b64: &str,
+) -> Result<ReviewOutcome, ItemFailure> {
+    if reason == "DUPLICATE_TX_DIFFERENT_PAYLOAD" {
+        return Ok(ReviewOutcome::None);
+    }
+
+    if let Some(existing) = existing_review(conn, submitted).await? {
+        return Ok(existing);
+    }
+
+    let (Ok(counter), Ok(amount)) = (
+        i64::try_from(qr.payment.counter),
+        i64::try_from(qr.payment.amount_minor),
+    ) else {
+        return Ok(ReviewOutcome::None);
+    };
+
+    let first_tx_id: Option<String> = sqlx_core::query::query(
+        "SELECT tx_id FROM transactions \
+         WHERE state NOT IN ('CONFLICT', 'REJECTED') \
+           AND ((sender_device_id = $1 AND counter = $2) OR (allowance_id = $3 AND counter = $2)) \
+         ORDER BY server_received_at, tx_id LIMIT 1",
+    )
+    .bind(sender_device_id)
+    .bind(counter)
+    .bind(allowance_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|error| {
+        ItemFailure::Internal(ApiError::from_db(error, "select conflicting transaction"))
+    })?
+    .map(|row| row.try_get("tx_id"))
+    .transpose()
+    .map_err(|_| ItemFailure::Internal(ApiError::internal("could not read the prior claim")))?;
+
+    // Cumulative exhaustion may not share a counter with any single claim;
+    // attribute the review to the latest accepted spend on the allowance.
+    let first_tx_id = match first_tx_id {
+        Some(tx_id) => Some(tx_id),
+        None => sqlx_core::query::query(
+            "SELECT tx_id FROM transactions \
+             WHERE allowance_id = $1 AND state NOT IN ('CONFLICT', 'REJECTED') \
+             ORDER BY server_received_at DESC, tx_id LIMIT 1",
+        )
+        .bind(allowance_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|error| {
+            ItemFailure::Internal(ApiError::from_db(error, "select prior allowance claim"))
+        })?
+        .map(|row| row.try_get("tx_id"))
+        .transpose()
+        .map_err(|_| ItemFailure::Internal(ApiError::internal("could not read the prior claim")))?,
+    };
+
+    let Some(first_tx_id) = first_tx_id else {
+        return Ok(ReviewOutcome::None);
+    };
+
+    let review_id = Uuid::new_v4();
+    let inserted = sqlx_core::query::query(
+        "INSERT INTO reviews (review_id, reason, first_tx_id, other_tx_id) \
+         VALUES ($1, $2, $3, $4) \
+         ON CONFLICT (other_tx_id) DO NOTHING",
+    )
+    .bind(review_id)
+    .bind(reason)
+    .bind(&first_tx_id)
+    .bind(submitted)
+    .execute(&mut *conn)
+    .await
+    .map_err(|error| ItemFailure::Internal(ApiError::from_db(error, "insert review")))?;
+
+    if inserted.rows_affected() == 0 {
+        return existing_review(conn, submitted)
+            .await?
+            .ok_or_else(|| ItemFailure::Internal(ApiError::internal("review vanished")));
+    }
+
+    sqlx_core::query::query(
+        "INSERT INTO review_claims \
+         (review_id, tx_id, payload_hash, batch_id, allowance_id, sender_wallet_id, \
+          recipient_wallet_id, sender_device_id, sender_key_id, amount_minor, counter, \
+          created_at_device, payment_expires_at, qr_b64) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+    )
+    .bind(review_id)
+    .bind(submitted)
+    .bind(payload_hash.as_slice())
+    .bind(batch_id)
+    .bind(allowance_id)
+    .bind(sender_wallet_id)
+    .bind(recipient_wallet_id)
+    .bind(sender_device_id)
+    .bind(sender_key_id.as_slice())
+    .bind(amount)
+    .bind(counter)
+    .bind(qr.payment.created_at_device)
+    .bind(qr.payment.expires_at)
+    .bind(qr_b64)
+    .execute(&mut *conn)
+    .await
+    .map_err(|error| ItemFailure::Internal(ApiError::from_db(error, "insert review claim")))?;
+
+    Ok(ReviewOutcome::Open { review_id })
+}
+
+async fn existing_review(
+    conn: &mut sqlx_postgres::PgConnection,
+    other_tx_id: &str,
+) -> Result<Option<ReviewOutcome>, ItemFailure> {
+    let row = sqlx_core::query::query(
+        "SELECT review_id, state, decision FROM reviews WHERE other_tx_id = $1",
+    )
+    .bind(other_tx_id)
+    .fetch_optional(conn)
+    .await
+    .map_err(|error| ItemFailure::Internal(ApiError::from_db(error, "read review")))?;
+
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let review_id: Uuid = row
+        .try_get("review_id")
+        .map_err(|_| ItemFailure::Internal(ApiError::internal("could not read the review")))?;
+    let state: String = row
+        .try_get("state")
+        .map_err(|_| ItemFailure::Internal(ApiError::internal("could not read the review")))?;
+    let decision: Option<String> = row
+        .try_get("decision")
+        .map_err(|_| ItemFailure::Internal(ApiError::internal("could not read the review")))?;
+
+    if state == "resolved" && decision.as_deref() != Some("AWARD_OTHER") {
+        Ok(Some(ReviewOutcome::Rejected { review_id }))
+    } else {
+        Ok(Some(ReviewOutcome::Open { review_id }))
+    }
+}
+
 #[derive(Debug)]
 enum ItemFailure {
     Rejected(&'static str),
-    Conflict(&'static str),
+    Conflict {
+        code: &'static str,
+        review_id: Option<Uuid>,
+    },
+    ReviewRejected {
+        code: &'static str,
+        review_id: Uuid,
+    },
     Internal(ApiError),
+}
+
+/// Result of trying to persist a conflict as a review.
+enum ReviewOutcome {
+    /// No review could be attached (for example a different-payload duplicate).
+    None,
+    Open {
+        review_id: Uuid,
+    },
+    /// The review already resolved against this claim.
+    Rejected {
+        review_id: Uuid,
+    },
 }
 
 fn rejected(tx_id: &str, code: &'static str) -> SyncItemResult {
@@ -538,15 +763,27 @@ fn rejected(tx_id: &str, code: &'static str) -> SyncItemResult {
         status: "REJECTED".to_owned(),
         code: Some(code),
         chain_status: None,
+        review_id: None,
     }
 }
 
-fn conflict(tx_id: &str, code: &'static str) -> SyncItemResult {
+fn review_rejected(tx_id: &str, code: &'static str, review_id: Uuid) -> SyncItemResult {
+    SyncItemResult {
+        tx_id: tx_id.to_owned(),
+        status: "REJECTED".to_owned(),
+        code: Some(code),
+        chain_status: None,
+        review_id: Some(review_id),
+    }
+}
+
+fn conflict(tx_id: &str, code: &'static str, review_id: Option<Uuid>) -> SyncItemResult {
     SyncItemResult {
         tx_id: tx_id.to_owned(),
         status: "REVIEW_REQUIRED".to_owned(),
         code: Some(code),
         chain_status: None,
+        review_id,
     }
 }
 
@@ -558,11 +795,17 @@ fn map_insert_error(error: sqlx_core::Error, context: &'static str) -> ItemFailu
     if let sqlx_core::Error::Database(ref db) = error {
         match db.constraint() {
             Some("transactions_pkey") | Some("transactions_payload_hash_key") => {
-                return ItemFailure::Conflict("DUPLICATE_TX_DIFFERENT_PAYLOAD");
+                return ItemFailure::Conflict {
+                    code: "DUPLICATE_TX_DIFFERENT_PAYLOAD",
+                    review_id: None,
+                };
             }
             Some("transactions_device_counter_unique")
             | Some("transactions_allowance_counter_unique") => {
-                return ItemFailure::Conflict("COUNTER_REPLAY");
+                return ItemFailure::Conflict {
+                    code: "COUNTER_REPLAY",
+                    review_id: None,
+                };
             }
             _ => {}
         }
