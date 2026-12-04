@@ -1,6 +1,6 @@
 # OFPAY architecture (agreed P0 and P1 decisions)
 
-**Status:** agreed P0 and P1 decisions (see `PRD.md` §§20–21). This refines PRD §§6, 8, 12 and 14. The **payment engine, its FFI layer, golden vectors, CI and the Solidity notary are implemented**; the API foundation plus devices, allowances, sync admission, app admins and the held outbox are implemented in `services/api/`; reviews, settlement, the release job, history/verify endpoints and the chain worker are not yet. The §5 blockchain gate is **reaffirmed**: Besu/QBFT stays in the MVP; production infrastructure will be added later by DevOps.
+**Status:** agreed P0 and P1 decisions (see `PRD.md` §§20–21). This refines PRD §§6, 8, 12 and 14. The **payment engine, its FFI layer, golden vectors, CI and the Solidity notary are implemented**; the API foundation plus devices, allowances, allowance reserve release, sync admission, app admins and the held outbox are implemented in `services/api/`; reviews, settlement, history/verify endpoints and the chain worker are not yet. The §5 blockchain gate is **reaffirmed**: Besu/QBFT stays in the MVP; production infrastructure will be added later by DevOps.
 
 ## 1. Components and boundaries
 
@@ -60,7 +60,7 @@ Register/login → opaque token → `GET /devices/challenge` → device generate
 
 ### 4.2 Allowance issuance (P0 #5/#8)
 
-`POST /allowances` with requested pesewas → server caps against balance/config (max 10,000 pesewas; wallet seeded at 500,000) → in one transaction: `available -= max`, `reserved += max`, insert allowance with `not_before = now − 60s`, server-chosen expiry, unique nonce/id → sign with issuer key → return to mobile. Multiple active allowances per device; multi-spend cumulative mode. The Axum service implements this (`services/api/src/routes/allowances.rs`): the cap is `min(request, OFPAY_ALLOWANCE_CAP_MINOR, available)`, signing uses `payment_engine::sign_with_seed`, `Idempotency-Key` (UUID v4) replays the stored response without reserving twice, and `GET /allowances/active` lists the caller's active, unexpired allowances. The reserve-release job (§4.8) is still pending, so reserved funds currently stay reserved.
+`POST /allowances` with requested pesewas → server caps against balance/config (max 10,000 pesewas; wallet seeded at 500,000) → in one transaction: `available -= max`, `reserved += max`, insert allowance with `not_before = now − 60s`, server-chosen expiry, unique nonce/id → sign with issuer key → return to mobile. Multiple active allowances per device; multi-spend cumulative mode. The Axum service implements this (`services/api/src/routes/allowances.rs`): the cap is `min(request, OFPAY_ALLOWANCE_CAP_MINOR, available)`, signing uses `payment_engine::sign_with_seed`, `Idempotency-Key` (UUID v4) replays the stored response without reserving twice, and `GET /allowances/active` lists the caller's active, unexpired allowances. The reserve-release job (§4.8) runs in the service binary and returns the unused reserve at `expires_at + contest_window`.
 
 ### 4.3 Offline payment (PRD §7, P0 #4)
 
@@ -98,6 +98,8 @@ The worker itself is **not implemented yet**; `RECONCILED` must still wait for r
 ### 4.8 Release job
 
 At `expires_at + contest_window`, return unused reserved pesewas to `available`, skipping allowances under review. Append a release event.
+
+**Implemented** in `services/api/src/release.rs`; the binary starts it on boot (`ofpay_api::release::run`). Every 30 s it lists up to 100 allowances in `active`/`exhausted`/`expired` whose `expires_at + contest_window` has passed, then releases each in its own transaction: `available += max_amount_minor - consumed_minor`, `reserved -= unused`, `status = 'released'`, `released_at = now()`, and an `allowance_released` reconciliation event carrying the released/consumed amounts. The row is claimed with `FOR UPDATE SKIP LOCKED` and re-checked under the lock, so restarts and concurrent workers never release twice; `review` rows are skipped until they clear. The consumed part stays reserved for settlement, and a fully consumed allowance is closed without returning money. A wallet whose `reserved_minor` is below the computed release aborts that row and logs the error instead of going negative.
 
 ## 5. State machine
 
