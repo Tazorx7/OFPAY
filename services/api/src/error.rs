@@ -36,6 +36,9 @@ pub enum ErrorCode {
     Internal,
     NotFound,
     MethodNotAllowed,
+    Forbidden,
+    Conflict,
+    PayloadTooLarge,
     PhoneAlreadyRegistered,
 }
 
@@ -65,6 +68,9 @@ impl ErrorCode {
             Self::Internal => "INTERNAL",
             Self::NotFound => "NOT_FOUND",
             Self::MethodNotAllowed => "METHOD_NOT_ALLOWED",
+            Self::Forbidden => "FORBIDDEN",
+            Self::Conflict => "CONFLICT",
+            Self::PayloadTooLarge => "PAYLOAD_TOO_LARGE",
             Self::PhoneAlreadyRegistered => "PHONE_ALREADY_REGISTERED",
         }
     }
@@ -93,6 +99,9 @@ impl ErrorCode {
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
+            Self::Forbidden => StatusCode::FORBIDDEN,
+            Self::Conflict => StatusCode::CONFLICT,
+            Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         }
     }
 }
@@ -177,6 +186,9 @@ mod tests {
             ),
             (ErrorCode::RateLimited, StatusCode::TOO_MANY_REQUESTS),
             (ErrorCode::Internal, StatusCode::INTERNAL_SERVER_ERROR),
+            (ErrorCode::Forbidden, StatusCode::FORBIDDEN),
+            (ErrorCode::Conflict, StatusCode::CONFLICT),
+            (ErrorCode::PayloadTooLarge, StatusCode::PAYLOAD_TOO_LARGE),
         ];
 
         for (code, status) in cases {

@@ -9,6 +9,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use payment_engine::key_id;
 use serde::Serialize;
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 pub const DEFAULT_ALLOWANCE_CAP_MINOR: u64 = 10_000;
@@ -18,6 +19,10 @@ pub const DEFAULT_SESSION_TTL_SECS: i64 = 24 * 60 * 60;
 pub const DEFAULT_CHALLENGE_TTL_SECS: i64 = 5 * 60;
 pub const DEFAULT_ALLOWANCE_TTL_SECS: i64 = 30 * 60;
 pub const DEFAULT_BIND: &str = "127.0.0.1:8080";
+/// Network id embedded in every signed payment; the server rejects other chains.
+pub const DEFAULT_CHAIN_CONTEXT: &str = "ofpay-devnet";
+/// Maximum number of items accepted by one `POST /transactions/sync` batch.
+pub const DEFAULT_MAX_SYNC_BATCH: usize = 100;
 
 /// An allowance issuer key exposed by `GET /config/keys`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -50,6 +55,16 @@ impl std::fmt::Debug for IssuerSeed {
     }
 }
 
+/// One entry of `OFPAY_INITIAL_ADMINS`. The API has no GitHub identity, so the
+/// initial named admins are matched to app users by phone number or user id;
+/// `github_login` is recorded for audit when provided.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitialAdmin {
+    pub user_id: Option<Uuid>,
+    pub phone_e164: Option<String>,
+    pub github_login: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub bind: String,
@@ -62,6 +77,9 @@ pub struct Config {
     pub allowance_ttl_secs: i64,
     pub issuer_seed: Option<IssuerSeed>,
     pub issuer_keys: Vec<IssuerKey>,
+    pub chain_context: String,
+    pub max_sync_batch: usize,
+    pub initial_admins: Vec<InitialAdmin>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -76,6 +94,8 @@ pub enum ConfigError {
     InvalidIssuerKey(String),
     #[error("OFPAY_ISSUER_SEED is invalid: {0}")]
     InvalidIssuerSeed(String),
+    #[error("OFPAY_INITIAL_ADMINS contains an invalid entry: {0}")]
+    InvalidInitialAdmin(String),
 }
 
 impl Config {
@@ -145,6 +165,22 @@ impl Config {
             });
         }
 
+        let chain_context = lookup("OFPAY_CHAIN_CONTEXT")
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| DEFAULT_CHAIN_CONTEXT.to_owned());
+        let max_sync_batch = number::<usize>(
+            lookup("OFPAY_MAX_SYNC_BATCH"),
+            "OFPAY_MAX_SYNC_BATCH",
+            DEFAULT_MAX_SYNC_BATCH,
+        )?;
+        if max_sync_batch == 0 {
+            return Err(ConfigError::NotPositive {
+                name: "OFPAY_MAX_SYNC_BATCH",
+            });
+        }
+        let initial_admins = parse_initial_admins(lookup("OFPAY_INITIAL_ADMINS").as_deref())?;
+
         let issuer_seed = parse_issuer_seed(lookup("OFPAY_ISSUER_SEED").as_deref())?;
         let mut issuer_keys = parse_issuer_keys(lookup("OFPAY_ISSUER_KEYS").as_deref())?;
         if let Some(seed) = &issuer_seed {
@@ -170,7 +206,27 @@ impl Config {
             allowance_ttl_secs,
             issuer_seed,
             issuer_keys,
+            chain_context,
+            max_sync_batch,
+            initial_admins,
         })
+    }
+
+    /// Resolves an issuer public key from the 8-byte id embedded in an
+    /// allowance. The configured signing seed is preferred so a single-key
+    /// deployment works without duplicating `OFPAY_ISSUER_KEYS`.
+    pub fn issuer_public_key(&self, key_id_bytes: &[u8]) -> Option<[u8; 32]> {
+        if let Some(seed) = &self.issuer_seed {
+            let public = payment_engine::public_key_from_seed(seed.as_bytes());
+            if payment_engine::key_id(&public).as_slice() == key_id_bytes {
+                return Some(public);
+            }
+        }
+        self.issuer_keys
+            .iter()
+            .find(|key| key.key_id == hex_lower(key_id_bytes))
+            .and_then(|key| STANDARD.decode(&key.public_key_b64).ok())
+            .and_then(|bytes| bytes.try_into().ok())
     }
 }
 
@@ -224,6 +280,92 @@ fn hex_lower(bytes: &[u8]) -> String {
         out.push(char::from_digit((byte & 0x0f) as u32, 16).expect("nibble"));
     }
     out
+}
+
+/// `OFPAY_INITIAL_ADMINS` is a comma-separated list. Each entry is:
+/// - a UUID (`00000000-...`) matching a `users.id`,
+/// - an E.164 phone (`+233...`) matching a `users.phone_e164`, or
+/// - `phone=+233...;login=Tazorx7` / `user_id=<uuid>;login=Tazorx7`.
+///
+/// The list only seeds the app-admin table when that user already exists; it
+/// never creates users or changes existing admin rows.
+pub fn parse_initial_admins(raw: Option<&str>) -> Result<Vec<InitialAdmin>, ConfigError> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+
+    raw.split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(parse_initial_admin)
+        .collect()
+}
+
+fn parse_initial_admin(entry: &str) -> Result<InitialAdmin, ConfigError> {
+    // Shorthand: bare UUID or E.164 phone.
+    if !entry.contains('=') {
+        if let Ok(user_id) = Uuid::parse_str(entry) {
+            return Ok(InitialAdmin {
+                user_id: Some(user_id),
+                phone_e164: None,
+                github_login: None,
+            });
+        }
+        if entry.starts_with('+') {
+            return Ok(InitialAdmin {
+                user_id: None,
+                phone_e164: Some(entry.to_owned()),
+                github_login: None,
+            });
+        }
+        return Err(ConfigError::InvalidInitialAdmin(
+            "expected a UUID, an E.164 phone, or key=value pairs".to_owned(),
+        ));
+    }
+
+    let mut user_id = None;
+    let mut phone_e164 = None;
+    let mut github_login = None;
+    for part in entry.split(';') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (key, value) = part
+            .split_once('=')
+            .ok_or_else(|| ConfigError::InvalidInitialAdmin("expected key=value".to_owned()))?;
+        match key.trim() {
+            "user_id" | "id" => {
+                user_id = Some(Uuid::parse_str(value.trim()).map_err(|_| {
+                    ConfigError::InvalidInitialAdmin("user_id is not a UUID".to_owned())
+                })?)
+            }
+            "phone" | "phone_e164" => phone_e164 = Some(value.trim().to_owned()),
+            "login" | "github" | "github_login" => {
+                let login = value.trim();
+                if !login.is_empty() {
+                    github_login = Some(login.to_owned());
+                }
+            }
+            _ => {
+                return Err(ConfigError::InvalidInitialAdmin(format!(
+                    "unknown key `{}`",
+                    key.trim()
+                )))
+            }
+        }
+    }
+
+    if user_id.is_none() && phone_e164.is_none() {
+        return Err(ConfigError::InvalidInitialAdmin(
+            "entry must include user_id or phone".to_owned(),
+        ));
+    }
+    Ok(InitialAdmin {
+        user_id,
+        phone_e164,
+        github_login,
+    })
 }
 
 /// Parses the base64 Ed25519 seed used to sign allowances. Empty means "not

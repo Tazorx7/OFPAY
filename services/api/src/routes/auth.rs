@@ -103,6 +103,12 @@ pub async fn register(
         .await
         .map_err(|error| ApiError::from_db(error, "commit registration"))?;
 
+    // Configured admins are seeded as soon as their account exists, so a
+    // bootstrap list may name a user who registers after the service starts.
+    crate::db::bootstrap_admins(&state.pool, &state.config.initial_admins)
+        .await
+        .map_err(|error| ApiError::from_db(error, "bootstrap admins"))?;
+
     Ok(created(RegisterResponse {
         user_id,
         wallet_id,
@@ -160,6 +166,10 @@ pub async fn login(
         .commit()
         .await
         .map_err(|error| ApiError::from_db(error, "commit login"))?;
+
+    crate::db::bootstrap_admins(&state.pool, &state.config.initial_admins)
+        .await
+        .map_err(|error| ApiError::from_db(error, "bootstrap admins"))?;
 
     Ok(crate::envelope::ok(LoginResponse {
         token: session.token,

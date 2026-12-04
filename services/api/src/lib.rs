@@ -4,6 +4,7 @@
 //! verification belong to `payment-engine`. The wire contract (envelope, error
 //! codes, endpoints) is `docs/API.md`.
 
+pub mod admin;
 pub mod auth;
 pub mod config;
 pub mod db;

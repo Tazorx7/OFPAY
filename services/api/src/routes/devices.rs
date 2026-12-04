@@ -20,6 +20,7 @@ use sqlx_core::row::Row;
 use sqlx_postgres::PgConnection;
 use uuid::{Uuid, Version};
 
+use crate::admin::AppAdmin;
 use crate::auth::AuthenticatedUser;
 use crate::envelope::{created, ok};
 use crate::error::{ApiError, ErrorCode};
@@ -66,6 +67,13 @@ pub struct DeviceResponse {
     /// Lower-case hex of the engine's 8-byte `key_id`.
     pub key_id: String,
     pub status: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RevokedDeviceResponse {
+    pub device_id: Uuid,
+    pub status: &'static str,
+    pub revoked_at: String,
 }
 
 #[derive(Debug)]
@@ -204,6 +212,100 @@ pub async fn enrol(
         device_id,
         key_id: hex::encode(key.key_id),
         status: "active",
+    }))
+}
+
+/// `POST /devices/{device_id}/revoke` — immediate admin revocation of a
+/// device and every key it holds. Already-issued allowances cannot be synced
+/// afterwards; no reserve is released here (that is the release job).
+pub async fn revoke(
+    State(state): State<AppState>,
+    admin: AppAdmin,
+    Path(raw_device_id): Path<String>,
+) -> Result<Response, ApiError> {
+    let device_id = parse_device_id(&raw_device_id)?;
+
+    let mut transaction = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::from_db(error, "begin revocation"))?;
+
+    let device = sqlx_core::query::query(
+        "SELECT user_id, status, revoked_at FROM devices WHERE id = $1 FOR UPDATE",
+    )
+    .bind(device_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::from_db(error, "select device for revoke"))?;
+
+    let Some(device) = device else {
+        return Err(ApiError::new(
+            ErrorCode::NotFound,
+            "device is not registered",
+        ));
+    };
+    let owner_id: Uuid = device
+        .try_get("user_id")
+        .map_err(|_| ApiError::internal("could not read the device"))?;
+    let status: String = device
+        .try_get("status")
+        .map_err(|_| ApiError::internal("could not read the device"))?;
+    let revoked_at: Option<DateTime<Utc>> = device
+        .try_get("revoked_at")
+        .map_err(|_| ApiError::internal("could not read the device"))?;
+
+    if status != "revoked" {
+        sqlx_core::query::query(
+            "UPDATE devices SET status = 'revoked', revoked_at = now(), updated_at = now()              WHERE id = $1",
+        )
+        .bind(device_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| ApiError::from_db(error, "revoke device"))?;
+
+        sqlx_core::query::query(
+            "UPDATE device_public_keys SET status = 'revoked', valid_to = now()              WHERE device_id = $1 AND status IN ('active', 'retired')                AND (valid_to IS NULL OR valid_to > now())",
+        )
+        .bind(device_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| ApiError::from_db(error, "revoke device keys"))?;
+
+        sqlx_core::query::query(
+            "INSERT INTO admin_events (id, target_user, action, actor_user, detail)              VALUES ($1, $2, 'device_revoked', $3, $4)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(owner_id)
+        .bind(admin.user_id)
+        .bind(serde_json::json!({ "device_id": device_id.to_string() }))
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| ApiError::from_db(error, "append revocation event"))?;
+    }
+
+    transaction
+        .commit()
+        .await
+        .map_err(|error| ApiError::from_db(error, "commit revocation"))?;
+
+    let revoked_at = match revoked_at {
+        Some(value) => value,
+        None => {
+            let row = sqlx_core::query::query("SELECT revoked_at FROM devices WHERE id = $1")
+                .bind(device_id)
+                .fetch_one(&state.pool)
+                .await
+                .map_err(|error| ApiError::from_db(error, "read revocation time"))?;
+            row.try_get("revoked_at")
+                .map_err(|_| ApiError::internal("could not read the revocation time"))?
+        }
+    };
+
+    Ok(ok(RevokedDeviceResponse {
+        device_id,
+        status: "revoked",
+        revoked_at: format_time(revoked_at),
     }))
 }
 
