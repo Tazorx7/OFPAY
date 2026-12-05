@@ -10,6 +10,7 @@ pub mod config;
 pub mod db;
 pub mod envelope;
 pub mod error;
+pub mod release;
 pub mod routes;
 pub mod state;
 

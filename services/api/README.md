@@ -21,12 +21,18 @@ checks come from `payment-engine`, never from this crate.
 | `POST /transactions/verify` | Read-only preflight; `data.valid` + engine code, no DB writes |
 | `GET /transactions` | Participant-scoped newest-first history with `status`, `cursor`, `limit` |
 | `GET /transactions/{tx_id}` | Participant-scoped detail; `404` when not a party |
+| `GET /reviews`, `GET /reviews/{id}` | App-admin review list/detail with both frozen claims and votes |
+| `POST /reviews/{id}/decisions` | One immutable vote per admin; 2-of-3 resolves atomically with recusal and chain-bound refusal |
 | `GET/POST/DELETE /admins` | App-admin list/add/remove with last-admin protection and audit events |
 | `GET /wallets/me` | Wallet id, available/reserved pesewas, version |
 | `GET /config/keys` | Issuer public keys with engine-computed `key_id` |
 
 Every response is `{ "data" | "error", "meta": { "request_id", "server_time" } }`
 and carries the same `x-request-id` header.
+
+The binary also starts the allowance reserve-release scan every 30 s (§4.8 of
+[`docs/architecture.md`](../../docs/architecture.md)); the chain worker is still
+pending.
 
 ## Run
 
@@ -70,12 +76,13 @@ DATABASE_URL=postgres://ofpay:ofpay@127.0.0.1:5432/ofpay_test cargo test -p ofpa
 Integration tests run the real router and migrations against `DATABASE_URL`. They
 share the database but generate unique phone numbers, device ids and device keys,
 so runs are repeatable. No external test doubles, so the SQL is exercised as
-shipped.
+shipped. A background loop started by the binary releases unused allowance
+reserve at `expires_at + contest_window` (§4.8); `allowances_flow` tests the job
+directly.
 
 ## Not implemented yet
 
-`GET /blockchain/transaction/{id}`, reviews, sync `Idempotency-Key` replay, the
-allowance reserve-release worker and the chain worker. Conflict cases are
-reported as `REVIEW_REQUIRED` but not persisted yet; admitted transactions stay
-held. Their contracts are already in `docs/API.md`; do
-not invent different shapes when adding them.
+`GET /blockchain/transaction/{id}`, sync `Idempotency-Key` replay, wallet
+settlement and the chain worker. Conflicts are frozen as reviews and resolved by
+admins; admitted transactions and awarded claims stay held. Their contracts are
+already in `docs/API.md`; do not invent different shapes when adding them.
