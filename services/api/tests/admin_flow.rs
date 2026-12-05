@@ -61,6 +61,18 @@ fn phone() -> String {
     format!("+233{value:09}")
 }
 
+/// The tests share one `admins` table and the last-admin rule reads it live, so
+/// concurrent bootstrap/remove calls make the outcome non-deterministic.
+/// Serialise these tests; `reviews_flow` runs in a separate binary.
+static ADMIN_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+async fn admin_guard() -> tokio::sync::MutexGuard<'static, ()> {
+    ADMIN_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await
+}
+
 async fn call(
     app: &Router,
     method: &str,
@@ -163,6 +175,7 @@ async fn enrol_device(app: &Router, user_id: Uuid, token: &str) -> Uuid {
 
 #[tokio::test]
 async fn bootstrap_admin_can_list_add_and_remove() {
+    let _guard = admin_guard().await;
     let pool = pool().await;
     let admin_phone = phone();
     let member_phone = phone();
@@ -227,6 +240,7 @@ async fn bootstrap_admin_can_list_add_and_remove() {
 
 #[tokio::test]
 async fn non_admin_cannot_manage_admins_or_revoke() {
+    let _guard = admin_guard().await;
     let pool = pool().await;
     let app = app(AppState::new(pool.clone(), test_config(Vec::new())));
     let (user_id, token) = register(&app, &phone()).await;
@@ -249,6 +263,7 @@ async fn non_admin_cannot_manage_admins_or_revoke() {
 
 #[tokio::test]
 async fn cannot_remove_last_admin_and_revocation_is_immediate() {
+    let _guard = admin_guard().await;
     let pool = pool().await;
     let admin_phone = phone();
     let config = test_config(vec![InitialAdmin {
