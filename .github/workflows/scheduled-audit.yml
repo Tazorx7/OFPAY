@@ -1,0 +1,24 @@
+name: scheduled-audit
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+      - uses: dtolnay/rust-toolchain@stable
+        if: hashFiles('Cargo.lock') != ''
+      - uses: Swatinem/rust-cache@v2
+        if: hashFiles('Cargo.lock') != ''
+      - run: cargo install cargo-audit --locked
+        if: hashFiles('Cargo.lock') != ''
+      - run: cargo audit
+        if: hashFiles('Cargo.lock') != ''
