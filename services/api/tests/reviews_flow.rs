@@ -55,6 +55,7 @@ fn test_config() -> Config {
         chain_context: CHAIN_CONTEXT.to_owned(),
         max_sync_batch: 100,
         initial_admins: Vec::new(),
+        chain: None,
     }
 }
 

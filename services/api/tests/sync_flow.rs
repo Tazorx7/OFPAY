@@ -54,6 +54,7 @@ fn test_config(max_sync_batch: usize) -> Config {
         chain_context: CHAIN_CONTEXT.to_owned(),
         max_sync_batch,
         initial_admins: Vec::new(),
+        chain: None,
     }
 }
 

@@ -52,6 +52,7 @@ fn test_config(initial_admins: Vec<InitialAdmin>) -> Config {
         chain_context: "ofpay-devnet".to_owned(),
         max_sync_batch: 100,
         initial_admins,
+        chain: None,
     }
 }
 
