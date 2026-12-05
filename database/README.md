@@ -12,6 +12,8 @@ with `CHECK >= 0`, timestamps are `timestamptz` (UTC).
 | `0004_idempotency.sql` | `idempotency_keys` |
 | `0005_admins.sql` | `admins`, `admin_events` |
 | `0006_transactions.sql` | `transactions`, `blockchain_outbox`, `reconciliation_events` |
+| `0007_reviews.sql` | `reviews`, `review_claims`, `review_votes`; live-state partial unique indexes on `transactions` |
+| `0008_chain_records.sql` | `blockchain_records`; one durable record per submitted `tx_id`, nullable hash for `AlreadyRegistered` |
 
 ## Rules
 

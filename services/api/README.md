@@ -18,12 +18,25 @@ checks come from `payment-engine`, never from this crate.
 | `POST /allowances` | Reserves `min(request, cap, available)`; engine-signed allowance; idempotent replay |
 | `GET /allowances/active` | Caller's active/unexpired allowances, optional `?device_id=` |
 | `POST /transactions/sync` | One 200 with per-item outcomes; admitted rows + held outbox; engine-owned admission |
+| `POST /transactions/verify` | Read-only preflight; `data.valid` + engine code, no DB writes |
+| `GET /transactions` | Participant-scoped newest-first history with `status`, `cursor`, `limit` |
+| `GET /transactions/{tx_id}` | Participant-scoped detail; `404` when not a party |
+| `GET /blockchain/transaction/{tx_id}` | Participant-scoped outbox/chain status from stored state (never calls Besu) |
+| `GET /reviews`, `GET /reviews/{id}` | App-admin review list/detail with both frozen claims and votes |
+| `POST /reviews/{id}/decisions` | One immutable vote per admin; 2-of-3 resolves atomically with recusal and chain-bound refusal |
 | `GET/POST/DELETE /admins` | App-admin list/add/remove with last-admin protection and audit events |
 | `GET /wallets/me` | Wallet id, available/reserved pesewas, version |
 | `GET /config/keys` | Issuer public keys with engine-computed `key_id` |
 
 Every response is `{ "data" | "error", "meta": { "request_id", "server_time" } }`
 and carries the same `x-request-id` header.
+
+The binary also starts the allowance reserve-release scan every 30 s (§4.8 of
+[`docs/architecture.md`](../../docs/architecture.md)). When `BESU_RPC_URL`,
+`OFPAY_NOTARY_ADDRESS` and `BACKEND_SIGNER_PRIVATE_KEY` are all set it starts the
+chain worker too (§4.7): it submits held outbox rows to the notary and settles
+each payment on confirmation. Without all three the worker stays off and the
+service logs a warning.
 
 ## Run
 
@@ -66,13 +79,16 @@ DATABASE_URL=postgres://ofpay:ofpay@127.0.0.1:5432/ofpay_test cargo test -p ofpa
 
 Integration tests run the real router and migrations against `DATABASE_URL`. They
 share the database but generate unique phone numbers, device ids and device keys,
-so runs are repeatable. No external test doubles, so the SQL is exercised as
-shipped.
+so runs are repeatable; `chain_flow` additionally resets the chain tables because
+the worker scans the shared outbox. The SQL, migrations and router are exercised
+as shipped; the chain worker's only test double is an in-process `ChainClient`, so
+no Besu node is needed. `allowances_flow` and `chain_flow` test the release job
+directly.
 
 ## Not implemented yet
 
-`POST /transactions/verify`, transaction history/status, reviews, sync
-`Idempotency-Key` replay, the allowance reserve-release worker and the chain
-worker. Conflict cases are reported as `REVIEW_REQUIRED` but not persisted yet;
-admitted transactions stay held. Their contracts are already in `docs/API.md`; do
-not invent different shapes when adding them.
+Sync `Idempotency-Key` replay, reconciliation history and an admin retry for
+chain-exhausted (`CHAIN_RETRY_EXHAUSTED`) rows. Conflicts are frozen as reviews
+and resolved by admins; admitted transactions and awarded claims are submitted by
+the chain worker and settle on confirmation. Their contracts are already in
+`docs/API.md`; do not invent different shapes when adding them.

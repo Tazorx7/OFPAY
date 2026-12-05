@@ -23,6 +23,10 @@ pub const DEFAULT_BIND: &str = "127.0.0.1:8080";
 pub const DEFAULT_CHAIN_CONTEXT: &str = "ofpay-devnet";
 /// Maximum number of items accepted by one `POST /transactions/sync` batch.
 pub const DEFAULT_MAX_SYNC_BATCH: usize = 100;
+/// QBFT gives immediate finality, so one inclusion block is enough by default.
+pub const DEFAULT_CHAIN_CONFIRMATIONS: u64 = 1;
+/// Gas limit used for a `registerTransaction(bytes32)` call.
+pub const DEFAULT_CHAIN_GAS_LIMIT: u64 = 100_000;
 
 /// An allowance issuer key exposed by `GET /config/keys`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -65,6 +69,30 @@ pub struct InitialAdmin {
     pub github_login: Option<String>,
 }
 
+/// Chain worker settings. The backend signer key is redacted from `Debug` and
+/// zeroed on drop; only its matching `BACKEND_SIGNER_ADDRESS` is public.
+#[derive(Clone)]
+pub struct ChainConfig {
+    pub rpc_url: String,
+    pub notary: [u8; 20],
+    pub signer_key: Zeroizing<[u8; 32]>,
+    pub confirmations: u64,
+    pub gas_limit: u64,
+}
+
+impl std::fmt::Debug for ChainConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ChainConfig")
+            .field("rpc_url", &self.rpc_url)
+            .field("notary", &format_args!("0x{}", hex_lower(&self.notary)))
+            .field("signer_key", &"redacted")
+            .field("confirmations", &self.confirmations)
+            .field("gas_limit", &self.gas_limit)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub bind: String,
@@ -80,6 +108,9 @@ pub struct Config {
     pub chain_context: String,
     pub max_sync_batch: usize,
     pub initial_admins: Vec<InitialAdmin>,
+    /// Present only when the Besu RPC endpoint, notary address and backend
+    /// signer key are all configured. Without it the chain worker stays off.
+    pub chain: Option<ChainConfig>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -96,6 +127,8 @@ pub enum ConfigError {
     InvalidIssuerSeed(String),
     #[error("OFPAY_INITIAL_ADMINS contains an invalid entry: {0}")]
     InvalidInitialAdmin(String),
+    #[error("chain configuration is invalid: {0}")]
+    InvalidChain(String),
 }
 
 impl Config {
@@ -181,6 +214,34 @@ impl Config {
         }
         let initial_admins = parse_initial_admins(lookup("OFPAY_INITIAL_ADMINS").as_deref())?;
 
+        let chain_confirmations = number(
+            lookup("OFPAY_CHAIN_CONFIRMATIONS"),
+            "OFPAY_CHAIN_CONFIRMATIONS",
+            DEFAULT_CHAIN_CONFIRMATIONS,
+        )?;
+        if chain_confirmations == 0 {
+            return Err(ConfigError::NotPositive {
+                name: "OFPAY_CHAIN_CONFIRMATIONS",
+            });
+        }
+        let chain_gas_limit = number(
+            lookup("OFPAY_CHAIN_GAS_LIMIT"),
+            "OFPAY_CHAIN_GAS_LIMIT",
+            DEFAULT_CHAIN_GAS_LIMIT,
+        )?;
+        if chain_gas_limit == 0 {
+            return Err(ConfigError::NotPositive {
+                name: "OFPAY_CHAIN_GAS_LIMIT",
+            });
+        }
+        let chain = parse_chain_config(
+            lookup("BESU_RPC_URL"),
+            lookup("OFPAY_NOTARY_ADDRESS"),
+            lookup("BACKEND_SIGNER_PRIVATE_KEY"),
+            chain_confirmations,
+            chain_gas_limit,
+        )?;
+
         let issuer_seed = parse_issuer_seed(lookup("OFPAY_ISSUER_SEED").as_deref())?;
         let mut issuer_keys = parse_issuer_keys(lookup("OFPAY_ISSUER_KEYS").as_deref())?;
         if let Some(seed) = &issuer_seed {
@@ -209,6 +270,7 @@ impl Config {
             chain_context,
             max_sync_batch,
             initial_admins,
+            chain,
         })
     }
 
@@ -271,6 +333,71 @@ pub fn parse_issuer_keys(raw: Option<&str>) -> Result<Vec<IssuerKey>, ConfigErro
             })
         })
         .collect()
+}
+
+/// Parses the three chain settings. They are all-or-nothing: a half-configured
+/// worker is a startup error rather than a silently disabled notary.
+fn parse_chain_config(
+    rpc_url: Option<String>,
+    notary: Option<String>,
+    signer_key: Option<String>,
+    confirmations: u64,
+    gas_limit: u64,
+) -> Result<Option<ChainConfig>, ConfigError> {
+    let present = [
+        rpc_url.as_deref().map(str::trim).filter(|v| !v.is_empty()),
+        notary.as_deref().map(str::trim).filter(|v| !v.is_empty()),
+        signer_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty()),
+    ];
+    let configured = present.iter().filter(|value| value.is_some()).count();
+    if configured == 0 {
+        return Ok(None);
+    }
+    if configured != present.len() {
+        return Err(ConfigError::InvalidChain(
+            "BESU_RPC_URL, OFPAY_NOTARY_ADDRESS and BACKEND_SIGNER_PRIVATE_KEY \
+             must be set together"
+                .to_owned(),
+        ));
+    }
+
+    let rpc_url = present[0].expect("rpc url is present").to_owned();
+    if !(rpc_url.starts_with("http://") || rpc_url.starts_with("https://")) {
+        return Err(ConfigError::InvalidChain(
+            "BESU_RPC_URL must be an http(s) URL".to_owned(),
+        ));
+    }
+
+    let notary = parse_fixed_hex::<20>(present[1].expect("notary is present"), "notary address")
+        .map_err(ConfigError::InvalidChain)?;
+    let signer_key = parse_fixed_hex::<32>(
+        present[2].expect("signer key is present"),
+        "backend signer private key",
+    )
+    .map_err(ConfigError::InvalidChain)?;
+
+    Ok(Some(ChainConfig {
+        rpc_url,
+        notary,
+        signer_key: Zeroizing::new(signer_key),
+        confirmations,
+        gas_limit,
+    }))
+}
+
+fn parse_fixed_hex<const N: usize>(raw: &str, label: &str) -> Result<[u8; N], String> {
+    let raw = raw.trim();
+    let raw = raw
+        .strip_prefix("0x")
+        .or_else(|| raw.strip_prefix("0X"))
+        .unwrap_or(raw);
+    let bytes = hex::decode(raw).map_err(|_| format!("{label} must be hex"))?;
+    bytes
+        .try_into()
+        .map_err(|_| format!("{label} must be {N} bytes"))
 }
 
 fn hex_lower(bytes: &[u8]) -> String {

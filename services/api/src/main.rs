@@ -25,6 +25,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ofpay_api::db::migrate(&pool).await?;
     ofpay_api::db::bootstrap_admins(&pool, &config.initial_admins).await?;
 
+    // Release unused allowance reserves at expiry + contest window.
+    tokio::spawn(ofpay_api::release::run(
+        pool.clone(),
+        config.contest_window_secs,
+    ));
+
+    // Submit held outbox rows to the notary and settle confirmed payments.
+    match config.chain.clone() {
+        Some(chain) => {
+            tokio::spawn(ofpay_api::chain::run(pool.clone(), chain));
+        }
+        None => tracing::warn!(
+            "chain worker disabled: set BESU_RPC_URL, OFPAY_NOTARY_ADDRESS and \
+             BACKEND_SIGNER_PRIVATE_KEY to enable settlement"
+        ),
+    }
+
     let bind = config.bind.clone();
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     tracing::info!(address = %bind, "ofpay-api listening");

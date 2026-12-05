@@ -1,6 +1,6 @@
 # OFPAY API contract
 
-**Status:** agreed P0 and P1 decisions (see `PRD.md` §§20–21). This document replaces the tentative proposals in PRD §11 where they differ. The engine and its C ABI are implemented (`crates/payment-engine`, `crates/payment-engine-ffi`, see [`FFI.md`](FFI.md)); the Axum service covers authentication, wallet read, issuer-key discovery, device enrolment/rotation/revocation, allowance issuance/discovery, transaction sync, and app-admin management (§6). The remaining endpoints are the contract they will implement.
+**Status:** agreed P0 and P1 decisions (see `PRD.md` §§20–21). This document replaces the tentative proposals in PRD §11 where they differ. The engine and its C ABI are implemented (`crates/payment-engine`, `crates/payment-engine-ffi`, see [`FFI.md`](FFI.md)); the Axum service covers authentication, wallet read, issuer-key discovery, device enrolment/rotation/revocation, allowance issuance/discovery, transaction sync, and app-admin management (§6). The remaining endpoints are the contract they will implement, except reviews (below) which are implemented.
 
 ## 1. Conventions
 
@@ -69,6 +69,8 @@ Clients branch on `error.code`, never on `message`. Idempotent replays return th
 | GET | `/transactions` | token | Paginated history (`?status=&cursor=&limit=`) |
 | GET | `/transactions/{id}` | token | Full record, state and reason (`{id}` = `tx_id`) |
 | GET | `/blockchain/transaction/{id}` | token | Chain status (`{id}` = canonical `tx_id`) |
+| GET | `/reviews` | app admin | Open or resolved reviews (`?state=&limit=`) |
+| GET | `/reviews/{id}` | app admin | One review with both frozen claims and votes |
 | POST | `/reviews/{id}/decisions` | app admin | 2-of-3 decision on a `REVIEW_REQUIRED` case |
 | GET/POST/DELETE | `/admins` | app admin | List/add/remove application admins (changeable list) |
 
@@ -104,7 +106,7 @@ POST /allowances      { "device_id": "uuid", "amount_minor": 3000 }
     "signature_b64": "…", "issuer_key_id": "…" }
 ```
 
-Server caps the requested amount at `min(amount_minor, OFPAY_ALLOWANCE_CAP_MINOR, available)`. It reserves the **full cap** immediately (`available → reserved`), signs the allowance with the backend issuer key (`OFPAY_ISSUER_SEED`), and generates id/nonce/expiry. Multiple active allowances per device are allowed. Unused reserved funds are auto-released at `expires_at + contest_window` unless the allowance is under review — the release worker is not implemented yet.
+Server caps the requested amount at `min(amount_minor, OFPAY_ALLOWANCE_CAP_MINOR, available)`. It reserves the **full cap** immediately (`available → reserved`), signs the allowance with the backend issuer key (`OFPAY_ISSUER_SEED`), and generates id/nonce/expiry. Multiple active allowances per device are allowed. Unused reserved funds are auto-released at `expires_at + contest_window` unless the allowance is under review; the job runs inside the API binary every 30 s and appends an `allowance_released` event.
 
 Implementation (`services/api/src/routes/allowances.rs`):
 
@@ -154,13 +156,98 @@ Rules:
   `chain_status` with `code = "DUPLICATE_TX"`. The same `tx_id` with different
   bytes is a conflict. Item-level conflict codes use `REVIEW_REQUIRED`; rejected
   items use `REJECTED`.
-- Review persistence, freezing both claims, wallet settlement and chain
-  submission are **not implemented yet**. Conflicts are reported per item but are
-  not stored, and accepted items stay held until the chain worker lands. The
-  sender's reserved balance is not moved at sync time.
+- A `COUNTER_REPLAY`/`ALLOWANCE_EXHAUSTED` conflict is **frozen as a review**:
+  the accepted transaction becomes the `first` claim and the incoming payment is
+  stored in `review_claims` as the `other` claim. The item result then carries
+  `review_id`, and replaying it returns the same review. Once a review resolves
+  against the claim, replaying it returns `REJECTED` with `code = "CONFLICT"` and
+  the `review_id`.
+- `DUPLICATE_TX_DIFFERENT_PAYLOAD` is reported but not turned into a review, and
+  conflicts with no accepted transaction on the allowance stay unpersisted.
 
 `chain_status` values: `held`, `submitted`, `confirming`, `confirmed`, `failed`.
 Internal attempt counts and errors are never exposed.
+
+### 3.3.1 Verify and history
+
+```json
+POST /transactions/verify   { "tx_id": "hex sha256", "qr_b64": "base64 of OFPAY1 bytes" }
+→ 200 { "valid": true }
+→ 200 { "valid": false, "tx_id": "…", "code": "COUNTER_REPLAY" }
+```
+
+Verify is an authenticated, **read-only** preflight: it never writes a transaction,
+counter or allowance consumption. It decodes the QR, checks the submitted
+`tx_id`, looks up the issuer and device keys, binds the signed allowance to the
+stored row, and runs the engine's `verify_qr` and `validate_payment` against
+server time, the device's `last_counter` and the allowance's `consumed_minor`.
+Rejections stay `200` with `data.valid = false` and the same engine codes used
+by sync; malformed JSON or a missing session use the normal error envelope.
+
+```json
+GET /transactions?status=&cursor=&limit=
+→ { "transactions": [ { "tx_id": "…", "direction": "sent | received | self",
+                        "amount_minor": 3000, "currency": "GHS",
+                        "status": "BLOCKCHAIN_SUBMISSION",
+                        "chain_status": "held",
+                        "counterparty_wallet_id": "uuid",
+                        "created_at_device": 123, "payment_expires_at": 456,
+                        "server_received_at": "…Z", "failure_code": null } ],
+    "next_cursor": "opaque-or-absent" }
+
+GET /transactions/{tx_id}
+→ { "tx_id": "…", "direction": "sent | received | self", "batch_id": "uuid",
+    "allowance_id": "uuid", "sender_wallet_id": "uuid",
+    "recipient_wallet_id": "uuid", "counterparty_wallet_id": "uuid",
+    "sender_device_id": "uuid", "sender_key_id": "hex",
+    "amount_minor": 3000, "currency": "GHS", "counter": 1,
+    "created_at_device": 123, "payment_expires_at": 456,
+    "server_received_at": "…Z", "status": "BLOCKCHAIN_SUBMISSION",
+    "chain_status": "held", "failure_code": null }
+```
+
+History is newest-first and only includes transactions where a wallet owned by
+the caller is the sender or recipient; `direction` and `counterparty_wallet_id`
+are relative to the caller. `status` filters on the transaction state
+(`BLOCKCHAIN_SUBMISSION`, `REVIEW_REQUIRED`, `REJECTED`, `EXPIRED`, `CONFLICT`,
+`RECONCILED`). `limit` is 1–100 (default 20); the opaque `next_cursor` is absent
+on the last page. Detail returns `404` for an unknown transaction or one the
+caller is not party to, so existence is not leaked.
+
+### 3.3.2 Chain status and settlement
+
+```json
+GET /blockchain/transaction/{tx_id}
+→ { "tx_id": "…", "state": "BLOCKCHAIN_SUBMISSION",
+    "chain_status": "confirming", "blockchain_tx_hash": "0x…",
+    "block_number": 42, "confirmed_at": null }
+```
+
+`chain_status` mirrors the outbox row (`held`, `submitted`, `confirming`,
+`confirmed`, `failed`, `review`); `blockchain_tx_hash`, `block_number` and
+`confirmed_at` come from the durable `blockchain_records` row. The endpoint is
+participant-scoped (sender or recipient wallet) and returns `404` otherwise. It
+never calls Besu on the request path — it reports stored state only.
+
+**Settlement happens when the chain confirms**, not at sync or review-decision
+time (see §4.7 of [`architecture.md`](architecture.md)):
+
+- The sender's `reserved_minor` is reduced by `amount_minor` and the recipient's
+  `available_minor` increased by the same; the transaction becomes `RECONCILED`,
+  the outbox row `confirmed`, and the chain record `confirmed` with the receipt's
+  block number and hash. Settlement runs in one DB transaction guarded by the
+  transaction row, so a repeated tick cannot move money twice.
+- A `registerTransaction` duplicate revert (`AlreadyRegistered`) is treated as
+  final success without a new hash; the worker re-checks `isRegistered(tx_id)`
+  before trusting the revert, so an unrelated failure is never settled.
+- Submission and receipt failures retry with the documented backoff
+  (10s, 1m, 5m, 15m, 1h); the fifth failure sets the outbox to `review`, the
+  transaction to `REVIEW_REQUIRED` with `failure_code = "CHAIN_RETRY_EXHAUSTED"`,
+  and leaves the reserve in place. **An admin retry endpoint for this state is
+  pending** — the documented recovery is currently manual.
+- An open review keeps its first claim out of the chain until it is decided.
+
+Reconciliation history beyond the per-transaction status above remains pending.
 
 ### 3.4 Idempotency (P1-1)
 
@@ -180,11 +267,35 @@ Locked P1 behaviour:
 
 ### 3.5 Review decisions and app admins (P1)
 
+A sync conflict freezes both claims as a review (`reviews` + `review_claims`). Admins inspect it and vote:
+
 ```json
+GET  /reviews?state=open&limit=20
+→ { "reviews": [ { "review_id": "uuid", "state": "open", "decision": null,
+                   "reason": "COUNTER_REPLAY", "created_at": "…Z", "resolved_at": null,
+                   "first": { "tx_id": "…", "amount_minor": 1000, "sender_wallet_id": "…",
+                              "recipient_wallet_id": "…", "counter": 1,
+                              "state": "BLOCKCHAIN_SUBMISSION" },
+                   "other": { "tx_id": "…", "amount_minor": 2000, … },
+                   "votes": [ { "admin_user_id": "uuid", "decision": "CONFIRM_FIRST",
+                                "created_at": "…Z" } ] } ] }
+
+GET  /reviews/{id}   → the same object
 POST /reviews/{id}/decisions  { "decision": "CONFIRM_FIRST | AWARD_OTHER | REJECT_BOTH" }
+→ 200 { …review… }
 ```
 
-Requires two distinct app-admin approvals; an admin who submitted either claim is recused. When the second approval arrives, the outcome executes in one DB transaction and appends decision events. This workflow can also resolve chain-retry exhaustion, using the same decision codes. **The review endpoint is not implemented yet.**
+Implementation (`services/api/src/routes/reviews.rs`):
+
+- Each admin has one immutable vote per review. The second matching vote resolves it in the same transaction; `state` becomes `resolved` and the final `decision` is stored. Repeating an identical vote is idempotent, a different vote by the same admin is `CONFLICT` (409), and a decision on an already-resolved review returns its final state.
+- An admin who owns a wallet on either claim is recused (`FORBIDDEN`, 403); a review with fewer than two eligible admins cannot be decided (`CONFLICT`, 409).
+- `CONFIRM_FIRST` keeps the first transaction and its outbox row and marks the other claim `rejected`.
+- `AWARD_OTHER` reverses the first claim's `consumed_minor`, marks it `CONFLICT`/`AWARDED_OTHER`, fails its outbox row, inserts the other claim as `BLOCKCHAIN_SUBMISSION` with a fresh held outbox row, and charges its allowance.
+- `REJECT_BOTH` reverses the first claim's `consumed_minor`, marks it `CONFLICT`/`REJECTED_BOTH`, fails its outbox row, and rejects the other claim without inserting a transaction.
+- Reviews whose first claim already reached the chain (`submitted`/`confirming`/`confirmed`) are refused with `CONFLICT`; late conflicts are documented, not reversed.
+- Every decision appends `reconciliation_events` for the review and each claim.
+- **Settlement happens on chain confirmation, not at decision time.** A decision only corrects `consumed_minor`, transaction states and outbox rows; `reserved_minor` moves when the notary confirms the surviving claim (§3.3.2). Because `consumed_minor` is corrected, the §4.8 release job also returns the right unused reserve at `expires_at + contest_window` for rejected or awarded-away claims.
+- Partial unique indexes on `transactions` cover only live states, so a resolved `CONFLICT` claim can coexist with the awarded claim.
 
 Initial application admins: **`Tazorx7`, `asarepok`, `Neequaye279`** (all three are GitHub write collaborators; application admin status itself is stored in the app-level `admins` table, independent of repository roles). The API has no GitHub identity, so bootstrap entries in `OFPAY_INITIAL_ADMINS` are matched to app users by UUID or E.164 phone; an optional GitHub login is stored for audit. The admin list is **changeable** via `/admins`, with every change appended to `admin_events`.
 
@@ -247,14 +358,22 @@ Locked values (P1 confirmations; see PRD §21):
 | `POST /devices/{device_id}/revoke` | Implemented — app-admin guard; revokes device and keys immediately, appends an event |
 | `POST /allowances` | Implemented — reserves the capped amount, engine-signed allowance, idempotent |
 | `GET /allowances/active` | Implemented — caller's active/unexpired allowances, optional `?device_id=` |
-| `POST /transactions/sync` | Implemented — auth + device/issuer signatures, per-item 200 outcomes, admitted rows + held outbox |
+| `POST /transactions/sync` | Implemented — auth + device/issuer signatures, per-item 200 outcomes, admitted rows + held outbox, conflicts frozen as reviews |
+| `POST /transactions/verify` | Implemented — authenticated read-only preflight; `data.valid` plus engine code, no writes |
+| `GET /transactions` | Implemented — participant-scoped newest-first history, state filter and cursor pagination |
+| `GET /transactions/{id}` | Implemented — participant-scoped detail (`404` otherwise) |
+| `GET /blockchain/transaction/{id}` | Implemented — participant-scoped outbox/chain status from stored state |
+| `GET /reviews`, `GET /reviews/{id}` | Implemented — admin-only review list/detail with both frozen claims and votes |
+| `POST /reviews/{id}/decisions` | Implemented — one immutable vote per admin, 2-of-3 resolution, recusal, atomic execution |
 | `GET/POST/DELETE /admins` | Implemented — active-admin list, idempotent add/reactivate, last-admin protection, audit events |
 | `GET /wallets/me` | Implemented — `wallet_id`, `available_minor`, `reserved_minor`, `version` |
 | `GET /config/keys` | Implemented — `key_id` computed by `payment-engine::key_id` |
 | `GET /healthz` | Implemented — pings Postgres (liveness) |
 | Remaining endpoints in §3 | Not yet implemented |
 
-- **Schema:** `0001_core_auth.sql` creates `users`, `wallets` and `sessions`; `0002_devices.sql` creates `devices`, `device_public_keys` and `device_challenges`; `0003_allowances.sql` creates `offline_allowances`; `0004_idempotency.sql` creates `idempotency_keys`; `0005_admins.sql` creates `admins` and `admin_events`; `0006_transactions.sql` creates `transactions`, `blockchain_outbox` and `reconciliation_events`. Migrations run at service start (sqlx) and are also applied by the CI `migrations` job.
+- **Schema:** `0001_core_auth.sql` creates `users`, `wallets` and `sessions`; `0002_devices.sql` creates `devices`, `device_public_keys` and `device_challenges`; `0003_allowances.sql` creates `offline_allowances`; `0004_idempotency.sql` creates `idempotency_keys`; `0005_admins.sql` creates `admins` and `admin_events`; `0006_transactions.sql` creates `transactions`, `blockchain_outbox` and `reconciliation_events`; `0007_reviews.sql` creates `reviews`, `review_claims` and `review_votes` and replaces the blanket counter constraints with live-state partial unique indexes; `0008_chain_records.sql` creates `blockchain_records` (nullable `blockchain_tx_hash`, because an `AlreadyRegistered` duplicate settles without a new hash). Migrations run at service start (sqlx) and are also applied by the CI `migrations` job.
 - **Configuration:** `DATABASE_URL` is required. Optional: `OFPAY_BIND` (default `127.0.0.1:8080`), `OFPAY_ALLOWANCE_CAP_MINOR` (10,000), `OFPAY_WALLET_SEED_MINOR` (500,000), `OFPAY_CONTEST_WINDOW_SECS` (300), `OFPAY_SESSION_TTL_SECS` (86,400), `OFPAY_CHALLENGE_TTL_SECS` (300), `OFPAY_ALLOWANCE_TTL_SECS` (1,800), `OFPAY_ISSUER_SEED` (base64 32-byte Ed25519 seed; derived public key is also served by `GET /config/keys`), `OFPAY_ISSUER_KEYS` (comma-separated base64 Ed25519 public keys), `OFPAY_CHAIN_CONTEXT` (`ofpay-devnet`; every signed payment must match it), `OFPAY_MAX_SYNC_BATCH` (100), and `OFPAY_INITIAL_ADMINS` (comma-separated UUIDs, E.164 phones, or `user_id=…;login=…` entries). The cap and seeded wallet are enforced by `POST /allowances`; without `OFPAY_ISSUER_SEED` issuance returns `INTERNAL`.
+
+  The chain worker is **disabled unless all three** of `BESU_RPC_URL` (http(s) JSON-RPC endpoint), `OFPAY_NOTARY_ADDRESS` (20-byte hex notary address) and `BACKEND_SIGNER_PRIVATE_KEY` (32-byte hex signer key) are set; a partial set is a startup error. Optional chain settings: `OFPAY_CHAIN_CONFIRMATIONS` (1; QBFT gives immediate finality) and `OFPAY_CHAIN_GAS_LIMIT` (100,000). The worker polls the outbox every 5 s, polls receipts every 5 s, reclaims a locked row after 120 s, and processes 20 rows per tick.
 - **Framework errors:** unknown path → `NOT_FOUND`, wrong method → `METHOD_NOT_ALLOWED`, malformed or missing JSON → `PAYLOAD_MALFORMED`.
-- **Tests:** unit tests cover config parsing, error-code mapping, envelope, password/token handling, challenge proof binding and idempotency-key validation; `auth_flow.rs` drives register/login/wallet, `devices_flow.rs` covers the device lifecycle, `allowances_flow.rs` covers issuance/caps/replay, `admin_flow.rs` covers bootstrap/list/add/remove/last-admin and device revocation, and `sync_flow.rs` covers accepted/held, duplicate replay, counter conflict, expiry, bad signatures, unknown recipients, foreign/revoked devices, exhaustion and the batch cap.
+- **Tests:** unit tests cover config parsing, error-code mapping, envelope, password/token handling, challenge proof binding and idempotency-key validation; `auth_flow.rs` drives register/login/wallet, `devices_flow.rs` covers the device lifecycle, `allowances_flow.rs` covers issuance/caps/replay and reserve release, `admin_flow.rs` covers bootstrap/list/add/remove/last-admin and device revocation, `sync_flow.rs` covers accepted/held, duplicate replay, counter conflict, expiry, bad signatures, unknown recipients, foreign/revoked devices, exhaustion, the batch cap, read-only verify and participant-scoped history/detail pagination, `reviews_flow.rs` covers conflict persistence, all three decisions, vote/recusal rules, chain-bound refusal, listing and cross-allowance counter conflicts, and `chain_flow.rs` drives submission, confirmation-depth gating, settlement, `AlreadyRegistered` handling, retry/exhaustion, open-review blocking and the participant-scoped chain-status endpoint through a mock `ChainClient`.
