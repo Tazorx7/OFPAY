@@ -1,0 +1,44 @@
+# Weekly dependency security audit (Rust).
+#
+# What it does: runs "cargo audit" against Cargo.lock on master every Monday
+# at 06:00 AM, and whenever someone clicks "Run workflow" in the Actions tab.
+#
+# Why: new vulnerabilities are published against libraries all the time, even
+# when nobody touches our code. This catches them between pull requests
+# instead of on promotion day.
+#
+# Does NOT block merges. It is not part of ci-gate in ci.yml. A red run means
+# a dependency needs upgrading; send the crate name and advisory ID from the
+# log to the owner of the Rust workstream.
+#
+# Safe on a repo without Rust code: every Rust step is skipped when there is
+# no Cargo.lock.
+#
+# Note: scheduled runs only start once this file is on the default branch (main).
+
+
+
+name: scheduled-audit
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+      - uses: dtolnay/rust-toolchain@stable
+        if: hashFiles('Cargo.lock') != ''
+      - uses: Swatinem/rust-cache@v2
+        if: hashFiles('Cargo.lock') != ''
+      - run: cargo install cargo-audit --locked
+        if: hashFiles('Cargo.lock') != ''
+      - run: cargo audit
+        if: hashFiles('Cargo.lock') != ''
