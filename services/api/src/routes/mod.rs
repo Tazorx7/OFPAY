@@ -3,9 +3,11 @@
 mod admins;
 mod allowances;
 mod auth;
+mod blockchain;
 mod devices;
 mod health;
 mod keys;
+mod reviews;
 mod transactions;
 mod wallets;
 
@@ -33,6 +35,13 @@ pub fn router(state: AppState) -> Router {
         .route("/wallets/me", get(wallets::me))
         .route("/config/keys", get(keys::issuer_keys))
         .route("/transactions/sync", post(transactions::sync))
+        .route("/transactions/verify", post(transactions::verify))
+        .route("/transactions", get(transactions::history))
+        .route("/transactions/{tx_id}", get(transactions::detail))
+        .route("/blockchain/transaction/{tx_id}", get(blockchain::status))
+        .route("/reviews", get(reviews::list))
+        .route("/reviews/{review_id}", get(reviews::detail))
+        .route("/reviews/{review_id}/decisions", post(reviews::decide))
         .route("/admins", get(admins::list).post(admins::add))
         .route("/admins/{user_id}", axum::routing::delete(admins::remove))
         .fallback(not_found)

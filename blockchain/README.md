@@ -249,3 +249,15 @@ can also be inspected in Besu Explorer at
 The deployer creates the contract. `BACKEND_SIGNER_ADDRESS` is the separate
 account allowed to call `registerTransaction(bytes32)` afterwards. Do not
 commit `.env`, private keys, or a production deployment address.
+
+### Run the API chain worker
+
+With those values in `.env` the Axum service starts the chain worker
+(`services/api/src/chain.rs`, `docs/architecture.md` §4.7). It submits held
+outbox rows with `registerTransaction(bytes32)`, polls receipts every 5 s, and
+settles a payment once its receipt is mined — one inclusion block is enough under
+QBFT finality. `OFPAY_CHAIN_CONFIRMATIONS` (default 1) and
+`OFPAY_CHAIN_GAS_LIMIT` (default 100,000) tune the worker. If any of
+`BESU_RPC_URL`, `OFPAY_NOTARY_ADDRESS` or `BACKEND_SIGNER_PRIVATE_KEY` is missing
+the worker is disabled and the API logs a warning; a partial set is a startup
+error. The worker requires no `forge`/`cast` at runtime.
