@@ -1075,7 +1075,7 @@ fn selector(signature: &[u8]) -> [u8; 4] {
 }
 
 fn address_of(signer: &SigningKey) -> [u8; 20] {
-    let point = signer.verifying_key().to_encoded_point(false);
+    let point = signer.verifying_key().to_sec1_point(false);
     let hash = keccak(&point.as_bytes()[1..]);
     let mut address = [0u8; 20];
     address.copy_from_slice(&hash[12..]);
@@ -1109,9 +1109,7 @@ pub fn sign_legacy(signer: &SigningKey, tx: LegacyTx<'_>) -> Result<Vec<u8>, Cha
         rlp_uint(0),
     ]);
 
-    let (signature, recovery_id) = signer
-        .sign_prehash_recoverable(&keccak(&unsigned))
-        .map_err(|error| ChainError::Signing(error.to_string()))?;
+    let (signature, recovery_id) = signer.sign_prehash_recoverable(&keccak(&unsigned));
     let signature_bytes = signature.to_bytes();
 
     let recovery = u128::from(recovery_id.to_byte());
