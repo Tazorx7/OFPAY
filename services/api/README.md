@@ -18,6 +18,9 @@ checks come from `payment-engine`, never from this crate.
 | `POST /allowances` | Reserves `min(request, cap, available)`; engine-signed allowance; idempotent replay |
 | `GET /allowances/active` | Caller's active/unexpired allowances, optional `?device_id=` |
 | `POST /transactions/sync` | One 200 with per-item outcomes; admitted rows + held outbox; engine-owned admission |
+| `POST /transactions/verify` | Read-only preflight; `data.valid` + engine code, no DB writes |
+| `GET /transactions` | Participant-scoped newest-first history with `status`, `cursor`, `limit` |
+| `GET /transactions/{tx_id}` | Participant-scoped detail; `404` when not a party |
 | `GET /reviews`, `GET /reviews/{id}` | App-admin review list/detail with both frozen claims and votes |
 | `POST /reviews/{id}/decisions` | One immutable vote per admin; 2-of-3 resolves atomically with recusal and chain-bound refusal |
 | `GET/POST/DELETE /admins` | App-admin list/add/remove with last-admin protection and audit events |
@@ -79,8 +82,7 @@ directly.
 
 ## Not implemented yet
 
-`POST /transactions/verify`, transaction history/status, sync `Idempotency-Key`
-replay, wallet settlement and the chain worker. Conflicts are frozen as reviews
-and resolved by admins; admitted transactions and awarded claims stay held. Their
-contracts are already in `docs/API.md`; do not invent different shapes when
-adding them.
+`GET /blockchain/transaction/{id}`, sync `Idempotency-Key` replay, wallet
+settlement and the chain worker. Conflicts are frozen as reviews and resolved by
+admins; admitted transactions and awarded claims stay held. Their contracts are
+already in `docs/API.md`; do not invent different shapes when adding them.

@@ -168,6 +168,53 @@ Rules:
 `chain_status` values: `held`, `submitted`, `confirming`, `confirmed`, `failed`.
 Internal attempt counts and errors are never exposed.
 
+### 3.3.1 Verify and history
+
+```json
+POST /transactions/verify   { "tx_id": "hex sha256", "qr_b64": "base64 of OFPAY1 bytes" }
+→ 200 { "valid": true }
+→ 200 { "valid": false, "tx_id": "…", "code": "COUNTER_REPLAY" }
+```
+
+Verify is an authenticated, **read-only** preflight: it never writes a transaction,
+counter or allowance consumption. It decodes the QR, checks the submitted
+`tx_id`, looks up the issuer and device keys, binds the signed allowance to the
+stored row, and runs the engine's `verify_qr` and `validate_payment` against
+server time, the device's `last_counter` and the allowance's `consumed_minor`.
+Rejections stay `200` with `data.valid = false` and the same engine codes used
+by sync; malformed JSON or a missing session use the normal error envelope.
+
+```json
+GET /transactions?status=&cursor=&limit=
+→ { "transactions": [ { "tx_id": "…", "direction": "sent | received | self",
+                        "amount_minor": 3000, "currency": "GHS",
+                        "status": "BLOCKCHAIN_SUBMISSION",
+                        "chain_status": "held",
+                        "counterparty_wallet_id": "uuid",
+                        "created_at_device": 123, "payment_expires_at": 456,
+                        "server_received_at": "…Z", "failure_code": null } ],
+    "next_cursor": "opaque-or-absent" }
+
+GET /transactions/{tx_id}
+→ { "tx_id": "…", "direction": "sent | received | self", "batch_id": "uuid",
+    "allowance_id": "uuid", "sender_wallet_id": "uuid",
+    "recipient_wallet_id": "uuid", "counterparty_wallet_id": "uuid",
+    "sender_device_id": "uuid", "sender_key_id": "hex",
+    "amount_minor": 3000, "currency": "GHS", "counter": 1,
+    "created_at_device": 123, "payment_expires_at": 456,
+    "server_received_at": "…Z", "status": "BLOCKCHAIN_SUBMISSION",
+    "chain_status": "held", "failure_code": null }
+```
+
+History is newest-first and only includes transactions where a wallet owned by
+the caller is the sender or recipient; `direction` and `counterparty_wallet_id`
+are relative to the caller. `status` filters on the transaction state
+(`BLOCKCHAIN_SUBMISSION`, `REVIEW_REQUIRED`, `REJECTED`, `EXPIRED`, `CONFLICT`,
+`RECONCILED`). `limit` is 1–100 (default 20); the opaque `next_cursor` is absent
+on the last page. Detail returns `404` for an unknown transaction or one the
+caller is not party to, so existence is not leaked. `GET /blockchain/transaction/{id}`
+and reconciliation history remain pending.
+
 ### 3.4 Idempotency (P1-1)
 
 Three layers, all active once the transaction endpoints land:
@@ -278,6 +325,9 @@ Locked values (P1 confirmations; see PRD §21):
 | `POST /allowances` | Implemented — reserves the capped amount, engine-signed allowance, idempotent |
 | `GET /allowances/active` | Implemented — caller's active/unexpired allowances, optional `?device_id=` |
 | `POST /transactions/sync` | Implemented — auth + device/issuer signatures, per-item 200 outcomes, admitted rows + held outbox, conflicts frozen as reviews |
+| `POST /transactions/verify` | Implemented — authenticated read-only preflight; `data.valid` plus engine code, no writes |
+| `GET /transactions` | Implemented — participant-scoped newest-first history, state filter and cursor pagination |
+| `GET /transactions/{id}` | Implemented — participant-scoped detail (`404` otherwise) |
 | `GET /reviews`, `GET /reviews/{id}` | Implemented — admin-only review list/detail with both frozen claims and votes |
 | `POST /reviews/{id}/decisions` | Implemented — one immutable vote per admin, 2-of-3 resolution, recusal, atomic execution |
 | `GET/POST/DELETE /admins` | Implemented — active-admin list, idempotent add/reactivate, last-admin protection, audit events |
@@ -289,4 +339,4 @@ Locked values (P1 confirmations; see PRD §21):
 - **Schema:** `0001_core_auth.sql` creates `users`, `wallets` and `sessions`; `0002_devices.sql` creates `devices`, `device_public_keys` and `device_challenges`; `0003_allowances.sql` creates `offline_allowances`; `0004_idempotency.sql` creates `idempotency_keys`; `0005_admins.sql` creates `admins` and `admin_events`; `0006_transactions.sql` creates `transactions`, `blockchain_outbox` and `reconciliation_events`; `0007_reviews.sql` creates `reviews`, `review_claims` and `review_votes` and replaces the blanket counter constraints with live-state partial unique indexes. Migrations run at service start (sqlx) and are also applied by the CI `migrations` job.
 - **Configuration:** `DATABASE_URL` is required. Optional: `OFPAY_BIND` (default `127.0.0.1:8080`), `OFPAY_ALLOWANCE_CAP_MINOR` (10,000), `OFPAY_WALLET_SEED_MINOR` (500,000), `OFPAY_CONTEST_WINDOW_SECS` (300), `OFPAY_SESSION_TTL_SECS` (86,400), `OFPAY_CHALLENGE_TTL_SECS` (300), `OFPAY_ALLOWANCE_TTL_SECS` (1,800), `OFPAY_ISSUER_SEED` (base64 32-byte Ed25519 seed; derived public key is also served by `GET /config/keys`), `OFPAY_ISSUER_KEYS` (comma-separated base64 Ed25519 public keys), `OFPAY_CHAIN_CONTEXT` (`ofpay-devnet`; every signed payment must match it), `OFPAY_MAX_SYNC_BATCH` (100), and `OFPAY_INITIAL_ADMINS` (comma-separated UUIDs, E.164 phones, or `user_id=…;login=…` entries). The cap and seeded wallet are enforced by `POST /allowances`; without `OFPAY_ISSUER_SEED` issuance returns `INTERNAL`.
 - **Framework errors:** unknown path → `NOT_FOUND`, wrong method → `METHOD_NOT_ALLOWED`, malformed or missing JSON → `PAYLOAD_MALFORMED`.
-- **Tests:** unit tests cover config parsing, error-code mapping, envelope, password/token handling, challenge proof binding and idempotency-key validation; `auth_flow.rs` drives register/login/wallet, `devices_flow.rs` covers the device lifecycle, `allowances_flow.rs` covers issuance/caps/replay, `admin_flow.rs` covers bootstrap/list/add/remove/last-admin and device revocation, and `sync_flow.rs` covers accepted/held, duplicate replay, counter conflict, expiry, bad signatures, unknown recipients, foreign/revoked devices, exhaustion and the batch cap, and `reviews_flow.rs` covers conflict persistence, all three decisions, vote/recusal rules, chain-bound refusal, listing and cross-allowance counter conflicts.
+- **Tests:** unit tests cover config parsing, error-code mapping, envelope, password/token handling, challenge proof binding and idempotency-key validation; `auth_flow.rs` drives register/login/wallet, `devices_flow.rs` covers the device lifecycle, `allowances_flow.rs` covers issuance/caps/replay and reserve release, `admin_flow.rs` covers bootstrap/list/add/remove/last-admin and device revocation, `sync_flow.rs` covers accepted/held, duplicate replay, counter conflict, expiry, bad signatures, unknown recipients, foreign/revoked devices, exhaustion, the batch cap, read-only verify and participant-scoped history/detail pagination, and `reviews_flow.rs` covers conflict persistence, all three decisions, vote/recusal rules, chain-bound refusal, listing and cross-allowance counter conflicts.

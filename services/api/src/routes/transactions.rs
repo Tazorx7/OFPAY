@@ -1,4 +1,4 @@
-//! Transaction sync (`docs/API.md` §3.3).
+//! Transaction sync, preflight and read endpoints (`docs/API.md` §3.3).
 //!
 //! Each item carries the engine's full `OFPAY1` QR in base64. The service only
 //! derives the state the engine's pure admission check needs (issuer/device
@@ -7,13 +7,18 @@
 //! commits in its own DB transaction with an outbox row held for the contest
 //! window. Conflicts are frozen as reviews (`reviews` + `review_claims`) so app
 //! admins can resolve them; the chain worker is a later slice.
+//!
+//! `POST /transactions/verify` runs the same engine checks without writing, and
+//! the history/detail routes only expose transactions where the caller is the
+//! sender or recipient.
 
-use axum::extract::rejection::JsonRejection;
-use axum::extract::State;
+use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::{Path, Query, State};
 use axum::response::Response;
 use axum::Json;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine as _;
+use chrono::{DateTime, SecondsFormat, Utc};
 use payment_engine::{EngineError, QrPayload};
 use serde::{Deserialize, Serialize};
 use sqlx_core::row::Row;
@@ -847,4 +852,602 @@ fn key_bytes(bytes: &[u8]) -> Result<[u8; 8], ItemFailure> {
     bytes
         .try_into()
         .map_err(|_| ItemFailure::Rejected("PAYLOAD_MALFORMED"))
+}
+
+// ---------------------------------------------------------------------------
+// Read-only preflight and history.
+// ---------------------------------------------------------------------------
+
+const TRANSACTION_STATES: [&str; 6] = [
+    "BLOCKCHAIN_SUBMISSION",
+    "REVIEW_REQUIRED",
+    "REJECTED",
+    "EXPIRED",
+    "CONFLICT",
+    "RECONCILED",
+];
+
+#[derive(Debug, Deserialize)]
+pub struct VerifyRequest {
+    pub tx_id: String,
+    pub qr_b64: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct VerifyResponse {
+    pub valid: bool,
+    pub tx_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<&'static str>,
+}
+
+/// `POST /transactions/verify` — authenticated preflight with no DB writes.
+/// Invalid payments return `200` with `data.valid = false` and an engine code.
+pub async fn verify(
+    State(state): State<AppState>,
+    _user: AuthenticatedUser,
+    body: Result<Json<VerifyRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Json(request) = json_body(body)?;
+    Ok(ok(verify_preflight(&state, request).await?))
+}
+
+async fn verify_preflight(
+    state: &AppState,
+    request: VerifyRequest,
+) -> Result<VerifyResponse, ApiError> {
+    let submitted = request.tx_id.trim().to_owned();
+    let qr_bytes = match decode_qr_b64(&request.qr_b64) {
+        Ok(bytes) => bytes,
+        Err(code) => return Ok(invalid(&submitted, code)),
+    };
+    if qr_bytes.len() > payment_engine::QR_HARD_CAP {
+        return Ok(invalid(&submitted, "PAYLOAD_MALFORMED"));
+    }
+    let qr = match payment_engine::decode_qr(&qr_bytes) {
+        Ok(qr) => qr,
+        Err(error) => return Ok(invalid(&submitted, error.api_code())),
+    };
+    if payment_engine::check_tx_id(&qr.payment, &submitted).is_err() {
+        return Ok(invalid(&submitted, "TX_ID_MISMATCH"));
+    }
+
+    let Some(issuer_public) = state.config.issuer_public_key(&qr.allowance.issuer_key_id) else {
+        return Ok(invalid(&submitted, "ALLOWANCE_SIGNATURE_INVALID"));
+    };
+
+    let sender_device_id = match Uuid::from_slice(&qr.payment.sender_device_id) {
+        Ok(value) => value,
+        Err(_) => return Ok(invalid(&submitted, "PAYLOAD_MALFORMED")),
+    };
+    let sender_key_id: [u8; 8] = match qr.payment.sender_key_id.as_slice().try_into() {
+        Ok(value) => value,
+        Err(_) => return Ok(invalid(&submitted, "PAYLOAD_MALFORMED")),
+    };
+    let allowance_id = match Uuid::from_slice(&qr.allowance.allowance_id) {
+        Ok(value) => value,
+        Err(_) => return Ok(invalid(&submitted, "PAYLOAD_MALFORMED")),
+    };
+    let sender_wallet_id = match Uuid::from_slice(&qr.payment.sender_wallet_id) {
+        Ok(value) => value,
+        Err(_) => return Ok(invalid(&submitted, "PAYLOAD_MALFORMED")),
+    };
+    let recipient_wallet_id = match Uuid::from_slice(&qr.payment.recipient_wallet_id) {
+        Ok(value) => value,
+        Err(_) => return Ok(invalid(&submitted, "PAYLOAD_MALFORMED")),
+    };
+
+    let server_now: i64 =
+        sqlx_core::query::query("SELECT EXTRACT(EPOCH FROM now())::bigint AS server_now")
+            .fetch_one(&state.pool)
+            .await
+            .map_err(|error| ApiError::from_db(error, "read server time"))?
+            .try_get("server_now")
+            .map_err(|_| ApiError::internal("could not read the server clock"))?;
+
+    let device = sqlx_core::query::query("SELECT status, last_counter FROM devices WHERE id = $1")
+        .bind(sender_device_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(|error| ApiError::from_db(error, "select verify device"))?;
+
+    let Some(device) = device else {
+        return Ok(invalid(&submitted, "DEVICE_NOT_REGISTERED"));
+    };
+    let device_status: String = device
+        .try_get("status")
+        .map_err(|_| ApiError::internal("could not read the device"))?;
+    if device_status != "active" {
+        return Ok(invalid(&submitted, "DEVICE_KEY_REVOKED"));
+    }
+    let last_counter: i64 = device
+        .try_get("last_counter")
+        .map_err(|_| ApiError::internal("could not read the device"))?;
+
+    let key = sqlx_core::query::query(
+        "SELECT public_key, status, (valid_to IS NOT NULL AND valid_to <= now()) AS expired \
+         FROM device_public_keys WHERE key_id = $1 AND device_id = $2",
+    )
+    .bind(sender_key_id.as_slice())
+    .bind(sender_device_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|error| ApiError::from_db(error, "select verify device key"))?;
+
+    let Some(key) = key else {
+        return Ok(invalid(&submitted, "DEVICE_KEY_REVOKED"));
+    };
+    let key_status: String = key
+        .try_get("status")
+        .map_err(|_| ApiError::internal("could not read the device key"))?;
+    let key_expired: bool = key
+        .try_get("expired")
+        .map_err(|_| ApiError::internal("could not read the device key"))?;
+    if key_status == "revoked" || key_expired {
+        return Ok(invalid(&submitted, "DEVICE_KEY_REVOKED"));
+    }
+    let sender_public: [u8; 32] = key
+        .try_get::<Vec<u8>, _>("public_key")
+        .map_err(|_| ApiError::internal("could not read the device key"))?
+        .try_into()
+        .map_err(|_| ApiError::internal("stored device key is malformed"))?;
+    if payment_engine::key_id(&sender_public) != sender_key_id {
+        return Ok(invalid(&submitted, "DEVICE_KEY_REVOKED"));
+    }
+
+    let allowance = sqlx_core::query::query(
+        "SELECT nonce, wallet_id, device_id, key_id, max_amount_minor, consumed_minor, \
+                currency, expires_at, status \
+         FROM offline_allowances WHERE allowance_id = $1",
+    )
+    .bind(allowance_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|error| ApiError::from_db(error, "select verify allowance"))?;
+
+    let Some(allowance) = allowance else {
+        return Ok(invalid(&submitted, "ALLOWANCE_MISMATCH"));
+    };
+    let stored_nonce: Vec<u8> = allowance
+        .try_get("nonce")
+        .map_err(|_| ApiError::internal("could not read the allowance"))?;
+    let stored_wallet: Uuid = allowance
+        .try_get("wallet_id")
+        .map_err(|_| ApiError::internal("could not read the allowance"))?;
+    let stored_device: Uuid = allowance
+        .try_get("device_id")
+        .map_err(|_| ApiError::internal("could not read the allowance"))?;
+    let stored_key: Vec<u8> = allowance
+        .try_get("key_id")
+        .map_err(|_| ApiError::internal("could not read the allowance"))?;
+    let max_amount_minor: i64 = allowance
+        .try_get("max_amount_minor")
+        .map_err(|_| ApiError::internal("could not read the allowance"))?;
+    let consumed_minor: i64 = allowance
+        .try_get("consumed_minor")
+        .map_err(|_| ApiError::internal("could not read the allowance"))?;
+    let stored_currency: String = allowance
+        .try_get("currency")
+        .map_err(|_| ApiError::internal("could not read the allowance"))?;
+    let stored_expires_at: i64 = allowance
+        .try_get("expires_at")
+        .map_err(|_| ApiError::internal("could not read the allowance"))?;
+    let allowance_status: String = allowance
+        .try_get("status")
+        .map_err(|_| ApiError::internal("could not read the allowance"))?;
+
+    let max_minor = u64::try_from(max_amount_minor)
+        .map_err(|_| ApiError::internal("stored allowance amount is negative"))?;
+    let consumed = u64::try_from(consumed_minor)
+        .map_err(|_| ApiError::internal("stored allowance consumption is negative"))?;
+    if stored_nonce != qr.allowance.nonce
+        || stored_wallet != sender_wallet_id
+        || stored_device != sender_device_id
+        || stored_key != sender_key_id
+        || max_minor != qr.allowance.max_amount_minor
+        || stored_currency != qr.allowance.currency
+        || stored_expires_at != qr.allowance.expires_at
+    {
+        return Ok(invalid(&submitted, "ALLOWANCE_MISMATCH"));
+    }
+    if allowance_status == "review" {
+        return Ok(invalid(&submitted, "CONFLICT"));
+    }
+    if allowance_status == "released" {
+        return Ok(invalid(&submitted, "ALLOWANCE_EXHAUSTED"));
+    }
+    if allowance_status == "expired" {
+        return Ok(invalid(&submitted, "EXPIRED"));
+    }
+
+    let recipient = sqlx_core::query::query("SELECT 1 FROM wallets WHERE id = $1")
+        .bind(recipient_wallet_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(|error| ApiError::from_db(error, "select verify recipient"))?;
+    if recipient.is_none() {
+        return Ok(invalid(&submitted, "RECIPIENT_UNKNOWN"));
+    }
+
+    if let Err(error) = payment_engine::verify_qr(
+        &qr,
+        &issuer_public,
+        &sender_public,
+        server_now,
+        &state.config.chain_context,
+    ) {
+        return Ok(invalid(&submitted, error.api_code()));
+    }
+    let last_counter = u64::try_from(last_counter)
+        .map_err(|_| ApiError::internal("stored device counter is negative"))?;
+    if let Err(error) = payment_engine::validate_payment(
+        &qr.payment,
+        &qr.allowance,
+        server_now,
+        last_counter,
+        consumed,
+    ) {
+        return Ok(invalid(&submitted, error.api_code()));
+    }
+
+    Ok(VerifyResponse {
+        valid: true,
+        tx_id: submitted,
+        code: None,
+    })
+}
+
+fn invalid(tx_id: &str, code: &'static str) -> VerifyResponse {
+    VerifyResponse {
+        valid: false,
+        tx_id: tx_id.to_owned(),
+        code: Some(code),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct HistoryQuery {
+    pub status: Option<String>,
+    pub cursor: Option<String>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TransactionSummary {
+    pub tx_id: String,
+    pub direction: String,
+    pub amount_minor: i64,
+    pub currency: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chain_status: Option<String>,
+    pub counterparty_wallet_id: Uuid,
+    pub created_at_device: i64,
+    pub payment_expires_at: i64,
+    pub server_received_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_code: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HistoryResponse {
+    pub transactions: Vec<TransactionSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TransactionDetail {
+    pub tx_id: String,
+    pub direction: String,
+    pub batch_id: Uuid,
+    pub allowance_id: Uuid,
+    pub sender_wallet_id: Uuid,
+    pub recipient_wallet_id: Uuid,
+    pub counterparty_wallet_id: Uuid,
+    pub sender_device_id: Uuid,
+    pub sender_key_id: String,
+    pub amount_minor: i64,
+    pub currency: String,
+    pub counter: i64,
+    pub created_at_device: i64,
+    pub payment_expires_at: i64,
+    pub server_received_at: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chain_status: Option<String>,
+}
+
+/// `GET /transactions` — newest-first history for wallets owned by the caller.
+pub async fn history(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+    query: Result<Query<HistoryQuery>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    let Query(query) = query
+        .map_err(|rejection| ApiError::new(ErrorCode::PayloadMalformed, rejection.body_text()))?;
+    let status = parse_status(query.status.as_deref())?;
+    let limit = parse_limit(query.limit)?;
+    let (cursor_time, cursor_tx) = match query.cursor.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            let (time, tx_id) = parse_cursor(raw)?;
+            (Some(time), Some(tx_id))
+        }
+        _ => (None, None),
+    };
+
+    let rows = sqlx_core::query::query(
+        "SELECT t.tx_id, t.amount_minor, t.currency, t.state, t.created_at_device, \
+                t.payment_expires_at, t.server_received_at, t.failure_code, \
+                o.status AS outbox_status, \
+                CASE WHEN sw.user_id = $1 AND rw.user_id = $1 THEN 'self' \
+                     WHEN sw.user_id = $1 THEN 'sent' ELSE 'received' END AS direction, \
+                CASE WHEN sw.user_id = $1 THEN t.recipient_wallet_id \
+                     ELSE t.sender_wallet_id END AS counterparty_wallet_id \
+         FROM transactions t \
+         JOIN wallets sw ON sw.id = t.sender_wallet_id \
+         JOIN wallets rw ON rw.id = t.recipient_wallet_id \
+         LEFT JOIN blockchain_outbox o ON o.tx_id = t.tx_id \
+         WHERE (sw.user_id = $1 OR rw.user_id = $1) \
+           AND ($2::text IS NULL OR t.state = $2) \
+           AND ($3::timestamptz IS NULL OR (t.server_received_at, t.tx_id) < ($3, $4::text)) \
+         ORDER BY t.server_received_at DESC, t.tx_id DESC \
+         LIMIT $5",
+    )
+    .bind(user.user_id)
+    .bind(status.as_deref())
+    .bind(cursor_time)
+    .bind(cursor_tx.as_deref())
+    .bind(limit + 1)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|error| ApiError::from_db(error, "select transaction history"))?;
+
+    let has_more = rows.len() > limit as usize;
+    let mut transactions = Vec::with_capacity(rows.len().min(limit as usize));
+    for row in rows.iter().take(limit as usize) {
+        transactions.push(summary_from_row(row)?);
+    }
+    let next_cursor = if has_more {
+        let row = &rows[limit as usize - 1];
+        let time: DateTime<Utc> = row
+            .try_get("server_received_at")
+            .map_err(|_| ApiError::internal("could not read a transaction"))?;
+        let tx_id: String = row
+            .try_get("tx_id")
+            .map_err(|_| ApiError::internal("could not read a transaction"))?;
+        Some(encode_cursor(time, &tx_id))
+    } else {
+        None
+    };
+
+    Ok(ok(HistoryResponse {
+        transactions,
+        next_cursor,
+    }))
+}
+
+/// `GET /transactions/{tx_id}` — detail for a transaction the caller is party to.
+pub async fn detail(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+    Path(raw_tx_id): Path<String>,
+) -> Result<Response, ApiError> {
+    let tx_id = raw_tx_id.trim().to_owned();
+    if !is_tx_id(&tx_id) {
+        return Err(ApiError::new(
+            ErrorCode::PayloadMalformed,
+            "tx_id must be a lower-case 64-character hex SHA-256",
+        )
+        .with_details(serde_json::json!({ "field": "tx_id" })));
+    }
+
+    let row = sqlx_core::query::query(
+        "SELECT t.tx_id, t.batch_id, t.allowance_id, t.sender_wallet_id, \
+                t.recipient_wallet_id, t.sender_device_id, t.sender_key_id, \
+                t.amount_minor, t.currency, t.counter, t.created_at_device, \
+                t.payment_expires_at, t.server_received_at, t.state, t.failure_code, \
+                o.status AS outbox_status, \
+                CASE WHEN sw.user_id = $2 AND rw.user_id = $2 THEN 'self' \
+                     WHEN sw.user_id = $2 THEN 'sent' ELSE 'received' END AS direction, \
+                CASE WHEN sw.user_id = $2 THEN t.recipient_wallet_id \
+                     ELSE t.sender_wallet_id END AS counterparty_wallet_id \
+         FROM transactions t \
+         JOIN wallets sw ON sw.id = t.sender_wallet_id \
+         JOIN wallets rw ON rw.id = t.recipient_wallet_id \
+         LEFT JOIN blockchain_outbox o ON o.tx_id = t.tx_id \
+         WHERE t.tx_id = $1 AND (sw.user_id = $2 OR rw.user_id = $2)",
+    )
+    .bind(&tx_id)
+    .bind(user.user_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|error| ApiError::from_db(error, "select transaction detail"))?;
+
+    let Some(row) = row else {
+        return Err(ApiError::new(
+            ErrorCode::NotFound,
+            "transaction not found for this account",
+        ));
+    };
+
+    let server_received_at: DateTime<Utc> = row
+        .try_get("server_received_at")
+        .map_err(|_| ApiError::internal("could not read the transaction"))?;
+    let sender_key_id: Vec<u8> = row
+        .try_get("sender_key_id")
+        .map_err(|_| ApiError::internal("could not read the transaction"))?;
+
+    Ok(ok(TransactionDetail {
+        tx_id: row
+            .try_get("tx_id")
+            .map_err(|_| ApiError::internal("could not read the transaction"))?,
+        direction: row
+            .try_get("direction")
+            .map_err(|_| ApiError::internal("could not read the transaction"))?,
+        batch_id: row
+            .try_get("batch_id")
+            .map_err(|_| ApiError::internal("could not read the transaction"))?,
+        allowance_id: row
+            .try_get("allowance_id")
+            .map_err(|_| ApiError::internal("could not read the transaction"))?,
+        sender_wallet_id: row
+            .try_get("sender_wallet_id")
+            .map_err(|_| ApiError::internal("could not read the transaction"))?,
+        recipient_wallet_id: row
+            .try_get("recipient_wallet_id")
+            .map_err(|_| ApiError::internal("could not read the transaction"))?,
+        counterparty_wallet_id: row
+            .try_get("counterparty_wallet_id")
+            .map_err(|_| ApiError::internal("could not read the transaction"))?,
+        sender_device_id: row
+            .try_get("sender_device_id")
+            .map_err(|_| ApiError::internal("could not read the transaction"))?,
+        sender_key_id: hex::encode(sender_key_id),
+        amount_minor: row
+            .try_get("amount_minor")
+            .map_err(|_| ApiError::internal("could not read the transaction"))?,
+        currency: row
+            .try_get("currency")
+            .map_err(|_| ApiError::internal("could not read the transaction"))?,
+        counter: row
+            .try_get("counter")
+            .map_err(|_| ApiError::internal("could not read the transaction"))?,
+        created_at_device: row
+            .try_get("created_at_device")
+            .map_err(|_| ApiError::internal("could not read the transaction"))?,
+        payment_expires_at: row
+            .try_get("payment_expires_at")
+            .map_err(|_| ApiError::internal("could not read the transaction"))?,
+        server_received_at: server_received_at.to_rfc3339_opts(SecondsFormat::Secs, true),
+        status: row
+            .try_get("state")
+            .map_err(|_| ApiError::internal("could not read the transaction"))?,
+        failure_code: row
+            .try_get("failure_code")
+            .map_err(|_| ApiError::internal("could not read the transaction"))?,
+        chain_status: row
+            .try_get("outbox_status")
+            .map_err(|_| ApiError::internal("could not read the transaction"))?,
+    }))
+}
+
+fn summary_from_row(row: &sqlx_postgres::PgRow) -> Result<TransactionSummary, ApiError> {
+    let server_received_at: DateTime<Utc> = row
+        .try_get("server_received_at")
+        .map_err(|_| ApiError::internal("could not read a transaction"))?;
+    Ok(TransactionSummary {
+        tx_id: row
+            .try_get("tx_id")
+            .map_err(|_| ApiError::internal("could not read a transaction"))?,
+        direction: row
+            .try_get("direction")
+            .map_err(|_| ApiError::internal("could not read a transaction"))?,
+        amount_minor: row
+            .try_get("amount_minor")
+            .map_err(|_| ApiError::internal("could not read a transaction"))?,
+        currency: row
+            .try_get("currency")
+            .map_err(|_| ApiError::internal("could not read a transaction"))?,
+        status: row
+            .try_get("state")
+            .map_err(|_| ApiError::internal("could not read a transaction"))?,
+        chain_status: row
+            .try_get("outbox_status")
+            .map_err(|_| ApiError::internal("could not read a transaction"))?,
+        counterparty_wallet_id: row
+            .try_get("counterparty_wallet_id")
+            .map_err(|_| ApiError::internal("could not read a transaction"))?,
+        created_at_device: row
+            .try_get("created_at_device")
+            .map_err(|_| ApiError::internal("could not read a transaction"))?,
+        payment_expires_at: row
+            .try_get("payment_expires_at")
+            .map_err(|_| ApiError::internal("could not read a transaction"))?,
+        server_received_at: server_received_at.to_rfc3339_opts(SecondsFormat::Secs, true),
+        failure_code: row
+            .try_get("failure_code")
+            .map_err(|_| ApiError::internal("could not read a transaction"))?,
+    })
+}
+
+fn parse_status(raw: Option<&str>) -> Result<Option<String>, ApiError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let value = raw.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if !TRANSACTION_STATES.contains(&value) {
+        return Err(ApiError::new(
+            ErrorCode::PayloadMalformed,
+            "unknown transaction status filter",
+        )
+        .with_details(serde_json::json!({ "field": "status" })));
+    }
+    Ok(Some(value.to_owned()))
+}
+
+fn parse_limit(raw: Option<i64>) -> Result<i64, ApiError> {
+    let limit = raw.unwrap_or(20);
+    if !(1..=100).contains(&limit) {
+        return Err(ApiError::new(
+            ErrorCode::PayloadMalformed,
+            "limit must be between 1 and 100",
+        )
+        .with_details(serde_json::json!({ "field": "limit" })));
+    }
+    Ok(limit)
+}
+
+fn parse_cursor(raw: &str) -> Result<(DateTime<Utc>, String), ApiError> {
+    let bytes = URL_SAFE_NO_PAD
+        .decode(raw.trim())
+        .or_else(|_| URL_SAFE.decode(raw.trim()))
+        .or_else(|_| STANDARD.decode(raw.trim()))
+        .map_err(|_| {
+            ApiError::new(ErrorCode::PayloadMalformed, "cursor is not valid base64")
+                .with_details(serde_json::json!({ "field": "cursor" }))
+        })?;
+    let text = String::from_utf8(bytes).map_err(|_| {
+        ApiError::new(ErrorCode::PayloadMalformed, "cursor is not valid UTF-8")
+            .with_details(serde_json::json!({ "field": "cursor" }))
+    })?;
+    let (micros, tx_id) = text.split_once('|').ok_or_else(|| {
+        ApiError::new(ErrorCode::PayloadMalformed, "cursor is malformed")
+            .with_details(serde_json::json!({ "field": "cursor" }))
+    })?;
+    let micros: i64 = micros.parse().map_err(|_| {
+        ApiError::new(ErrorCode::PayloadMalformed, "cursor timestamp is malformed")
+            .with_details(serde_json::json!({ "field": "cursor" }))
+    })?;
+    let time = DateTime::<Utc>::from_timestamp_micros(micros).ok_or_else(|| {
+        ApiError::new(
+            ErrorCode::PayloadMalformed,
+            "cursor timestamp is out of range",
+        )
+        .with_details(serde_json::json!({ "field": "cursor" }))
+    })?;
+    if !is_tx_id(tx_id) {
+        return Err(ApiError::new(
+            ErrorCode::PayloadMalformed,
+            "cursor transaction id is malformed",
+        )
+        .with_details(serde_json::json!({ "field": "cursor" })));
+    }
+    Ok((time, tx_id.to_owned()))
+}
+
+fn encode_cursor(time: DateTime<Utc>, tx_id: &str) -> String {
+    URL_SAFE_NO_PAD.encode(format!("{}|{}", time.timestamp_micros(), tx_id))
+}
+
+fn is_tx_id(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
