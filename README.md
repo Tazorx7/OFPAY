@@ -11,8 +11,8 @@ recipient verifies it offline. The chain is a notary, not a validator.
 | Cryptographic engine (`crates/payment-engine`) | Implemented: canonical CBOR, domain separation, Ed25519, `tx_id`, offline verify, golden vectors |
 | Engine C ABI (`crates/payment-engine-ffi`) | Implemented: JSON-over-C decode/verify plus ABI v2 creation/preflight (signing bytes, allowance hash, encode QR, tx_id) |
 | Mobile app (`apps/mobile`) | Flutter UI in progress; Dart FFI wiring and on-device keys pending |
-| API (`services/api`) | Implemented: envelope + `x-request-id`, `/healthz`, `/auth/*`, device enrolment/rotation/revocation, allowance issuance/discovery, allowance reserve release, `POST /transactions/sync` (held outbox + frozen reviews), `/reviews` and decisions, `/admins`, `GET /wallets/me`, `GET /config/keys`; verify/history and the chain worker pending |
-| Database (`database/`) | `0001_core_auth` … `0007_reviews`; chain-record tables pending |
+| API (`services/api`) | Implemented: envelope + `x-request-id`, `/healthz`, `/auth/*`, device enrolment/rotation/revocation, allowance issuance/discovery, allowance reserve release, `POST /transactions/sync` (held outbox + frozen reviews), verify/history reads, `GET /blockchain/transaction/{id}`, `/reviews` and decisions, `/admins`, `GET /wallets/me`, `GET /config/keys`, chain worker + confirmation settlement; reconciliation history and chain-exhausted admin retry pending |
+| Database (`database/`) | `0001_core_auth` … `0008_chain_records` |
 | Blockchain notary (`blockchain/contracts`) | Implemented: Solidity notary, Foundry tests, deploy script and local QBFT guide (`blockchain/README.md`) |
 
 `main` and `master` are protected: PR + code-owner review, strict required `ci-gate`.
@@ -24,7 +24,7 @@ Feature work targets `master`; `main` moves only via a promotion PR (see `docs/B
 apps/mobile/              Flutter app
 crates/payment-engine/    canonical bytes, crypto, validation, vector generator
 crates/payment-engine-ffi/ JSON-over-C ABI consumed by Dart
-services/api/             Rust/Axum HTTP service (auth + devices + allowances + sync + admins + wallet + keys so far)
+services/api/             Rust/Axum HTTP service (auth + devices + allowances + sync/verify/history + admins + wallet + keys so far)
 database/                 PostgreSQL migrations (core auth + devices + allowances + idempotency + admins + transactions so far)
 blockchain/               Solidity notary + Foundry tests (local QBFT network generated, ignored)
 tests/vectors/v1/         frozen golden vectors

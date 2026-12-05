@@ -27,6 +27,19 @@ pub const RELEASE_BATCH_LIMIT: i64 = 100;
 /// Allowances in these states may have their unused reserve returned.
 const RELEASABLE: &str = "('active', 'exhausted', 'expired')";
 
+/// An open review freezes both allowances involved in the conflict, so the
+/// unused reserve must stay reserved until an admin decision corrects
+/// `consumed_minor`. The status column alone is not enough: reviews are keyed by
+/// `tx_id`, not by allowance.
+const NOT_UNDER_REVIEW: &str = "NOT EXISTS ( \
+     SELECT 1 FROM reviews r \
+     JOIN transactions t ON t.tx_id = r.first_tx_id \
+     LEFT JOIN review_claims c ON c.review_id = r.review_id \
+     WHERE r.state = 'open' \
+       AND (t.allowance_id = offline_allowances.allowance_id \
+            OR c.allowance_id = offline_allowances.allowance_id) \
+ )";
+
 #[derive(Debug, thiserror::Error)]
 pub enum ReleaseError {
     #[error(transparent)]
@@ -52,6 +65,7 @@ pub async fn release_expired_allowances(
         "SELECT allowance_id FROM offline_allowances \
          WHERE status IN {RELEASABLE} \
            AND expires_at + $1 <= EXTRACT(EPOCH FROM now())::bigint \
+           AND {NOT_UNDER_REVIEW} \
          ORDER BY expires_at \
          LIMIT $2"
     ))
@@ -84,6 +98,7 @@ async fn release_one(
          FROM offline_allowances \
          WHERE allowance_id = $1 AND status IN {RELEASABLE} \
            AND expires_at + $2 <= EXTRACT(EPOCH FROM now())::bigint \
+           AND {NOT_UNDER_REVIEW} \
          FOR UPDATE SKIP LOCKED"
     ))
     .bind(allowance_id)
