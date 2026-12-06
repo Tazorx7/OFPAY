@@ -40,6 +40,11 @@ gh api repos/Tazorx7/OFPAY/branches/main/protection
 gh api repos/Tazorx7/OFPAY/branches/master/protection
 ```
 
+The required check stays `ci-gate` only. A separate weekly scheduled audit
+(`.github/workflows/scheduled-audit.yml`) scans Rust, Dart and Solidity
+dependencies and the contracts against `master`. It is advisory, does not gate
+merges, and its OSV allowlist lives in `osv-scanner.toml`.
+
 Do not weaken these settings without an explicit decision recorded in an issue or PR.
 
 ## 3. Normal workflow
