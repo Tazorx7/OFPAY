@@ -1,0 +1,81 @@
+# Scheduled dependency and contract security audit.
+#
+# Runs every Monday at 06:00 UTC against master, and on demand from the
+# Actions tab. It covers the whole system rather than Rust only:
+#
+# - rust-audit: `cargo audit` over Cargo.lock.
+# - osv-scan: OSV-Scanner over every manifest/lockfile in the repository. This
+#   is the Dart/Flutter check today (apps/mobile/pubspec.lock) and picks up any
+#   future npm, pip or other ecosystem automatically.
+# - solidity-audit: Slither static analysis of the Foundry contracts.
+#
+# Does NOT block merges: it is not part of ci-gate in ci.yml. A red run means a
+# dependency or contract needs attention; send the crate/package name and
+# advisory ID (or the Slither finding) to the owning workstream.
+#
+# Scheduled runs only start once this file reaches the default branch (main).
+# Each job checks out master, where feature work lands first, so the scan always
+# covers the latest unreleased code.
+
+name: scheduled-audit
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+      - uses: dtolnay/rust-toolchain@stable
+        if: hashFiles('Cargo.lock') != ''
+      - uses: Swatinem/rust-cache@v2
+        if: hashFiles('Cargo.lock') != ''
+      - run: cargo install cargo-audit --locked
+        if: hashFiles('Cargo.lock') != ''
+      - run: cargo audit
+        if: hashFiles('Cargo.lock') != ''
+
+  osv-scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+      - name: Install OSV-Scanner
+        run: |
+          version=v2.7.1
+          base="https://github.com/google/osv-scanner/releases/download/$version"
+          curl -sSfL "$base/osv-scanner_linux_amd64" -o "$RUNNER_TEMP/osv-scanner_linux_amd64"
+          curl -sSfL "$base/osv-scanner_SHA256SUMS" -o "$RUNNER_TEMP/osv-scanner_SHA256SUMS"
+          (cd "$RUNNER_TEMP" && sha256sum --ignore-missing -c osv-scanner_SHA256SUMS)
+          chmod +x "$RUNNER_TEMP/osv-scanner_linux_amd64"
+          mv "$RUNNER_TEMP/osv-scanner_linux_amd64" "$RUNNER_TEMP/osv-scanner"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Scan every manifest and lockfile
+        run: osv-scanner scan source -r . --config osv-scanner.toml
+
+  solidity-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+          submodules: recursive
+      - uses: foundry-rs/foundry-toolchain@v1
+        if: hashFiles('blockchain/contracts/foundry.toml') != ''
+      - uses: crytic/slither-action@v0.4.2
+        if: hashFiles('blockchain/contracts/foundry.toml') != ''
+        with:
+          target: blockchain/contracts
+          fail-on: high

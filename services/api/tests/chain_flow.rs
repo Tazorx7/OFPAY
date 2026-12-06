@@ -768,3 +768,135 @@ async fn chain_status_endpoint_is_participant_scoped() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+/// Grants an existing user the app-admin role (the guard reads `admins`).
+async fn grant_admin(pool: &PgPool, user_id: Uuid) {
+    sqlx_core::query::query("INSERT INTO admins (user_id) VALUES ($1)")
+        .bind(user_id)
+        .execute(pool)
+        .await
+        .expect("insert admin");
+}
+
+#[tokio::test]
+async fn admin_retry_rearms_an_exhausted_transaction_and_rejects_other_states() {
+    let _guard = chain_guard().await;
+    let pool = pool().await;
+    let app = app(AppState::new(pool.clone(), test_config()));
+
+    let (sender_user, sender_wallet, sender_token) = register(&app).await;
+    let (_, recipient_wallet, _) = register(&app).await;
+    let (admin_user, _, admin_token) = register(&app).await;
+    grant_admin(&pool, admin_user).await;
+
+    let tx_id = seed_transaction(&pool, sender_user, sender_wallet, recipient_wallet, 3_000).await;
+    sqlx_core::query::query(
+        "UPDATE blockchain_outbox SET status = 'review', attempts = 5, \
+         next_attempt_at = NULL, locked_at = NULL WHERE tx_id = $1",
+    )
+    .bind(&tx_id)
+    .execute(&pool)
+    .await
+    .expect("park outbox");
+    sqlx_core::query::query(
+        "UPDATE transactions SET state = 'REVIEW_REQUIRED', \
+         failure_code = 'CHAIN_RETRY_EXHAUSTED' WHERE tx_id = $1",
+    )
+    .bind(&tx_id)
+    .execute(&pool)
+    .await
+    .expect("mark transaction review required");
+
+    let uri = format!("/blockchain/transaction/{tx_id}/retry");
+
+    // A participant who is not an app admin cannot retry.
+    let (status, _, body) = call(&app, "POST", &uri, Some(&sender_token), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "FORBIDDEN");
+
+    let (status, _, body) = call(&app, "POST", &uri, Some(&admin_token), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["tx_id"], tx_id);
+    assert_eq!(body["data"]["state"], "BLOCKCHAIN_SUBMISSION");
+    assert_eq!(body["data"]["chain_status"], "held");
+
+    assert_eq!(outbox(&pool, &tx_id).await, ("held".to_owned(), 0));
+    let (state, failure) = transaction_state(&pool, &tx_id).await;
+    assert_eq!(state, "BLOCKCHAIN_SUBMISSION");
+    assert_eq!(failure, None);
+    assert_eq!(event_count(&pool, &tx_id, "chain_retry_requested").await, 1);
+
+    // Once re-armed, another retry is a conflict rather than a second reset.
+    let (status, _, body) = call(&app, "POST", &uri, Some(&admin_token), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "CONFLICT");
+
+    // An unknown transaction is not found.
+    let (status, _, _) = call(
+        &app,
+        "POST",
+        &format!("/blockchain/transaction/{}/retry", random_tx_id()),
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn reconciliation_history_is_participant_scoped_and_ordered() {
+    let _guard = chain_guard().await;
+    let pool = pool().await;
+    let app = app(AppState::new(pool.clone(), test_config()));
+
+    let (sender_user, sender_wallet, sender_token) = register(&app).await;
+    let (_, recipient_wallet, recipient_token) = register(&app).await;
+    let (_, _, stranger_token) = register(&app).await;
+    let tx_id = seed_transaction(&pool, sender_user, sender_wallet, recipient_wallet, 3_000).await;
+
+    for (event_type, to_state) in [
+        ("sync_accepted", "BLOCKCHAIN_SUBMISSION"),
+        ("chain_submitted", "BLOCKCHAIN_SUBMISSION"),
+    ] {
+        sqlx_core::query::query(
+            "INSERT INTO reconciliation_events \
+             (id, tx_id, event_type, from_state, to_state, actor_user, detail) \
+             VALUES ($1, $2, $3, NULL, $4, NULL, '{}'::jsonb)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(&tx_id)
+        .bind(event_type)
+        .bind(to_state)
+        .execute(&pool)
+        .await
+        .expect("insert reconciliation event");
+    }
+
+    let uri = format!("/transactions/{tx_id}/reconciliation");
+    let (status, _, body) = call(&app, "GET", &uri, Some(&sender_token), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["tx_id"], tx_id);
+    let events = body["data"]["events"].as_array().expect("events");
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["event_type"], "sync_accepted");
+    assert_eq!(events[1]["event_type"], "chain_submitted");
+
+    let (status, _, body) = call(&app, "GET", &uri, Some(&recipient_token), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, _, _) = call(&app, "GET", &uri, Some(&stranger_token), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _, _) = call(&app, "GET", &uri, None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, _, _) = call(
+        &app,
+        "GET",
+        &format!("/transactions/{}/reconciliation", random_tx_id()),
+        Some(&sender_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

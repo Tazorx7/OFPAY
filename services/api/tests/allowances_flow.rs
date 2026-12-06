@@ -379,6 +379,57 @@ async fn idempotency_key_replays_the_same_allowance() {
 }
 
 #[tokio::test]
+async fn cleanup_deletes_only_expired_idempotency_records() {
+    let pool = pool().await;
+    let app = test_app(pool.clone(), test_config(500_000, 10_000));
+    let (user_id, _token, device_id, _) = user_with_device(&app).await;
+
+    let expired = Uuid::new_v4();
+    let fresh = Uuid::new_v4();
+    for (id, offset_secs) in [(expired, -1_i64), (fresh, 3_600)] {
+        sqlx_core::query::query(
+            "INSERT INTO idempotency_keys \
+             (id, user_id, device_id, scope, key, request_hash, expires_at) \
+             VALUES ($1, $2, $3, 'test', $4, $5, now() + make_interval(secs => $6))",
+        )
+        .bind(id)
+        .bind(user_id)
+        .bind(device_id)
+        .bind(Uuid::new_v4().to_string())
+        .bind(vec![0u8; 32])
+        .bind(offset_secs as f64)
+        .execute(&pool)
+        .await
+        .expect("insert idempotency row");
+    }
+
+    let removed = ofpay_api::idempotency::cleanup_expired(&pool)
+        .await
+        .expect("cleanup");
+    assert!(removed >= 1, "the expired row should be removed");
+
+    let surviving: i64 = sqlx_core::query::query(
+        "SELECT count(*) AS n FROM idempotency_keys WHERE id = $1 OR id = $2",
+    )
+    .bind(expired)
+    .bind(fresh)
+    .fetch_one(&pool)
+    .await
+    .expect("count")
+    .get("n");
+    assert_eq!(surviving, 1, "only the fresh row should remain");
+
+    let fresh_exists: i64 =
+        sqlx_core::query::query("SELECT count(*) AS n FROM idempotency_keys WHERE id = $1")
+            .bind(fresh)
+            .fetch_one(&pool)
+            .await
+            .expect("count")
+            .get("n");
+    assert_eq!(fresh_exists, 1);
+}
+
+#[tokio::test]
 async fn active_lists_owned_unexpired_allowances() {
     let pool = pool().await;
     let app = test_app(pool.clone(), test_config(500_000, 10_000));

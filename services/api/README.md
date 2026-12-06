@@ -87,8 +87,9 @@ directly.
 
 ## Not implemented yet
 
-Sync `Idempotency-Key` replay, reconciliation history and an admin retry for
-chain-exhausted (`CHAIN_RETRY_EXHAUSTED`) rows. Conflicts are frozen as reviews
-and resolved by admins; admitted transactions and awarded claims are submitted by
-the chain worker and settle on confirmation. Their contracts are already in
-`docs/API.md`; do not invent different shapes when adding them.
+Nothing in the P1 backend close-out: sync `Idempotency-Key` replay, reconciliation
+history, the chain-exhausted admin retry and idempotency-record retention cleanup
+are all implemented. Conflicts are frozen as reviews and resolved by admins;
+admitted transactions and awarded claims are submitted by the chain worker and
+settle on confirmation. The endpoint contracts live in `docs/API.md`; do not
+invent different shapes when extending them.

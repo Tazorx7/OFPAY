@@ -1,15 +1,23 @@
-//! `GET /blockchain/transaction/{tx_id}` (`docs/API.md` §3.7).
+//! `GET /blockchain/transaction/{tx_id}` and the admin chain retry
+//! (`docs/API.md` §3.7).
 //!
 //! Read-only chain status for a transaction the caller participates in. The
 //! notary only stores the hash, so this endpoint reports the outbox state and
 //! the durable chain record; it never talks to Besu on the request path.
+//!
+//! `POST /blockchain/transaction/{tx_id}/retry` lets an app admin re-arm a
+//! transaction the worker parked in `review` after `CHAIN_RETRY_EXHAUSTED`
+//! (outbox `review` → `held`, transaction `REVIEW_REQUIRED` →
+//! `BLOCKCHAIN_SUBMISSION`).
 
 use axum::extract::{Path, State};
 use axum::response::Response;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx_core::row::Row;
+use uuid::Uuid;
 
+use crate::admin::AppAdmin;
 use crate::auth::AuthenticatedUser;
 use crate::envelope::ok;
 use crate::error::{ApiError, ErrorCode};
@@ -72,5 +80,119 @@ pub async fn status(
         confirmed_at: row
             .try_get("confirmed_at")
             .map_err(|_| ApiError::internal("could not read the chain record"))?,
+    }))
+}
+
+#[derive(Debug, Serialize)]
+pub struct RetryResponse {
+    pub tx_id: String,
+    pub state: String,
+    pub chain_status: String,
+}
+
+/// `POST /blockchain/transaction/{tx_id}/retry` — re-arm a transaction the
+/// worker parked in `review` after `CHAIN_RETRY_EXHAUSTED`. App-admin only.
+///
+/// The reserve is left untouched: only the outbox/transaction state changes, so
+/// settlement still runs exactly once on confirmation. Any other state is
+/// `CONFLICT`; an unknown `tx_id` is `NOT_FOUND`.
+pub async fn retry(
+    State(state): State<AppState>,
+    admin: AppAdmin,
+    Path(tx_id): Path<String>,
+) -> Result<Response, ApiError> {
+    let mut transaction = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::from_db(error, "begin chain retry"))?;
+
+    let outbox = sqlx_core::query::query(
+        "SELECT status, attempts FROM blockchain_outbox WHERE tx_id = $1 FOR UPDATE",
+    )
+    .bind(&tx_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::from_db(error, "select outbox for retry"))?;
+
+    let Some(outbox) = outbox else {
+        return Err(ApiError::new(ErrorCode::NotFound, "no such transaction")
+            .with_details(serde_json::json!({ "tx_id": tx_id })));
+    };
+    let outbox_status: String = outbox
+        .try_get("status")
+        .map_err(|_| ApiError::internal("could not read the outbox row"))?;
+    let attempts: i32 = outbox
+        .try_get("attempts")
+        .map_err(|_| ApiError::internal("could not read the outbox row"))?;
+
+    let row = sqlx_core::query::query("SELECT state FROM transactions WHERE tx_id = $1 FOR UPDATE")
+        .bind(&tx_id)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(|error| ApiError::from_db(error, "select transaction for retry"))?;
+    let Some(row) = row else {
+        return Err(ApiError::new(ErrorCode::NotFound, "no such transaction")
+            .with_details(serde_json::json!({ "tx_id": tx_id })));
+    };
+    let state_name: String = row
+        .try_get("state")
+        .map_err(|_| ApiError::internal("could not read the transaction"))?;
+
+    if outbox_status != "review" || state_name != "REVIEW_REQUIRED" {
+        return Err(ApiError::new(
+            ErrorCode::Conflict,
+            "transaction is not awaiting an admin chain retry",
+        )
+        .with_details(serde_json::json!({
+            "tx_id": tx_id,
+            "state": state_name,
+            "chain_status": outbox_status,
+        })));
+    }
+
+    sqlx_core::query::query(
+        "UPDATE blockchain_outbox \
+         SET status = 'held', attempts = 0, next_attempt_at = now(), \
+             locked_at = NULL, updated_at = now() \
+         WHERE tx_id = $1",
+    )
+    .bind(&tx_id)
+    .execute(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::from_db(error, "re-arm outbox row"))?;
+
+    sqlx_core::query::query(
+        "UPDATE transactions SET state = 'BLOCKCHAIN_SUBMISSION', failure_code = NULL \
+         WHERE tx_id = $1 AND state = 'REVIEW_REQUIRED'",
+    )
+    .bind(&tx_id)
+    .execute(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::from_db(error, "reset transaction state"))?;
+
+    sqlx_core::query::query(
+        "INSERT INTO reconciliation_events \
+         (id, tx_id, event_type, from_state, to_state, actor_user, detail) \
+         VALUES ($1, $2, 'chain_retry_requested', 'REVIEW_REQUIRED', \
+                 'BLOCKCHAIN_SUBMISSION', $3, $4)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(&tx_id)
+    .bind(admin.user_id)
+    .bind(serde_json::json!({ "previous_attempts": attempts }))
+    .execute(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::from_db(error, "append retry event"))?;
+
+    transaction
+        .commit()
+        .await
+        .map_err(|error| ApiError::from_db(error, "commit chain retry"))?;
+
+    Ok(ok(RetryResponse {
+        tx_id,
+        state: "BLOCKCHAIN_SUBMISSION".to_owned(),
+        chain_status: "held".to_owned(),
     }))
 }

@@ -362,10 +362,26 @@ pub async fn rotate_key(
     let stored = take_challenge(&mut transaction, user.user_id, user.session_id).await?;
     verify_proof(user.user_id, device_id, &key, &stored.nonce)?;
 
+    // Retire the active key with a bounded overlap. The old key only needs to
+    // stay verifiable for allowances already issued against it, so its
+    // `valid_to` is the latest such expiry, capped at the 24 h upper bound; with
+    // no live allowance it retires immediately (`now()`). Issuance takes a
+    // shared lock on the device row, so this cannot race a new allowance.
     let overlap_until = DEVICE_KEY_OVERLAP_SECS as f64;
     sqlx_core::query::query(
         "UPDATE device_public_keys SET status = 'retired', \
-         valid_to = now() + make_interval(secs => $2::double precision) \
+         valid_to = LEAST( \
+             now() + make_interval(secs => $2::double precision), \
+             COALESCE( \
+                 (SELECT to_timestamp(MAX(a.expires_at)) \
+                  FROM offline_allowances a \
+                  WHERE a.device_id = $1 \
+                    AND a.key_id = device_public_keys.key_id \
+                    AND a.status IN ('active', 'exhausted') \
+                    AND a.expires_at > EXTRACT(EPOCH FROM now())::bigint), \
+                 now() \
+             ) \
+         ) \
          WHERE device_id = $1 AND status = 'active'",
     )
     .bind(device_id)

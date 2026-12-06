@@ -1,6 +1,6 @@
 # OFPAY API contract
 
-**Status:** agreed P0 and P1 decisions (see `PRD.md` §§20–21). This document replaces the tentative proposals in PRD §11 where they differ. The engine and its C ABI are implemented (`crates/payment-engine`, `crates/payment-engine-ffi`, see [`FFI.md`](FFI.md)); the Axum service covers authentication, wallet read, issuer-key discovery, device enrolment/rotation/revocation, allowance issuance/discovery, transaction sync, and app-admin management (§6). The remaining endpoints are the contract they will implement, except reviews (below) which are implemented.
+**Status:** agreed P0 and P1 decisions (see `PRD.md` §§20–21). This document replaces the tentative proposals in PRD §11 where they differ. The engine and its C ABI are implemented (`crates/payment-engine`, `crates/payment-engine-ffi`, see [`FFI.md`](FFI.md)); the Axum service implements authentication, wallet read, issuer-key discovery, device enrolment/rotation/revocation, allowance issuance/discovery, transaction sync/verify/read, chain status and settlement, reconciliation history, admin chain retry, reviews and app-admin management (§3, §6).
 
 ## 1. Conventions
 
@@ -68,7 +68,9 @@ Clients branch on `error.code`, never on `message`. Idempotent replays return th
 | POST | `/transactions/sync` | token + device signatures | Authoritative batch ingest |
 | GET | `/transactions` | token | Paginated history (`?status=&cursor=&limit=`) |
 | GET | `/transactions/{id}` | token | Full record, state and reason (`{id}` = `tx_id`) |
+| GET | `/transactions/{id}/reconciliation` | token | Append-only reconciliation event history |
 | GET | `/blockchain/transaction/{id}` | token | Chain status (`{id}` = canonical `tx_id`) |
+| POST | `/blockchain/transaction/{id}/retry` | app admin | Re-arm a `CHAIN_RETRY_EXHAUSTED` transaction |
 | GET | `/reviews` | app admin | Open or resolved reviews (`?state=&limit=`) |
 | GET | `/reviews/{id}` | app admin | One review with both frozen claims and votes |
 | POST | `/reviews/{id}/decisions` | app admin | 2-of-3 decision on a `REVIEW_REQUIRED` case |
@@ -138,6 +140,14 @@ Rules:
 
 - One HTTP `200` for the batch; envelope-level failures (auth, malformed JSON,
   too many items → `413 PAYLOAD_TOO_LARGE`) use the error shape.
+- Optional `Idempotency-Key` (UUID v4), scoped to
+  `(user_id, sender_device_id, "POST /transactions/sync", key)`, where the
+  device is the sender of the first item whose QR decodes. A batch with no
+  decodable item is not recorded. The request body is hashed canonically; the
+  same key with a different body → `IDEMPOTENCY_CONFLICT` (409). A replay
+  re-runs the items — per-item `tx_id` uniqueness is what prevents duplicate
+  effects — so the response reflects current DB state; the stored copy is
+  audit-only.
 - Each item commits in its **own DB transaction**. One bad item never blocks the
   others.
 - Items are processed in request order. Device-supplied `created_at_device` is
@@ -243,25 +253,49 @@ time (see §4.7 of [`architecture.md`](architecture.md)):
 - Submission and receipt failures retry with the documented backoff
   (10s, 1m, 5m, 15m, 1h); the fifth failure sets the outbox to `review`, the
   transaction to `REVIEW_REQUIRED` with `failure_code = "CHAIN_RETRY_EXHAUSTED"`,
-  and leaves the reserve in place. **An admin retry endpoint for this state is
-  pending** — the documented recovery is currently manual.
+  and leaves the reserve in place. An app admin can re-arm the row with
+  `POST /blockchain/transaction/{tx_id}/retry` (see below).
 - An open review keeps its first claim out of the chain until it is decided.
 
-Reconciliation history beyond the per-transaction status above remains pending.
+`POST /blockchain/transaction/{tx_id}/retry` is app-admin only. It accepts a
+transaction parked after `CHAIN_RETRY_EXHAUSTED` only: the outbox moves
+`review → held`, `attempts` resets to `0`, `next_attempt_at = now()`,
+`locked_at` is cleared, the transaction moves `REVIEW_REQUIRED →
+BLOCKCHAIN_SUBMISSION`, `failure_code` is cleared, and a `chain_retry_requested`
+reconciliation event is appended with the acting admin. The reserve is left
+untouched, so settlement still happens exactly once on confirmation. Any other
+state is `CONFLICT` (409); an unknown `tx_id` is `404`. Response:
+`{ "tx_id": "…", "state": "BLOCKCHAIN_SUBMISSION", "chain_status": "held" }`.
+
+Reconciliation history is exposed per transaction:
+
+```json
+GET /transactions/{tx_id}/reconciliation
+→ { "tx_id": "…", "events": [
+      { "id": "uuid", "event_type": "sync_accepted",
+        "from_state": null, "to_state": "BLOCKCHAIN_SUBMISSION",
+        "actor_user": "uuid-or-null", "detail": {…}, "created_at": "…Z" } ] }
+```
+
+Events are oldest-first. The endpoint is participant-scoped (sender or recipient
+wallet) and returns `404` otherwise, matching the detail endpoint.
 
 ### 3.4 Idempotency (P1-1)
 
-Three layers, all active once the transaction endpoints land:
+Three layers, all active:
 
-> Implementation status: `POST /allowances` honours `Idempotency-Key` (UUID v4) with scope `(user_id, device_id, route, key)` and stores the response in `idempotency_keys` for replay. `POST /transactions/sync` is deduplicated per item by `tx_id`; the `Idempotency-Key` header on sync is **not implemented yet**.
+> Implementation status: `POST /allowances` and `POST /transactions/sync` honour
+> `Idempotency-Key` (UUID v4) with scope `(user_id, device_id, route, key)`,
+> store the request hash and the response in `idempotency_keys`, and a
+> background sweep deletes records past the retention window.
 
-1. `Idempotency-Key` header — active for `POST /allowances`. Scope `(user_id, device_id, route, key)`; stores request hash and response; mismatched hash → `IDEMPOTENCY_CONFLICT`.
-2. `batch_id` in the body — recorded on admitted transactions and groups a logical retry. Per-item `tx_id` replay is what prevents duplicate effects today.
+1. `Idempotency-Key` header — active for `POST /allowances` and `POST /transactions/sync`. Scope `(user_id, device_id, route, key)`; stores request hash and response; mismatched hash → `IDEMPOTENCY_CONFLICT`.
+2. `batch_id` in the body — recorded on admitted transactions and groups a logical retry. Per-item `tx_id` replay is what prevents duplicate effects.
 3. `tx_id` — natural per-item key (`UNIQUE(tx_id)`); identical replay returns prior status; same `tx_id` with different bytes → `DUPLICATE_TX_DIFFERENT_PAYLOAD`.
 
 Locked P1 behaviour:
 
-- **Retention: 7 days.** A periodic cleanup deletes expired rows; `reconciliation_events` remain append-only and untouched. Domain-level uniqueness still prevents double effects after the window — retention controls response replay convenience, not money safety.
+- **Retention: 7 days.** An hourly sweep in the service binary deletes expired rows; `reconciliation_events` remain append-only and untouched. Domain-level uniqueness still prevents double effects after the window — retention controls response replay convenience, not money safety.
 - **Replay body:** the stored hash detects a replay; `/transactions/sync`, `/transactions/{id}` and `/blockchain/transaction/{id}` regenerate the domain payload from current DB state (fresh `meta.server_time`) so a delayed client never sees a stale status. Non-status mutations such as `POST /allowances` return the stored response verbatim — re-running issuance would reserve funds twice.
 - **Hash input:** canonicalised JSON body only (sorted keys, no `meta`); headers other than the key itself are excluded. Deterministic across client retries.
 
@@ -319,7 +353,7 @@ guard reads the table every time.
 
 - User-initiated `POST /devices/{device_id}/keys`: server issues a new challenge, client signs it with the **new** key, server verifies and updates `key_id` with bounded validity windows. The body is the same as enrolment minus `device_id`; the fresh challenge comes from `GET /devices/challenge`.
 - Admin-initiated `POST /devices/{device_id}/revoke`: immediate revocation for compromise/dispute. It marks the device and all its keys `revoked`, closes any overlap, and appends a `device_revoked` admin event. It is implemented and requires an app admin. It does not release reserves; that is the release job.
-- **Bounded overlap:** the old key remains verifiable for its *existing* allowances until `min(24h, allowance.expires_at)`, but cannot authorise new payments. Short allowance lifetimes keep the exposure small; admin revocation overrides the overlap immediately. Rotation currently stores the 24 h upper bound as the retired key's `valid_to`; tightening it to the allowance expiry is still pending.
+- **Bounded overlap:** the old key remains verifiable for its *existing* allowances until `min(24h, allowance.expires_at)`, but cannot authorise new payments. Short allowance lifetimes keep the exposure small; admin revocation overrides the overlap immediately. Rotation sets the retired key's `valid_to` to `min(now()+24h, latest live allowance expiry for that key)`, or `now()` when the key has no live allowance, so it never outlives the allowances it still vouches for.
 - The device-wide counter **continues** across a same-device rotation; resetting it would look like `COUNTER_REPLAY`. A new `device_id` starts a fresh counter lineage (the P0-06 recovery path).
 - No automatic time-based rotation in MVP — rotation is event-driven.
 
@@ -354,7 +388,7 @@ Locked values (P1 confirmations; see PRD §21):
 | `POST /auth/login` | Implemented — new opaque token; only `SHA-256(token)` is stored |
 | `GET /devices/challenge` | Implemented — session-scoped 32-byte nonce, single use, configurable TTL |
 | `POST /devices` | Implemented — engine verifies `ofpay/challenge/v1`; creates the device and its active key |
-| `POST /devices/{device_id}/keys` | Implemented — new-key proof, retires the old key with a 24 h overlap, counter preserved |
+| `POST /devices/{device_id}/keys` | Implemented — new-key proof, retires the old key with a bounded overlap (capped at live allowance expiry), counter preserved |
 | `POST /devices/{device_id}/revoke` | Implemented — app-admin guard; revokes device and keys immediately, appends an event |
 | `POST /allowances` | Implemented — reserves the capped amount, engine-signed allowance, idempotent |
 | `GET /allowances/active` | Implemented — caller's active/unexpired allowances, optional `?device_id=` |
@@ -376,4 +410,4 @@ Locked values (P1 confirmations; see PRD §21):
 
   The chain worker is **disabled unless all three** of `BESU_RPC_URL` (http(s) JSON-RPC endpoint), `OFPAY_NOTARY_ADDRESS` (20-byte hex notary address) and `BACKEND_SIGNER_PRIVATE_KEY` (32-byte hex signer key) are set; a partial set is a startup error. Optional chain settings: `OFPAY_CHAIN_CONFIRMATIONS` (1; QBFT gives immediate finality) and `OFPAY_CHAIN_GAS_LIMIT` (100,000). The worker polls the outbox every 5 s, polls receipts every 5 s, reclaims a locked row after 120 s, and processes 20 rows per tick.
 - **Framework errors:** unknown path → `NOT_FOUND`, wrong method → `METHOD_NOT_ALLOWED`, malformed or missing JSON → `PAYLOAD_MALFORMED`.
-- **Tests:** unit tests cover config parsing, error-code mapping, envelope, password/token handling, challenge proof binding and idempotency-key validation; `auth_flow.rs` drives register/login/wallet, `devices_flow.rs` covers the device lifecycle, `allowances_flow.rs` covers issuance/caps/replay and reserve release, `admin_flow.rs` covers bootstrap/list/add/remove/last-admin and device revocation, `sync_flow.rs` covers accepted/held, duplicate replay, counter conflict, expiry, bad signatures, unknown recipients, foreign/revoked devices, exhaustion, the batch cap, read-only verify and participant-scoped history/detail pagination, `reviews_flow.rs` covers conflict persistence, all three decisions, vote/recusal rules, chain-bound refusal, listing and cross-allowance counter conflicts, and `chain_flow.rs` drives submission, confirmation-depth gating, settlement, `AlreadyRegistered` handling, retry/exhaustion, open-review blocking and the participant-scoped chain-status endpoint through a mock `ChainClient`.
+- **Tests:** unit tests cover config parsing, error-code mapping, envelope, password/token handling, challenge proof binding and idempotency-key validation; `auth_flow.rs` drives register/login/wallet, `devices_flow.rs` covers the device lifecycle and the allowance-bounded rotation overlap, `allowances_flow.rs` covers issuance/caps/replay and reserve release, `admin_flow.rs` covers bootstrap/list/add/remove/last-admin and device revocation, `sync_flow.rs` covers accepted/held, duplicate replay, sync `Idempotency-Key` replay/body-conflict, counter conflict, expiry, bad signatures, unknown recipients, foreign/revoked devices, exhaustion, the batch cap, read-only verify and participant-scoped history/detail pagination, `reviews_flow.rs` covers conflict persistence, all three decisions, vote/recusal rules, chain-bound refusal, listing and cross-allowance counter conflicts, and `chain_flow.rs` drives submission, confirmation-depth gating, settlement, `AlreadyRegistered` handling, retry/exhaustion, open-review blocking, the admin chain retry and the participant-scoped chain-status and reconciliation-history endpoints through a mock `ChainClient`.

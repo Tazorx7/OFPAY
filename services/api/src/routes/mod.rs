@@ -38,7 +38,15 @@ pub fn router(state: AppState) -> Router {
         .route("/transactions/verify", post(transactions::verify))
         .route("/transactions", get(transactions::history))
         .route("/transactions/{tx_id}", get(transactions::detail))
+        .route(
+            "/transactions/{tx_id}/reconciliation",
+            get(transactions::reconciliation),
+        )
         .route("/blockchain/transaction/{tx_id}", get(blockchain::status))
+        .route(
+            "/blockchain/transaction/{tx_id}/retry",
+            post(blockchain::retry),
+        )
         .route("/reviews", get(reviews::list))
         .route("/reviews/{review_id}", get(reviews::detail))
         .route("/reviews/{review_id}/decisions", post(reviews::decide))
