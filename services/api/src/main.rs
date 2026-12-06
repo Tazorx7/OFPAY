@@ -31,6 +31,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.contest_window_secs,
     ));
 
+    // Delete expired idempotency records once per hour (`docs/API.md` §3.4).
+    tokio::spawn(ofpay_api::idempotency::run_cleanup(pool.clone()));
+
     // Submit held outbox rows to the notary and settle confirmed payments.
     match config.chain.clone() {
         Some(chain) => {

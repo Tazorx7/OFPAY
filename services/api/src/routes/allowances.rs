@@ -12,23 +12,22 @@ use axum::response::Response;
 use axum::Json;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use chrono::{Duration, Utc};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx_core::row::Row;
-use uuid::{Uuid, Version};
+use uuid::Uuid;
 
 use crate::auth::AuthenticatedUser;
-use crate::envelope::{created, ok, with_status};
+use crate::envelope::{created, ok};
 use crate::error::{ApiError, ErrorCode};
+use crate::idempotency;
 use crate::state::AppState;
 
 use super::devices::parse_device_id;
 use super::json_body;
 
 const IDEMPOTENCY_SCOPE: &str = "POST /allowances";
-const IDEMPOTENCY_RETENTION_DAYS: i64 = 7;
 const NOT_BEFORE_GRACE_SECS: i64 = 60;
 
 #[derive(Debug, Deserialize)]
@@ -73,8 +72,8 @@ pub async fn issue(
     let request: AllowanceRequest = serde_json::from_value(body.clone())
         .map_err(|error| ApiError::new(ErrorCode::PayloadMalformed, error.to_string()))?;
     let device_id = parse_device_id(&request.device_id)?;
-    let idempotency_key = idempotency_key(&headers)?;
-    let request_hash = canonical_request_hash(&body);
+    let idempotency_key = idempotency::parse_key(&headers)?;
+    let request_hash = idempotency::request_hash(&body);
 
     let mut transaction = state
         .pool
@@ -83,68 +82,21 @@ pub async fn issue(
         .map_err(|error| ApiError::from_db(error, "begin allowance issuance"))?;
 
     let idempotency_row = if let Some(key) = idempotency_key.as_deref() {
-        let expires_at = Utc::now() + Duration::days(IDEMPOTENCY_RETENTION_DAYS);
-        sqlx_core::query::query(
-            "INSERT INTO idempotency_keys \
-             (id, user_id, device_id, scope, key, request_hash, expires_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7) \
-             ON CONFLICT (user_id, device_id, scope, key) DO NOTHING",
+        let claim = idempotency::claim(
+            &mut transaction,
+            user.user_id,
+            device_id,
+            IDEMPOTENCY_SCOPE,
+            key,
+            &request_hash,
         )
-        .bind(Uuid::new_v4())
-        .bind(user.user_id)
-        .bind(device_id)
-        .bind(IDEMPOTENCY_SCOPE)
-        .bind(key)
-        .bind(request_hash.as_slice())
-        .bind(expires_at)
-        .execute(&mut *transaction)
-        .await
-        .map_err(|error| ApiError::from_db(error, "insert idempotency key"))?;
+        .await?;
 
-        let row = sqlx_core::query::query(
-            "SELECT id, request_hash, status_code, response FROM idempotency_keys \
-             WHERE user_id = $1 AND device_id = $2 AND scope = $3 AND key = $4 \
-             FOR UPDATE",
-        )
-        .bind(user.user_id)
-        .bind(device_id)
-        .bind(IDEMPOTENCY_SCOPE)
-        .bind(key)
-        .fetch_one(&mut *transaction)
-        .await
-        .map_err(|error| ApiError::from_db(error, "select idempotency key"))?;
-
-        let stored_hash: Vec<u8> = row
-            .try_get("request_hash")
-            .map_err(|_| ApiError::internal("could not read the idempotency record"))?;
-        if stored_hash.as_slice() != request_hash.as_slice() {
-            return Err(ApiError::new(
-                ErrorCode::IdempotencyConflict,
-                "Idempotency-Key was reused with a different request body",
-            ));
+        if let Some(response) = claim.completed_response_with(StatusCode::CREATED)? {
+            return Ok(response);
         }
 
-        let status_code: Option<i16> = row
-            .try_get("status_code")
-            .map_err(|_| ApiError::internal("could not read the idempotency record"))?;
-        let stored: Option<String> = row
-            .try_get("response")
-            .map_err(|_| ApiError::internal("could not read the idempotency record"))?;
-
-        if let (Some(status_code), Some(stored)) = (status_code, stored) {
-            let data: Value = serde_json::from_str(&stored)
-                .map_err(|_| ApiError::internal("stored idempotent response is not valid JSON"))?;
-            let status = u16::try_from(status_code)
-                .ok()
-                .and_then(|code| StatusCode::from_u16(code).ok())
-                .unwrap_or(StatusCode::CREATED);
-            return Ok(with_status(status, data));
-        }
-
-        Some(
-            row.try_get::<Uuid, _>("id")
-                .map_err(|_| ApiError::internal("could not read the idempotency record"))?,
-        )
+        Some(claim)
     } else {
         None
     };
@@ -332,18 +284,10 @@ pub async fn issue(
         issuer_key_id: hex::encode(issuer_key_id),
     };
 
-    if let Some(row_id) = idempotency_row {
-        let stored = serde_json::to_string(&response)
-            .map_err(|_| ApiError::internal("could not store the idempotent response"))?;
-        sqlx_core::query::query(
-            "UPDATE idempotency_keys SET status_code = $2, response = $3 WHERE id = $1",
-        )
-        .bind(row_id)
-        .bind(StatusCode::CREATED.as_u16() as i16)
-        .bind(stored)
-        .execute(&mut *transaction)
-        .await
-        .map_err(|error| ApiError::from_db(error, "store idempotent response"))?;
+    if let Some(claim) = idempotency_row {
+        let data = serde_json::to_value(&response)
+            .map_err(|_| ApiError::internal("could not serialise the idempotent response"))?;
+        idempotency::store_response(&mut transaction, claim.id, StatusCode::CREATED, &data).await?;
     }
 
     transaction
@@ -424,41 +368,10 @@ pub async fn active(
     Ok(ok(ActiveAllowancesResponse { allowances }))
 }
 
-/// `Idempotency-Key` must be a UUID v4; absent means "no replay protection".
-fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
-    let Some(value) = headers.get("idempotency-key") else {
-        return Ok(None);
-    };
-    let raw = value
-        .to_str()
-        .map_err(|_| malformed_header("Idempotency-Key must be ASCII"))?;
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return Err(malformed_header("Idempotency-Key must not be empty"));
-    }
-    let id =
-        Uuid::parse_str(raw).map_err(|_| malformed_header("Idempotency-Key must be a UUID v4"))?;
-    if id.get_version() != Some(Version::Random) {
-        return Err(malformed_header("Idempotency-Key must be a UUID v4"));
-    }
-    Ok(Some(raw.to_ascii_lowercase()))
-}
-
-fn malformed_header(reason: &'static str) -> ApiError {
-    ApiError::new(ErrorCode::PayloadMalformed, reason)
-        .with_details(serde_json::json!({ "field": "Idempotency-Key" }))
-}
-
-/// Canonical request hash for replay detection. `serde_json` maps are sorted
-/// by key by default, so this matches the "sorted keys, body only" rule.
-fn canonical_request_hash(body: &Value) -> [u8; 32] {
-    let canonical = serde_json::to_vec(body).expect("a JSON value always serialises");
-    payment_engine::sha256(&canonical)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::idempotency::{parse_key, request_hash};
 
     #[test]
     fn canonical_hash_ignores_key_order_and_is_stable() {
@@ -466,19 +379,19 @@ mod tests {
             serde_json::from_str(r#"{"device_id":"x","amount_minor":3000}"#).expect("json");
         let b: Value =
             serde_json::from_str(r#"{"amount_minor":3000,"device_id":"x"}"#).expect("json");
-        assert_eq!(canonical_request_hash(&a), canonical_request_hash(&b));
+        assert_eq!(request_hash(&a), request_hash(&b));
     }
 
     #[test]
     fn idempotency_keys_must_be_uuid_v4() {
         let mut headers = HeaderMap::new();
-        assert!(idempotency_key(&headers).expect("absent").is_none());
+        assert!(parse_key(&headers).expect("absent").is_none());
 
         headers.insert(
             "idempotency-key",
             Uuid::new_v4().to_string().parse().expect("header"),
         );
-        assert!(idempotency_key(&headers).expect("v4").is_some());
+        assert!(parse_key(&headers).expect("v4").is_some());
 
         headers.insert(
             "idempotency-key",
@@ -487,13 +400,13 @@ mod tests {
                 .expect("header"),
         );
         assert_eq!(
-            idempotency_key(&headers).expect_err("v1").code,
+            parse_key(&headers).expect_err("v1").code,
             ErrorCode::PayloadMalformed
         );
 
         headers.insert("idempotency-key", "not-a-uuid".parse().expect("header"));
         assert_eq!(
-            idempotency_key(&headers).expect_err("bad").code,
+            parse_key(&headers).expect_err("bad").code,
             ErrorCode::PayloadMalformed
         );
     }

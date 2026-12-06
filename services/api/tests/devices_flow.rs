@@ -398,6 +398,81 @@ async fn rotation_retires_the_old_key_and_keeps_the_counter() {
 }
 
 #[tokio::test]
+async fn rotation_overlap_is_bounded_by_live_allowance_expiry() {
+    let pool = pool().await;
+    let app = test_app(pool.clone());
+    let (user_id, token) = register(&app).await;
+    let seed_a = random_seed();
+    let (device_id, key_a) = enrol(&app, &token, user_id, &seed_a).await;
+
+    let wallet_id: Uuid = sqlx_core::query::query("SELECT id FROM wallets WHERE user_id = $1")
+        .bind(user_id)
+        .fetch_one(&pool)
+        .await
+        .expect("wallet")
+        .get("id");
+
+    let now = chrono::Utc::now().timestamp();
+    let expires_at = now + 600;
+    let key_a_bytes = hex::decode(&key_a).expect("key hex");
+    sqlx_core::query::query(
+        "INSERT INTO offline_allowances \
+         (allowance_id, nonce, wallet_id, device_id, key_id, issuer_key_id, \
+          max_amount_minor, consumed_minor, mode, not_before, expires_at, signature) \
+         VALUES ($1, $2, $3, $4, $5, $6, 5000, 0, 'multi_spend', $7, $8, $9)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(random_seed().to_vec())
+    .bind(wallet_id)
+    .bind(device_id)
+    .bind(key_a_bytes.clone())
+    .bind(random_seed()[..8].to_vec())
+    .bind(now - 60)
+    .bind(expires_at)
+    .bind(vec![0u8; 64])
+    .execute(&pool)
+    .await
+    .expect("insert allowance");
+
+    let seed_b = random_seed();
+    let nonce = challenge(&app, &token).await;
+    let (key_b, public_key_b64, public_key) = key_material(&seed_b);
+    let proof = sign_challenge(&seed_b, user_id, device_id, public_key, &nonce);
+    let (status, _, body) = call(
+        &app,
+        "POST",
+        &format!("/devices/{device_id}/keys"),
+        Some(&token),
+        Some(json!({
+            "key_id": key_b,
+            "algorithm": "Ed25519",
+            "public_key_b64": public_key_b64,
+            "proof_b64": proof
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let valid_to: Option<chrono::DateTime<chrono::Utc>> = sqlx_core::query::query(
+        "SELECT valid_to FROM device_public_keys WHERE device_id = $1 AND key_id = $2",
+    )
+    .bind(device_id)
+    .bind(key_a_bytes)
+    .fetch_one(&pool)
+    .await
+    .expect("old key")
+    .get("valid_to");
+    let valid_to = valid_to.expect("retired key keeps a bounded overlap");
+    let expected =
+        chrono::DateTime::<chrono::Utc>::from_timestamp(expires_at, 0).expect("timestamp");
+    assert!(
+        (valid_to - expected).num_seconds().abs() <= 2,
+        "valid_to {valid_to} should track the allowance expiry {expected}"
+    );
+    assert!(valid_to < chrono::Utc::now() + chrono::Duration::hours(24));
+}
+
+#[tokio::test]
 async fn rotation_rejects_unknown_foreign_and_revoked_devices() {
     let pool = pool().await;
     let app = test_app(pool.clone());
