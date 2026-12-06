@@ -43,16 +43,16 @@ ofpay/
 │   └── ci/                            # DevOps — compose/CI support
 ├── scripts/                           # C + DevOps — ci-local.sh
 └── .github/                           # governance
-    └── workflows/                     # DevOps — required ci-gate checks
+    └── workflows/                     # DevOps — required ci-gate checks + weekly audit
 ```
 
-Root-level files (`README.md`, `LICENSE`, `.gitignore`, `.env.example`, `Cargo.toml`, `CONTRIBUTING.md`) are shared and stay at the root; they are not workstream-owned directories. `.env` and generated deployment material are ignored by Git.
+Root-level files (`README.md`, `LICENSE`, `.gitignore`, `.env.example`, `Cargo.toml`, `CONTRIBUTING.md`, `osv-scanner.toml`) are shared and stay at the root; they are not workstream-owned directories. `.env` and generated deployment material are ignored by Git.
 
 ## Collision rules
 
 1. **Write inside your own folder.** Cross-folder edits go through a PR that tags the owning workstream.
 2. **`tests/vectors/v1/` is frozen.** Only the engine generator writes it; all layers consume it. A schema change creates `v2/`, never edits `v1/`.
 3. **`docs/` is contract territory.** PRD §§20–21, `API.md`, `architecture.md` and `threat-model.md` are binding; changing them needs group agreement, not a solo edit. `FFI.md` documents the implemented ABI and must be updated alongside any ABI change.
-4. **`.github/workflows/` is DevOps-owned.** Do not weaken `ci-gate`.
+4. **`.github/workflows/` is DevOps-owned.** Do not weaken `ci-gate` or the weekly scheduled audit.
 5. **Every feature branch starts from `master`; PRs target `master`.** `main` moves only via a promotion PR.
 6. CODEOWNERS currently requests all write collaborators on every PR. It is not yet routed by folder; per-folder rules require an explicit workstream-to-person mapping decision.

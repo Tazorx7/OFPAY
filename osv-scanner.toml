@@ -1,0 +1,14 @@
+# Allowlist for the scheduled OSV-Scanner run
+# (`.github/workflows/scheduled-audit.yml`).
+#
+# `cargo audit` reports these advisories as warnings and still exits 0, but
+# OSV-Scanner exits non-zero on any match, so each entry needs an explicit
+# reason and expiry. Re-review an entry when `ignoreUntil` passes: the scan
+# starts failing again then.
+#
+# Keep this list minimal. An ignore is an accepted risk, not a fix.
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+reason = "chrono 0.4.45 is unmaintained (no known vulnerability and no fixed upgrade). The API only formats timestamps with it; replacing the crate is tracked in the Rust workstream."
+ignoreUntil = 2027-06-01

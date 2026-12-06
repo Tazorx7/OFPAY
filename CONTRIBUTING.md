@@ -47,6 +47,7 @@ After each promotion, `main` and `master` must have **identical content** (GitHu
 5. Keep PRs focused and describe what changed, how you tested it, and which PRD requirement it supports.
 6. Do not force-push to `main` or `master`. Force pushes are blocked.
 7. CI is live (`.github/workflows/ci.yml`, required `ci-gate`). Do not try to merge with failing checks.
+8. A separate weekly scheduled audit (`.github/workflows/scheduled-audit.yml`) runs `cargo audit`, OSV-Scanner over every dependency lockfile, and Slither on the contracts. It is advisory and not part of `ci-gate`; treat a red run as a prompt to open a fix PR. Accepted OSV advisories are listed in `osv-scanner.toml`.
 
 ## Copilot and AI agents are not contributors
 
