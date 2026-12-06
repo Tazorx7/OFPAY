@@ -1,6 +1,6 @@
 # OFPAY architecture (agreed P0 and P1 decisions)
 
-**Status:** agreed P0 and P1 decisions (see `PRD.md` §§20–21). This refines PRD §§6, 8, 12 and 14. The **payment engine, its FFI layer, golden vectors, CI and the Solidity notary are implemented**; the API foundation plus devices, allowances, allowance reserve release, sync admission, review persistence and decisions, verify/history reads, app admins and the held outbox are implemented in `services/api/`, together with the chain worker, confirmation settlement and per-transaction chain status; reconciliation history and an admin retry for chain-exhausted rows are not yet. The §5 blockchain gate is **reaffirmed**: Besu/QBFT stays in the MVP; production infrastructure will be added later by DevOps.
+**Status:** agreed P0 and P1 decisions (see `PRD.md` §§20–21). This refines PRD §§6, 8, 12 and 14. The **payment engine, its FFI layer, golden vectors, CI and the Solidity notary are implemented**; the API foundation plus devices, allowances, allowance reserve release, sync admission, review persistence and decisions, verify/history reads, app admins, the held outbox, the chain worker, confirmation settlement, per-transaction chain status, reconciliation history (with an hourly idempotency-record sweep) and an admin retry for chain-exhausted rows are implemented in `services/api/`. The §5 blockchain gate is **reaffirmed**: Besu/QBFT stays in the MVP; production infrastructure will be added later by DevOps.
 
 ## 1. Components and boundaries
 
@@ -74,7 +74,7 @@ Sender checks allowance locally (signature, advisory expiry, amount ≤ remainin
 4. Exceptions map to P0 #1 codes: exact duplicate → prior status; different payload / counter replay / exhaustion → conflict; expiry/bad signature → terminal rejection. Idempotency rows live 7 days; replays of status endpoints recompute current state.
 5. Conflicting claims freeze both outbox rows and set `REVIEW_REQUIRED`; unused reserve stays frozen.
 
-Implementation status: `POST /transactions/sync` accepts `{batch_id, items:[{tx_id, qr_b64}]}`. Items are processed in request order, each in its own DB transaction. `POST /transactions/verify` runs the same engine checks without writing, and `GET /transactions` / `GET /transactions/{tx_id}` expose participant-scoped history and detail. The route resolves the issuer/device keys and allowance state, calls `payment_engine::sync::evaluate_sync`, advances `devices.last_counter`, updates `offline_allowances.consumed_minor`, inserts `transactions` + a `blockchain_outbox` row at `status='held'` for the contest window, and appends a reconciliation event. Identical `tx_id` replays return the stored state with `DUPLICATE_TX`; counter/exhaustion conflicts are **frozen as reviews** (§4.5) with both claims and a `review_id`. The sender reserve stays reserved at sync time; the chain worker (§4.7) submits the held row and settlement moves the reserve on confirmation.
+Implementation status: `POST /transactions/sync` accepts `{batch_id, items:[{tx_id, qr_b64}]}` and an optional `Idempotency-Key` scoped to `(user_id, sender_device_id, route, key)`; an identical replay is recomputed from DB (per-item `tx_id` uniqueness prevents double effects) and a reused key with a different body is `IDEMPOTENCY_CONFLICT`. Items are processed in request order, each in its own DB transaction. `POST /transactions/verify` runs the same engine checks without writing, and `GET /transactions` / `GET /transactions/{tx_id}` expose participant-scoped history and detail. The route resolves the issuer/device keys and allowance state, calls `payment_engine::sync::evaluate_sync`, advances `devices.last_counter`, updates `offline_allowances.consumed_minor`, inserts `transactions` + a `blockchain_outbox` row at `status='held'` for the contest window, and appends a reconciliation event. Identical `tx_id` replays return the stored state with `DUPLICATE_TX`; counter/exhaustion conflicts are **frozen as reviews** (§4.5) with both claims and a `review_id`. The sender reserve stays reserved at sync time; the chain worker (§4.7) submits the held row and settlement moves the reserve on confirmation.
 
 ### 4.5 Review and settlement (P0 #7, P1 #5)
 
@@ -82,7 +82,7 @@ A review requires **2 of 3 designated app admins** (bootstrap names `Tazorx7`, `
 
 ### 4.6 Key rotation and revocation (P1 #3)
 
-`POST /devices/{device_id}/keys` (user, new-key challenge proof) rotates the active key with bounded overlap: the old key still verifies its existing allowances until `min(24h, allowance.expires_at)` but cannot sign new payments. `POST /devices/{device_id}/revoke` (app admin) immediately invalidates the device and all its keys. The device-wide counter continues across a same-device rotation; a new `device_id` starts a new lineage. Rotation and revocation are implemented in the Axum service: old keys are `retired` with a 24 h `valid_to` upper bound, revocation closes all keys and appends an event. Tightening the overlap to `min(24h, allowance.expires_at)` is still pending.
+`POST /devices/{device_id}/keys` (user, new-key challenge proof) rotates the active key with bounded overlap: the old key still verifies its existing allowances until `min(24h, allowance.expires_at)` but cannot sign new payments. `POST /devices/{device_id}/revoke` (app admin) immediately invalidates the device and all its keys. The device-wide counter continues across a same-device rotation; a new `device_id` starts a new lineage. Rotation and revocation are implemented in the Axum service: the retired key's `valid_to` is `min(now()+24h, latest live allowance expiry for that key)`, or `now()` when it has no live allowance, and revocation closes all keys and appends an event.
 
 ### 4.7 Chain worker (P0 #9, P1 #5)
 
@@ -97,7 +97,8 @@ Claim ready outbox rows with `FOR UPDATE SKIP LOCKED`; stale `locked_at` reclaim
 
 - `AlreadyRegistered` (a mapping-hash duplicate revert) counts as final success without a new hash; the worker confirms `isRegistered` before trusting the revert, so it never settles an unrelated collision. `blockchain_records.blockchain_tx_hash` is nullable for this path.
 - Submitted rows are polled every 5 s. A successful receipt settles once the head is at least `confirmations - 1` blocks past the inclusion block (default 1 block: QBFT finality); the settlement transaction moves `reserved_minor → available_minor`, sets the transaction `RECONCILED`, the outbox `confirmed` and the chain record `confirmed`, and cannot run twice.
-- Failure → backoff 10s/1m/5m/15m/1h, 5 attempts; exhaustion → outbox `review`, transaction `REVIEW_REQUIRED` with `failure_code='CHAIN_RETRY_EXHAUSTED'`. **No admin retry endpoint exists for this state yet.** Chain failures never roll back DB validation.
+- Failure → backoff 10s/1m/5m/15m/1h, 5 attempts; exhaustion → outbox `review`, transaction `REVIEW_REQUIRED` with `failure_code='CHAIN_RETRY_EXHAUSTED'`. An app admin can re-arm the row via `POST /blockchain/transaction/{tx_id}/retry` (outbox `review → held`, attempts reset, transaction back to `BLOCKCHAIN_SUBMISSION`, `chain_retry_requested` event). Chain failures never roll back DB validation.
+- `GET /transactions/{tx_id}/reconciliation` returns the transaction's `reconciliation_events` oldest-first to a participant (sender or recipient), and `404` otherwise.
 - The JSON-RPC client uses hyper (no `reqwest`). RLP encoding, EIP-155 signing, Keccak selectors and the address derivation are unit-tested, including a reference transaction vector; the state machine is driven end-to-end with an in-process mock client. Local deployment and smoke-test steps are in [`blockchain/README.md`](../blockchain/README.md).
 
 ### 4.8 Release job
@@ -115,7 +116,7 @@ CREATED → LOCALLY_VERIFIED → PENDING_SYNC → SERVER_VALIDATION
     BLOCKCHAIN_SUBMISSION → REVIEW_REQUIRED (chain retry exhaustion)
 ```
 
-Mobile sees the PRD states plus coarse `chain_status` (`held`, `submitted`, `confirming`, `confirmed`, `failed`, `review`). Terminal states are immutable except an explicit admin decision out of `REVIEW_REQUIRED`; chain-exhausted rows currently need the documented manual recovery because no admin retry endpoint exists yet.
+Mobile sees the PRD states plus coarse `chain_status` (`held`, `submitted`, `confirming`, `confirmed`, `failed`, `review`). Terminal states are immutable except an explicit admin decision out of `REVIEW_REQUIRED`; a chain-exhausted row (`REVIEW_REQUIRED` + outbox `review`) can be re-armed by an app admin with `POST /blockchain/transaction/{tx_id}/retry`.
 
 ## 6. Consistency guarantees
 
