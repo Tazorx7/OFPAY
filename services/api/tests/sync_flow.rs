@@ -283,6 +283,36 @@ async fn sync(
     (status, body)
 }
 
+async fn sync_with_idempotency(
+    app: &Router,
+    token: &str,
+    key: &str,
+    batch_id: Uuid,
+    items: Vec<Value>,
+) -> (StatusCode, Value) {
+    let builder = Request::builder()
+        .method("POST")
+        .uri("/transactions/sync")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header("Idempotency-Key", key)
+        .header(header::CONTENT_TYPE, "application/json");
+    let body = json!({ "batch_id": batch_id, "items": items });
+    let response = app
+        .clone()
+        .oneshot(builder.body(Body::from(body.to_string())).expect("request"))
+        .await
+        .expect("router response");
+    let status = response.status();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    let json: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, json)
+}
+
 fn item(tx_id: &str, qr_b64: &str) -> Value {
     json!({ "tx_id": tx_id, "qr_b64": qr_b64 })
 }
@@ -357,6 +387,75 @@ async fn accepted_item_is_held_and_duplicate_replay_returns_prior_status() {
             .expect("count")
             .get("n");
     assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn sync_idempotency_key_replays_from_db_and_rejects_a_changed_body() {
+    let pool = pool().await;
+    let app = app(AppState::new(pool.clone(), test_config(100)));
+    let (user_id, wallet_id, token) = register(&app, &phone()).await;
+    let (_, recipient_wallet_id, _) = register(&app, &phone()).await;
+    let (device_id, device_seed) = enrol_device(&app, user_id, &token).await;
+    let allowance = issue_allowance(&app, &token, device_id, wallet_id, device_seed, 5_000).await;
+
+    let payment = payment_for(
+        &allowance,
+        recipient_wallet_id,
+        3_000,
+        1,
+        allowance.expires_at - 1,
+    );
+    let (tx_id, qr_b64) = signed_qr(&allowance, device_seed, &payment);
+    let batch_id = Uuid::new_v4();
+    let key = Uuid::new_v4().to_string();
+
+    let (status, body) =
+        sync_with_idempotency(&app, &token, &key, batch_id, vec![item(&tx_id, &qr_b64)]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        item_status(&body, &tx_id)["status"],
+        "BLOCKCHAIN_SUBMISSION"
+    );
+
+    // Same key and body: the item is reprocessed from DB, so it is now a
+    // duplicate, and the effects are not applied twice.
+    let (status, body) =
+        sync_with_idempotency(&app, &token, &key, batch_id, vec![item(&tx_id, &qr_b64)]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(item_status(&body, &tx_id)["code"], "DUPLICATE_TX");
+
+    let count: i64 =
+        sqlx_core::query::query("SELECT count(*) AS n FROM transactions WHERE tx_id = $1")
+            .bind(&tx_id)
+            .fetch_one(&pool)
+            .await
+            .expect("count")
+            .get("n");
+    assert_eq!(count, 1);
+
+    // Same key under a different body is rejected before any item is touched.
+    let (status, body) = sync_with_idempotency(
+        &app,
+        &token,
+        &key,
+        Uuid::new_v4(),
+        vec![item(&tx_id, &qr_b64)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "IDEMPOTENCY_CONFLICT");
+
+    // A malformed key is a client error, not a silent no-op.
+    let (status, body) = sync_with_idempotency(
+        &app,
+        &token,
+        "not-a-uuid",
+        batch_id,
+        vec![item(&tx_id, &qr_b64)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "PAYLOAD_MALFORMED");
 }
 
 #[tokio::test]

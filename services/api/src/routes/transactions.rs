@@ -14,6 +14,7 @@
 
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::Json;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
@@ -63,12 +64,22 @@ pub struct SyncItemResult {
 
 /// `POST /transactions/sync` — one 200 response for a valid batch; per-item
 /// outcomes never abort the rest of the batch.
+///
+/// `Idempotency-Key` is scoped to
+/// `(user_id, sender_device_id, "POST /transactions/sync", key)`. The device is
+/// the sender of the first item whose QR decodes; a batch with no decodable
+/// item is not recorded. Replays re-run the items — the per-item `tx_id`
+/// uniqueness is what prevents double effects — so the response reflects
+/// current DB state; the stored copy is audit-only.
 pub async fn sync(
     State(state): State<AppState>,
     user: AuthenticatedUser,
-    body: Result<Json<SyncRequest>, JsonRejection>,
+    headers: HeaderMap,
+    body: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let Json(request) = json_body(body)?;
+    let Json(body) = json_body(body)?;
+    let request: SyncRequest = serde_json::from_value(body.clone())
+        .map_err(|error| ApiError::new(ErrorCode::PayloadMalformed, error.to_string()))?;
     let batch_id = parse_batch_id(&request.batch_id)?;
 
     if request.items.len() > state.config.max_sync_batch {
@@ -81,16 +92,99 @@ pub async fn sync(
         ));
     }
 
+    let claim = claim_sync_key(&state, &user, &headers, &body, &request.items).await?;
+
     let mut results = Vec::with_capacity(request.items.len());
     for item in request.items {
         results.push(process_item(&state, &user, batch_id, item).await);
     }
 
-    Ok(ok(SyncResponse {
+    let response = SyncResponse {
         batch_id,
         items: results,
-    }))
+    };
+
+    // The stored response is audit-only: a replay above still reprocesses the
+    // items so the caller sees the real, current per-item state.
+    if let Some(claim) = claim {
+        let mut transaction = state
+            .pool
+            .begin()
+            .await
+            .map_err(|error| ApiError::from_db(error, "begin sync idempotency record"))?;
+        let data = serde_json::to_value(&response)
+            .map_err(|_| ApiError::internal("could not serialise the sync response"))?;
+        crate::idempotency::store_response(&mut transaction, claim.id, StatusCode::OK, &data)
+            .await?;
+        transaction
+            .commit()
+            .await
+            .map_err(|error| ApiError::from_db(error, "commit sync idempotency record"))?;
+    }
+
+    Ok(ok(response))
 }
+
+/// Claims the sync `Idempotency-Key`, if present and scoped to a decodable
+/// sender device. A reused key with a different body is `IDEMPOTENCY_CONFLICT`.
+async fn claim_sync_key(
+    state: &AppState,
+    user: &AuthenticatedUser,
+    headers: &HeaderMap,
+    body: &serde_json::Value,
+    items: &[SyncItem],
+) -> Result<Option<crate::idempotency::Claim>, ApiError> {
+    let Some(key) = crate::idempotency::parse_key(headers)? else {
+        return Ok(None);
+    };
+    let Some(device_id) = first_decodable_device(items) else {
+        return Ok(None);
+    };
+    // Only record keys for a device this caller actually owns; otherwise let the
+    // per-item checks reject the batch instead of failing an FK on the record.
+    let owned = sqlx_core::query::query("SELECT 1 FROM devices WHERE id = $1 AND user_id = $2")
+        .bind(device_id)
+        .bind(user.user_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(|error| ApiError::from_db(error, "check sync idempotency device"))?;
+    if owned.is_none() {
+        return Ok(None);
+    }
+    let request_hash = crate::idempotency::request_hash(body);
+
+    let mut transaction = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::from_db(error, "begin sync idempotency claim"))?;
+    let claim = crate::idempotency::claim(
+        &mut transaction,
+        user.user_id,
+        device_id,
+        SYNC_IDEMPOTENCY_SCOPE,
+        &key,
+        &request_hash,
+    )
+    .await?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| ApiError::from_db(error, "commit sync idempotency claim"))?;
+    Ok(Some(claim))
+}
+
+/// The sender device of the first item whose QR decodes to a UUID, mirroring
+/// the decoding `process_item` does. Used only to scope the idempotency record.
+fn first_decodable_device(items: &[SyncItem]) -> Option<Uuid> {
+    items.iter().find_map(|item| {
+        let bytes = decode_qr_b64(&item.qr_b64).ok()?;
+        let qr = payment_engine::decode_qr(&bytes).ok()?;
+        Uuid::from_slice(&qr.payment.sender_device_id).ok()
+    })
+}
+
+const SYNC_IDEMPOTENCY_SCOPE: &str = "POST /transactions/sync";
 
 async fn process_item(
     state: &AppState,
@@ -1332,6 +1426,98 @@ pub async fn detail(
             .try_get("outbox_status")
             .map_err(|_| ApiError::internal("could not read the transaction"))?,
     }))
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReconciliationResponse {
+    pub tx_id: String,
+    pub events: Vec<ReconciliationEvent>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReconciliationEvent {
+    pub id: Uuid,
+    pub event_type: String,
+    pub from_state: Option<String>,
+    pub to_state: Option<String>,
+    pub actor_user: Option<Uuid>,
+    pub detail: serde_json::Value,
+    pub created_at: DateTime<Utc>,
+}
+
+/// `GET /transactions/{tx_id}/reconciliation` — append-only audit trail for a
+/// transaction the caller is party to, oldest first.
+pub async fn reconciliation(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+    Path(raw_tx_id): Path<String>,
+) -> Result<Response, ApiError> {
+    let tx_id = raw_tx_id.trim().to_owned();
+    if !is_tx_id(&tx_id) {
+        return Err(ApiError::new(
+            ErrorCode::PayloadMalformed,
+            "tx_id must be a lower-case 64-character hex SHA-256",
+        )
+        .with_details(serde_json::json!({ "field": "tx_id" })));
+    }
+
+    let exists = sqlx_core::query::query(
+        "SELECT 1 FROM transactions t \
+         JOIN wallets sw ON sw.id = t.sender_wallet_id \
+         JOIN wallets rw ON rw.id = t.recipient_wallet_id \
+         WHERE t.tx_id = $1 AND (sw.user_id = $2 OR rw.user_id = $2)",
+    )
+    .bind(&tx_id)
+    .bind(user.user_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|error| ApiError::from_db(error, "check reconciliation visibility"))?;
+
+    if exists.is_none() {
+        return Err(ApiError::new(
+            ErrorCode::NotFound,
+            "transaction not found for this account",
+        ));
+    }
+
+    let rows = sqlx_core::query::query(
+        "SELECT id, event_type, from_state, to_state, actor_user, detail, created_at \
+         FROM reconciliation_events WHERE tx_id = $1 \
+         ORDER BY created_at ASC, id ASC",
+    )
+    .bind(&tx_id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|error| ApiError::from_db(error, "select reconciliation events"))?;
+
+    let mut events = Vec::with_capacity(rows.len());
+    for row in &rows {
+        events.push(ReconciliationEvent {
+            id: row
+                .try_get("id")
+                .map_err(|_| ApiError::internal("could not read a reconciliation event"))?,
+            event_type: row
+                .try_get("event_type")
+                .map_err(|_| ApiError::internal("could not read a reconciliation event"))?,
+            from_state: row
+                .try_get("from_state")
+                .map_err(|_| ApiError::internal("could not read a reconciliation event"))?,
+            to_state: row
+                .try_get("to_state")
+                .map_err(|_| ApiError::internal("could not read a reconciliation event"))?,
+            actor_user: row
+                .try_get("actor_user")
+                .map_err(|_| ApiError::internal("could not read a reconciliation event"))?,
+            detail: row
+                .try_get("detail")
+                .map_err(|_| ApiError::internal("could not read a reconciliation event"))?,
+            created_at: row
+                .try_get("created_at")
+                .map_err(|_| ApiError::internal("could not read a reconciliation event"))?,
+        });
+    }
+
+    Ok(ok(ReconciliationResponse { tx_id, events }))
 }
 
 fn summary_from_row(row: &sqlx_postgres::PgRow) -> Result<TransactionSummary, ApiError> {
