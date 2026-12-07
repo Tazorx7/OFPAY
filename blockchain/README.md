@@ -193,6 +193,12 @@ printf '%s\n' "$BACKEND_SIGNER_ADDRESS"
 The chain ID must be `1337`, and the final two backend-signer addresses must
 match exactly.
 
+The private key is needed by the Foundry deploy script and is acceptable in a
+local devnet `.env`. A deployment keeps it in Vault instead: the API reads it
+from `OFPAY_VAULT_*` (see the *Signer key* section of
+[`services/api/README.md`](../services/api/README.md#signer-key)) and only
+`BACKEND_SIGNER_ADDRESS` is public.
+
 ### Compile, test, and deploy
 
 ```bash
@@ -257,10 +263,14 @@ With those values in `.env` the Axum service starts the chain worker
 outbox rows with `registerTransaction(bytes32)`, polls receipts every 5 s, and
 settles a payment once its receipt is mined — one inclusion block is enough under
 QBFT finality. `OFPAY_CHAIN_CONFIRMATIONS` (default 1) and
-`OFPAY_CHAIN_GAS_LIMIT` (default 100,000) tune the worker. If any of
-`BESU_RPC_URL`, `OFPAY_NOTARY_ADDRESS` or `BACKEND_SIGNER_PRIVATE_KEY` is missing
-the worker is disabled and the API logs a warning; a partial set is a startup
-error. The worker requires no `forge`/`cast` at runtime.
+`OFPAY_CHAIN_GAS_LIMIT` (default 100,000) tune the worker. Without
+`BESU_RPC_URL`, `OFPAY_NOTARY_ADDRESS` and a signer source the worker is
+disabled and the API logs a warning; a partial set is a startup error. The signer
+is either `BACKEND_SIGNER_PRIVATE_KEY` (as above, local development) or Vault —
+deployments set `OFPAY_VAULT_ADDR` and a credential instead, so the key never
+enters the API environment; see the *Signer key* section of
+[`services/api/README.md`](../services/api/README.md#signer-key). The worker
+requires no `forge`/`cast` at runtime.
 
 ### Integrity audit
 

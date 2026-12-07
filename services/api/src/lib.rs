@@ -17,6 +17,7 @@ pub mod idempotency;
 pub mod release;
 pub mod routes;
 pub mod state;
+pub mod vault;
 
 pub use config::Config;
 pub use error::{ApiError, ErrorCode};

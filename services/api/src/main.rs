@@ -40,8 +40,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tokio::spawn(ofpay_api::chain::run(pool.clone(), chain));
         }
         None => tracing::warn!(
-            "chain worker disabled: set BESU_RPC_URL, OFPAY_NOTARY_ADDRESS and \
-             BACKEND_SIGNER_PRIVATE_KEY to enable settlement"
+            "chain worker disabled: set BESU_RPC_URL and OFPAY_NOTARY_ADDRESS plus \
+             BACKEND_SIGNER_PRIVATE_KEY (dev) or OFPAY_VAULT_ADDR (Vault) to enable settlement"
         ),
     }
 

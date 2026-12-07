@@ -34,16 +34,57 @@ Every response is `{ "data" | "error", "meta": { "request_id", "server_time" } }
 and carries the same `x-request-id` header.
 
 The binary also starts the allowance reserve-release scan every 30 s (§4.8 of
-[`docs/architecture.md`](../../docs/architecture.md)). When `BESU_RPC_URL`,
-`OFPAY_NOTARY_ADDRESS` and `BACKEND_SIGNER_PRIVATE_KEY` are all set it starts the
+[`docs/architecture.md`](../../docs/architecture.md)). When `BESU_RPC_URL` and
+`OFPAY_NOTARY_ADDRESS` are set together with one signer source it starts the
 chain worker too (§4.7): it submits held outbox rows to the notary and settles
 each payment on confirmation. It also runs the DB↔chain integrity audit every
 `OFPAY_CHAIN_AUDIT_INTERVAL_SECS` (default 300; `0` disables it) and logs every
 discrepancy; `GET /blockchain/audit` runs the same check for an app admin on
 demand. Every `OFPAY_CHAIN_CHECKPOINT_INTERVAL_SECS` (default 900; `0` disables
 it) it anchors the reconciled `tx_id` set on the notary as a linked checkpoint;
-`GET /blockchain/checkpoints` lists them. Without all three chain settings the
-worker stays off and the service logs a warning.
+`GET /blockchain/checkpoints` lists them. Without a complete chain configuration
+(RPC, notary and one signer source) the worker stays off and the service logs a
+warning.
+
+### Signer key
+
+The worker signs with the account the notary whitelists as `backendSigner`, so
+that key is a production secret. It comes from one of two places:
+
+- **Vault (deployments).** `OFPAY_VAULT_ADDR` plus `OFPAY_VAULT_TOKEN` (or
+  `OFPAY_VAULT_TOKEN_FILE`, e.g. a Vault Agent or container secret), or
+  `OFPAY_VAULT_ROLE_ID` + `OFPAY_VAULT_SECRET_ID` for AppRole. The key is read
+  once at startup from `OFPAY_VAULT_SIGNER_PATH`
+  (`secret/data/ofpay/backend-signer`, KV v1 and v2 both accepted), field
+  `OFPAY_VAULT_SIGNER_FIELD` (`private_key`). Every read is a Vault audit event;
+  the value never enters the environment, an image or this repository.
+- **Inline (local development only).** `BACKEND_SIGNER_PRIVATE_KEY`, a 32-byte
+  hex key, as in [`blockchain/README.md`](../../blockchain/README.md).
+
+Setting both is a startup error. Set `BACKEND_SIGNER_ADDRESS` to have the worker
+refuse a key that does not derive the expected address. Reach Vault over
+loopback or through a Vault Agent — the API has no TLS client for it.
+
+Provisioning on a KV v2 mount called `secret/`:
+
+```bash
+vault kv put secret/ofpay/backend-signer private_key=0x<32-byte-hex>
+
+vault policy write ofpay-api - <<'POLICY'
+path "secret/data/ofpay/backend-signer" { capabilities = ["read"] }
+POLICY
+
+vault auth enable approle
+vault write auth/approle/role/ofpay-api token_policies=ofpay-api token_ttl=1h
+vault read -field=role_id auth/approle/role/ofpay-api/role-id
+vault write -force -field=secret_id auth/approle/role/ofpay-api/secret-id
+```
+
+A token from a Vault Agent (`OFPAY_VAULT_TOKEN_FILE`) is the simplest production
+wiring; AppRole suits hosts without an agent. Because the API cannot sign
+secp256k1 inside Vault Transit, the key is present in process memory while the
+worker runs and is zeroized on drop; see limitation 11 in
+[`docs/threat-model.md`](../../docs/threat-model.md).
 
 ## Run
 
@@ -54,6 +95,11 @@ export OFPAY_ISSUER_SEED='<base64-seed>'    # required for POST /allowances
 export OFPAY_ISSUER_KEYS='<base64-pubkey>'  # optional, comma separated
 export OFPAY_CHAIN_CONTEXT=ofpay-devnet # must match signed payments
 export OFPAY_INITIAL_ADMINS='+233...;login=Tazorx7' # optional bootstrap
+# Chain worker (optional). Pick one signer source:
+export BACKEND_SIGNER_PRIVATE_KEY='0x...'   # local development only
+# export OFPAY_VAULT_ADDR=http://127.0.0.1:8200
+# export OFPAY_VAULT_TOKEN_FILE=/run/secrets/vault-token   # or OFPAY_VAULT_TOKEN / AppRole
+# export BACKEND_SIGNER_ADDRESS=0x...        # optional expected signer
 cargo run -p ofpay-api
 ```
 
@@ -107,6 +153,15 @@ DATABASE_URL=postgres://ofpay:ofpay@127.0.0.1:5432/ofpay_test \
 
 It is not part of `ci-gate` because CI has no Besu node; `blockchain/README.md`
 covers generating the network and deploying the contract.
+
+The Vault client is covered without a Vault server: unit tests serve KV v1/v2 and
+AppRole responses from an in-process HTTP server, including the terminal vs
+retryable classification. One opt-in test reads a real Vault; the setup is in
+`tests/vault_live.rs`:
+
+```bash
+cargo test -p ofpay-api --test vault_live -- --ignored live_
+```
 
 ## Not implemented yet
 
