@@ -18,7 +18,9 @@ use sqlx_core::row::Row;
 use uuid::Uuid;
 
 use crate::admin::AppAdmin;
+use crate::audit as chain_audit;
 use crate::auth::AuthenticatedUser;
+use crate::chain::BesuClient;
 use crate::envelope::ok;
 use crate::error::{ApiError, ErrorCode};
 use crate::state::AppState;
@@ -195,4 +197,37 @@ pub async fn retry(
         state: "BLOCKCHAIN_SUBMISSION".to_owned(),
         chain_status: "held".to_owned(),
     }))
+}
+
+/// `GET /blockchain/audit` — app-admin only. Diffs the durable records against
+/// the notary's retained `TransactionRegistered` logs and returns the findings.
+///
+/// This is the on-demand form of the timer that runs inside the chain worker;
+/// it connects to Besu for the request, so it is admin-only and never used by
+/// the payment path. Without a configured chain it is `BLOCKCHAIN_UNAVAILABLE`.
+pub async fn audit(State(state): State<AppState>, _admin: AppAdmin) -> Result<Response, ApiError> {
+    let chain = state.config.chain.clone().ok_or_else(|| {
+        ApiError::new(
+            ErrorCode::BlockchainUnavailable,
+            "chain audit requires BESU_RPC_URL, OFPAY_NOTARY_ADDRESS and \
+             BACKEND_SIGNER_PRIVATE_KEY",
+        )
+    })?;
+
+    let client = BesuClient::connect(&chain).await.map_err(|error| {
+        tracing::warn!(%error, "chain audit could not reach the notary");
+        ApiError::new(
+            ErrorCode::BlockchainUnavailable,
+            "chain audit could not reach the notary",
+        )
+    })?;
+
+    let report = chain_audit::audit(&state.pool, &client)
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "chain audit failed");
+            ApiError::new(ErrorCode::BlockchainUnavailable, "chain audit failed")
+        })?;
+
+    Ok(ok(report))
 }
