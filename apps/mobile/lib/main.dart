@@ -31,7 +31,8 @@ class OfpayApp extends StatelessWidget {
       theme: ThemeData(
         scaffoldBackgroundColor: AppColors.bgPage,
         colorScheme: ColorScheme.fromSeed(seedColor: AppColors.fg),
-        textTheme: GoogleFonts.interTextTheme(Theme.of(context).textTheme).apply(
+        textTheme:
+            GoogleFonts.interTextTheme(Theme.of(context).textTheme).apply(
           bodyColor: AppColors.fg,
           displayColor: AppColors.fg,
         ),
@@ -56,28 +57,44 @@ class WalletScreen extends StatelessWidget {
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  const Text("Wallet", style: TextStyle(color: AppColors.muted)),
+                  const Text("Wallet",
+                      style: TextStyle(color: AppColors.muted)),
                   GestureDetector(
                     onTap: () {
-                      Navigator.push(context, MaterialPageRoute(builder: (context) => const CheckPaymentScreen()));
+                      Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                              builder: (context) =>
+                                  const CheckPaymentScreen()));
                     },
-                    child: const Text("(Test Receiver)", style: TextStyle(color: Colors.blue, fontSize: 12, fontWeight: FontWeight.bold)),
+                    child: const Text("(Test Receiver)",
+                        style: TextStyle(
+                            color: Colors.blue,
+                            fontSize: 12,
+                            fontWeight: FontWeight.bold)),
                   ),
                 ],
               ),
               const SizedBox(height: 8),
-              const Text("Kwame Mensah", style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+              const Text("Kwame Mensah",
+                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
               const SizedBox(height: 16),
               Container(
                 width: double.infinity,
                 padding: const EdgeInsets.all(16),
-                decoration: BoxDecoration(color: Colors.white, border: Border.all(color: AppColors.border), borderRadius: BorderRadius.circular(12)),
+                decoration: BoxDecoration(
+                    color: Colors.white,
+                    border: Border.all(color: AppColors.border),
+                    borderRadius: BorderRadius.circular(12)),
                 child: const Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text("Wallet balance", style: TextStyle(color: AppColors.muted, fontSize: 12)),
+                    Text("Wallet balance",
+                        style: TextStyle(color: AppColors.muted, fontSize: 12)),
                     SizedBox(height: 4),
-                    Text("GH₵ 1,280.50", style: TextStyle(fontWeight: FontWeight.bold, fontSize: 24)),
+                    Text("GH₵ 1,280.50",
+                        style: TextStyle(
+                            fontWeight: FontWeight.bold, fontSize: 24)),
                   ],
                 ),
               ),
@@ -85,17 +102,28 @@ class WalletScreen extends StatelessWidget {
               Container(
                 width: double.infinity,
                 padding: const EdgeInsets.all(16),
-                decoration: BoxDecoration(color: Colors.white, border: Border.all(color: AppColors.border), borderRadius: BorderRadius.circular(12)),
+                decoration: BoxDecoration(
+                    color: Colors.white,
+                    border: Border.all(color: AppColors.border),
+                    borderRadius: BorderRadius.circular(12)),
                 child: const Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text("Available to spend offline", style: TextStyle(color: AppColors.muted, fontSize: 12)),
+                    Text("Available to spend offline",
+                        style: TextStyle(color: AppColors.muted, fontSize: 12)),
                     SizedBox(height: 4),
-                    Text("GH₵ 320.00", style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18)),
+                    Text("GH₵ 320.00",
+                        style: TextStyle(
+                            fontWeight: FontWeight.bold, fontSize: 18)),
                     SizedBox(height: 8),
-                    LinearProgressIndicator(value: 0.64, backgroundColor: AppColors.border, color: AppColors.fg, minHeight: 4),
+                    LinearProgressIndicator(
+                        value: 0.64,
+                        backgroundColor: AppColors.border,
+                        color: AppColors.fg,
+                        minHeight: 4),
                     SizedBox(height: 4),
-                    Text("Of GH₵ 500.00. Expires 5 Dec, 18:00.", style: TextStyle(color: AppColors.muted, fontSize: 10)),
+                    Text("Of GH₵ 500.00. Expires 5 Dec, 18:00.",
+                        style: TextStyle(color: AppColors.muted, fontSize: 10)),
                   ],
                 ),
               ),
@@ -105,9 +133,15 @@ class WalletScreen extends StatelessWidget {
                   Expanded(
                     child: OutlinedButton(
                       onPressed: () {
-                        Navigator.push(context, MaterialPageRoute(builder: (context) => const ReceiveScreen()));
+                        Navigator.push(
+                            context,
+                            MaterialPageRoute(
+                                builder: (context) => const ReceiveScreen()));
                       },
-                      style: OutlinedButton.styleFrom(side: const BorderSide(color: AppColors.border), foregroundColor: AppColors.fg, padding: const EdgeInsets.symmetric(vertical: 16)),
+                      style: OutlinedButton.styleFrom(
+                          side: const BorderSide(color: AppColors.border),
+                          foregroundColor: AppColors.fg,
+                          padding: const EdgeInsets.symmetric(vertical: 16)),
                       child: const Text("↙ Receive"),
                     ),
                   ),
@@ -115,38 +149,59 @@ class WalletScreen extends StatelessWidget {
                   Expanded(
                     child: ElevatedButton(
                       onPressed: () {
-                        Navigator.push(context, MaterialPageRoute(builder: (context) => const PayScreen()));
+                        Navigator.push(
+                            context,
+                            MaterialPageRoute(
+                                builder: (context) => const PayScreen()));
                       },
-                      style: ElevatedButton.styleFrom(backgroundColor: AppColors.fg, foregroundColor: Colors.white, padding: const EdgeInsets.symmetric(vertical: 16)),
+                      style: ElevatedButton.styleFrom(
+                          backgroundColor: AppColors.fg,
+                          foregroundColor: Colors.white,
+                          padding: const EdgeInsets.symmetric(vertical: 16)),
                       child: const Text("↗ Pay"),
                     ),
                   ),
                 ],
               ),
               const SizedBox(height: 24),
-              const Text("Recent activity", style: TextStyle(fontWeight: FontWeight.bold)),
+              const Text("Recent activity",
+                  style: TextStyle(fontWeight: FontWeight.bold)),
               const SizedBox(height: 12),
               Row(
                 children: [
-                  const CircleAvatar(backgroundColor: AppColors.mutedBg, radius: 16, child: Text("AA", style: TextStyle(fontSize: 10))),
+                  const CircleAvatar(
+                      backgroundColor: AppColors.mutedBg,
+                      radius: 16,
+                      child: Text("AA", style: TextStyle(fontSize: 10))),
                   const SizedBox(width: 12),
                   const Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text("Ama Asante", style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
-                      Text("Today, 8:52", style: TextStyle(color: AppColors.muted, fontSize: 12)),
+                      Text("Ama Asante",
+                          style: TextStyle(
+                              fontWeight: FontWeight.bold, fontSize: 14)),
+                      Text("Today, 8:52",
+                          style:
+                              TextStyle(color: AppColors.muted, fontSize: 12)),
                     ],
                   ),
                   const Spacer(),
                   Column(
                     crossAxisAlignment: CrossAxisAlignment.end,
                     children: [
-                      const Text("-GH₵ 25.00", style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
+                      const Text("-GH₵ 25.00",
+                          style: TextStyle(
+                              fontWeight: FontWeight.bold, fontSize: 14)),
                       const SizedBox(height: 4),
                       Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                        decoration: BoxDecoration(color: AppColors.amberBg, borderRadius: BorderRadius.circular(4)),
-                        child: const Text("Pending", style: TextStyle(fontSize: 10, color: AppColors.amberFg)),
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 6, vertical: 2),
+                        decoration: BoxDecoration(
+                            color: AppColors.amberBg,
+                            borderRadius: BorderRadius.circular(4)),
+                        child: const Text("Pending",
+                            style: TextStyle(
+                                fontSize: 10, color: AppColors.amberFg)),
                       )
                     ],
                   )
