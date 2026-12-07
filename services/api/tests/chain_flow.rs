@@ -11,7 +11,8 @@ use axum::body::Body;
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use axum::Router;
 use http_body_util::BodyExt as _;
-use ofpay_api::chain::{ChainClient, ChainError, Receipt, SubmitOutcome};
+use ofpay_api::chain::{BesuClient, ChainClient, ChainError, Receipt, SubmitOutcome};
+use ofpay_api::config::ChainConfig;
 use ofpay_api::{app, AppState, Config};
 use rand::RngCore;
 use serde_json::{json, Value};
@@ -899,4 +900,114 @@ async fn reconciliation_history_is_participant_scoped_and_ordered() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+// ---------------------------------------------------------------------------
+// Live Besu/QBFT test (ignored by default; needs a real node + deployed notary).
+// ---------------------------------------------------------------------------
+
+fn parse_hex_array<const N: usize>(value: &str) -> [u8; N] {
+    let trimmed = value.trim().trim_start_matches("0x");
+    let bytes = hex::decode(trimmed).expect("hex value");
+    assert_eq!(bytes.len(), N, "expected {N} bytes, got {}", bytes.len());
+    let mut out = [0u8; N];
+    out.copy_from_slice(&bytes);
+    out
+}
+
+/// Drives the real `BesuClient` (not the mock) end-to-end against a running
+/// Besu/QBFT node: submits `registerTransaction(bytes32)`, polls the receipt and
+/// settles the payment. Run with:
+///
+/// ```text
+/// BESU_RPC_URL=… OFPAY_NOTARY_ADDRESS=… BACKEND_SIGNER_PRIVATE_KEY=… \
+///   DATABASE_URL=… cargo test -p ofpay-api --test chain_flow -- --ignored live_
+/// ```
+#[tokio::test]
+#[ignore = "requires a live Besu node and a deployed notary"]
+async fn live_besu_submits_and_settles_a_payment() {
+    let pool = pool().await;
+    let rpc_url = std::env::var("BESU_RPC_URL").expect("BESU_RPC_URL");
+    let notary = parse_hex_array::<20>(
+        &std::env::var("OFPAY_NOTARY_ADDRESS").expect("OFPAY_NOTARY_ADDRESS"),
+    );
+    let signer_key = parse_hex_array::<32>(
+        &std::env::var("BACKEND_SIGNER_PRIVATE_KEY").expect("BACKEND_SIGNER_PRIVATE_KEY"),
+    );
+
+    let config = ChainConfig {
+        rpc_url,
+        notary,
+        signer_key: zeroize::Zeroizing::new(signer_key),
+        confirmations: 1,
+        gas_limit: 100_000,
+    };
+    let client = BesuClient::connect(&config)
+        .await
+        .expect("connect to the live Besu node");
+
+    let (sender_user, sender_wallet) = seed_actor(&pool, 0, 3_000).await;
+    let (_recipient_user, recipient_wallet) = seed_actor(&pool, 0, 0).await;
+    let tx_id = seed_transaction(&pool, sender_user, sender_wallet, recipient_wallet, 3_000).await;
+
+    let _guard = chain_guard().await;
+
+    // First tick: claim the due row and submit registerTransaction to the chain.
+    let processed = ofpay_api::chain::run_once(&pool, &client, 1, 10)
+        .await
+        .expect("submit to the live node");
+    assert!(processed >= 1, "the worker should claim the due row");
+    let (status, _attempts) = outbox(&pool, &tx_id).await;
+    assert!(
+        status == "submitted" || status == "confirming",
+        "outbox should be submitted after a real submit, got {status}"
+    );
+
+    // Poll the receipt until the payment settles on chain.
+    let mut reconciled = false;
+    for _ in 0..20 {
+        force_due(&pool, &tx_id).await;
+        ofpay_api::chain::run_once(&pool, &client, 1, 10)
+            .await
+            .expect("poll the live receipt");
+        let (state, _failure) = transaction_state(&pool, &tx_id).await;
+        if state == "RECONCILED" {
+            reconciled = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+    assert!(reconciled, "the payment should reconcile on the live chain");
+
+    // Settlement moved the sender reserve to the recipient available balance.
+    let (sender_available, sender_reserved) = wallet(&pool, sender_wallet).await;
+    let (recipient_available, _recipient_reserved) = wallet(&pool, recipient_wallet).await;
+    assert_eq!(sender_reserved, 0, "settlement releases the sender reserve");
+    assert_eq!(sender_available, 0);
+    assert_eq!(recipient_available, 3_000, "recipient is credited");
+
+    let (status, _attempts) = outbox(&pool, &tx_id).await;
+    assert_eq!(status, "confirmed");
+
+    // A real chain hash was recorded and the tx is registered on the contract.
+    let row = sqlx_core::query::query(
+        "SELECT blockchain_tx_hash, status FROM blockchain_records WHERE tx_id = $1",
+    )
+    .bind(&tx_id)
+    .fetch_one(&pool)
+    .await
+    .expect("chain record");
+    let record_status: String = row.get("status");
+    assert_eq!(record_status, "confirmed");
+    let hash: Option<String> = row.get("blockchain_tx_hash");
+    let hash = hash.expect("a real submission records its transaction hash");
+    assert!(
+        hash.starts_with("0x") && hash.len() == 66,
+        "expected a 32-byte chain hash, got {hash}"
+    );
+
+    assert!(
+        client.is_registered(&tx_id).await.expect("isRegistered"),
+        "the tx_id must be registered on the live notary"
+    );
 }

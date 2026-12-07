@@ -81,9 +81,24 @@ Integration tests run the real router and migrations against `DATABASE_URL`. The
 share the database but generate unique phone numbers, device ids and device keys,
 so runs are repeatable; `chain_flow` additionally resets the chain tables because
 the worker scans the shared outbox. The SQL, migrations and router are exercised
-as shipped; the chain worker's only test double is an in-process `ChainClient`, so
-no Besu node is needed. `allowances_flow` and `chain_flow` test the release job
+as shipped; the default `chain_flow` suite uses an in-process `ChainClient`, so no
+Besu node is needed. `allowances_flow` and `chain_flow` test the release job
 directly.
+
+A real-node test is checked in as
+`chain_flow::live_besu_submits_and_settles_a_payment` (ignored by default). With a
+running Besu/QBFT node and a deployed notary it drives the real `BesuClient`
+through submission, receipt polling and settlement:
+
+```bash
+BESU_RPC_URL=http://127.0.0.1:8545 \
+OFPAY_NOTARY_ADDRESS=0x… BACKEND_SIGNER_PRIVATE_KEY=0x… \
+DATABASE_URL=postgres://ofpay:ofpay@127.0.0.1:5432/ofpay_test \
+  cargo test -p ofpay-api --test chain_flow -- --ignored live_
+```
+
+It is not part of `ci-gate` because CI has no Besu node; `blockchain/README.md`
+covers generating the network and deploying the contract.
 
 ## Not implemented yet
 

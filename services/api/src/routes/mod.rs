@@ -33,6 +33,7 @@ pub fn router(state: AppState) -> Router {
         .route("/allowances", post(allowances::issue))
         .route("/allowances/active", get(allowances::active))
         .route("/wallets/me", get(wallets::me))
+        .route("/wallets/balance", get(wallets::balance))
         .route("/config/keys", get(keys::issuer_keys))
         .route("/transactions/sync", post(transactions::sync))
         .route("/transactions/verify", post(transactions::verify))

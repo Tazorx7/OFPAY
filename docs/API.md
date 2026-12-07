@@ -401,9 +401,11 @@ Locked values (P1 confirmations; see PRD §21):
 | `POST /reviews/{id}/decisions` | Implemented — one immutable vote per admin, 2-of-3 resolution, recusal, atomic execution |
 | `GET/POST/DELETE /admins` | Implemented — active-admin list, idempotent add/reactivate, last-admin protection, audit events |
 | `GET /wallets/me` | Implemented — `wallet_id`, `available_minor`, `reserved_minor`, `version` |
+| `GET /wallets/balance` | Implemented — `available_minor`, `reserved_minor`, `as_of` (server UTC snapshot) |
 | `GET /config/keys` | Implemented — `key_id` computed by `payment-engine::key_id` |
 | `GET /healthz` | Implemented — pings Postgres (liveness) |
-| Remaining endpoints in §3 | Not yet implemented |
+
+All endpoints listed in §3 are implemented.
 
 - **Schema:** `0001_core_auth.sql` creates `users`, `wallets` and `sessions`; `0002_devices.sql` creates `devices`, `device_public_keys` and `device_challenges`; `0003_allowances.sql` creates `offline_allowances`; `0004_idempotency.sql` creates `idempotency_keys`; `0005_admins.sql` creates `admins` and `admin_events`; `0006_transactions.sql` creates `transactions`, `blockchain_outbox` and `reconciliation_events`; `0007_reviews.sql` creates `reviews`, `review_claims` and `review_votes` and replaces the blanket counter constraints with live-state partial unique indexes; `0008_chain_records.sql` creates `blockchain_records` (nullable `blockchain_tx_hash`, because an `AlreadyRegistered` duplicate settles without a new hash). Migrations run at service start (sqlx) and are also applied by the CI `migrations` job.
 - **Configuration:** `DATABASE_URL` is required. Optional: `OFPAY_BIND` (default `127.0.0.1:8080`), `OFPAY_ALLOWANCE_CAP_MINOR` (10,000), `OFPAY_WALLET_SEED_MINOR` (500,000), `OFPAY_CONTEST_WINDOW_SECS` (300), `OFPAY_SESSION_TTL_SECS` (86,400), `OFPAY_CHALLENGE_TTL_SECS` (300), `OFPAY_ALLOWANCE_TTL_SECS` (1,800), `OFPAY_ISSUER_SEED` (base64 32-byte Ed25519 seed; derived public key is also served by `GET /config/keys`), `OFPAY_ISSUER_KEYS` (comma-separated base64 Ed25519 public keys), `OFPAY_CHAIN_CONTEXT` (`ofpay-devnet`; every signed payment must match it), `OFPAY_MAX_SYNC_BATCH` (100), and `OFPAY_INITIAL_ADMINS` (comma-separated UUIDs, E.164 phones, or `user_id=…;login=…` entries). The cap and seeded wallet are enforced by `POST /allowances`; without `OFPAY_ISSUER_SEED` issuance returns `INTERNAL`.

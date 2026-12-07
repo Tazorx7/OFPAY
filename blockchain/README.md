@@ -261,3 +261,18 @@ QBFT finality. `OFPAY_CHAIN_CONFIRMATIONS` (default 1) and
 `BESU_RPC_URL`, `OFPAY_NOTARY_ADDRESS` or `BACKEND_SIGNER_PRIVATE_KEY` is missing
 the worker is disabled and the API logs a warning; a partial set is a startup
 error. The worker requires no `forge`/`cast` at runtime.
+
+### Automated live smoke test
+
+The API carries an ignored integration test that drives the real `BesuClient`
+(not the mock) against this network: it seeds a due payment, submits
+`registerTransaction(bytes32)`, polls the receipt and asserts the reserve moves
+to the recipient and `isRegistered(tx_id)` is true. With the network up, the
+notary deployed, and a fresh database:
+
+```bash
+# From the repository root, with BESU_RPC_URL, OFPAY_NOTARY_ADDRESS and
+# BACKEND_SIGNER_PRIVATE_KEY exported (see .env above):
+DATABASE_URL=postgres://ofpay:ofpay@127.0.0.1:5432/ofpay_test \
+  cargo test -p ofpay-api --test chain_flow -- --ignored live_
+```
