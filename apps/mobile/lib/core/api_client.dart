@@ -99,7 +99,8 @@ class ApiClient {
   Uri _url(String path) => Uri.parse('$baseUrl$path');
 
   /// Performs a GET request and returns the parsed [data] field of the envelope.
-  Future<T> get<T>(String path, T Function(Map<String, dynamic>) fromJson) async {
+  Future<T> get<T>(
+      String path, T Function(Map<String, dynamic>) fromJson) async {
     return _request<T>(
       'GET',
       path,
@@ -132,14 +133,14 @@ class ApiClient {
     Map<String, String>? extraHeaders,
   }) async {
     final uri = _url(path);
-    final headers = _headers(jsonBody: body != null)..addAll(extraHeaders ?? {});
+    final headers = _headers(jsonBody: body != null)
+      ..addAll(extraHeaders ?? {});
 
     http.BaseRequest request;
     if (method == 'GET') {
       request = http.Request(method, uri);
     } else {
-      request = http.Request(method, uri)
-        ..body = jsonEncode(body);
+      request = http.Request(method, uri)..body = jsonEncode(body);
     }
     request.headers.addAll(headers);
 
@@ -161,7 +162,8 @@ class ApiClient {
     }
   }
 
-  T _parseResponse<T>(http.Response response, T Function(Map<String, dynamic>) parser) {
+  T _parseResponse<T>(
+      http.Response response, T Function(Map<String, dynamic>) parser) {
     if (response.body.isEmpty) {
       throw ApiException(
         statusCode: response.statusCode,

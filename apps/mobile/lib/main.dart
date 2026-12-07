@@ -63,9 +63,9 @@ class _OfpayAppState extends State<OfpayApp> {
 
     try {
       _isSignedIn = await _walletState.restoreSession().timeout(
-        const Duration(seconds: 5),
-        onTimeout: () => false,
-      );
+            const Duration(seconds: 5),
+            onTimeout: () => false,
+          );
     } catch (_) {
       _isSignedIn = false;
     }
@@ -231,7 +231,8 @@ class _MainNavigationContainerState extends State<MainNavigationContainer> {
             setState(() => _tabIndex = 1);
             ScaffoldMessenger.of(context).showSnackBar(
               const SnackBar(
-                content: Text('Payment accepted as Pending local verification.'),
+                content:
+                    Text('Payment accepted as Pending local verification.'),
               ),
             );
           },

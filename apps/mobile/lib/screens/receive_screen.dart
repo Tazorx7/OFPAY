@@ -167,15 +167,15 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
                   children: [
                     Switch(
                       value: _state == _ReceiveState.cameraDenied,
-                      onChanged: (_) => setState(() =>
-                          _state = _ReceiveState.cameraDenied),
+                      onChanged: (_) =>
+                          setState(() => _state = _ReceiveState.cameraDenied),
                     ),
                     const SizedBox(width: 8),
                     const Expanded(
                       child: Text(
                         'Simulate camera access denied',
-                        style: TextStyle(
-                            fontSize: 11, color: OfpayColors.muted),
+                        style:
+                            TextStyle(fontSize: 11, color: OfpayColors.muted),
                       ),
                     ),
                   ],
@@ -185,15 +185,15 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
                   children: [
                     Switch(
                       value: _state == _ReceiveState.unreadableCode,
-                      onChanged: (_) => setState(() =>
-                          _state = _ReceiveState.unreadableCode),
+                      onChanged: (_) =>
+                          setState(() => _state = _ReceiveState.unreadableCode),
                     ),
                     const SizedBox(width: 8),
                     const Expanded(
                       child: Text(
                         'Simulate unreadable code',
-                        style: TextStyle(
-                            fontSize: 11, color: OfpayColors.muted),
+                        style:
+                            TextStyle(fontSize: 11, color: OfpayColors.muted),
                       ),
                     ),
                   ],

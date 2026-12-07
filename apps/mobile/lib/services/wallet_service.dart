@@ -45,7 +45,9 @@ class WalletService {
   Future<List<ActiveAllowance>> getActiveAllowances({
     String? deviceId,
   }) async {
-    final path = deviceId != null ? '/allowances/active?device_id=$deviceId' : '/allowances/active';
+    final path = deviceId != null
+        ? '/allowances/active?device_id=$deviceId'
+        : '/allowances/active';
     return client.get<List<ActiveAllowance>>(
       path,
       (json) => (json['allowances'] as List)

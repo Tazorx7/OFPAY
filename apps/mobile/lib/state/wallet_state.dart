@@ -431,16 +431,12 @@ class WalletState extends ChangeNotifier {
     final notExpired = DateTime.now().isBefore(
       payload.timestamp.add(const Duration(days: 7)),
     );
-    final allowanceValid =
-        payload.allowanceId.isNotEmpty && notExpired;
+    final allowanceValid = payload.allowanceId.isNotEmpty && notExpired;
     final amountWithinAllowance =
         payload.amount.amount > 0 && payload.amount.amount <= 100000;
     final notSeen = !_seenTransactionIds.contains(payload.transactionId);
 
-    return signatureValid &&
-        allowanceValid &&
-        amountWithinAllowance &&
-        notSeen;
+    return signatureValid && allowanceValid && amountWithinAllowance && notSeen;
   }
 
   /// Accept an incoming payment: sync to backend and store locally.
