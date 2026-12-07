@@ -101,3 +101,10 @@ class _PayScreenState extends State<PayScreen> {
     );
   }
 }
+// Adding this too
+void main() {
+  runApp(const MaterialApp(
+    debugShowCheckedModeBanner: false,
+    home: PayScreen(),
+  ));
+}

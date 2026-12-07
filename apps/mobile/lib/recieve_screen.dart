@@ -70,3 +70,10 @@ class ReceiveScreen extends StatelessWidget {
     );
   }
 }
+// changes by payo
+void main() {
+  runApp(const MaterialApp(
+    debugShowCheckedModeBanner: false,
+    home: ReceiveScreen(),
+  ));
+}
