@@ -67,6 +67,21 @@ pub struct Receipt {
     pub transaction_hash: String,
 }
 
+/// One `TransactionRegistered` log the notary emitted.
+///
+/// The audit ([`crate::audit`]) compares these against the durable
+/// `blockchain_records`/`transactions` rows; the worker itself never needs the
+/// full log set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Registration {
+    /// Lower-case hex of the indexed `bytes32 txId` topic.
+    pub tx_id: String,
+    /// Block that included the registration.
+    pub block_number: u64,
+    /// Hash of the Ethereum transaction that emitted it, when the node reports it.
+    pub transaction_hash: Option<String>,
+}
+
 /// Minimal chain interface. The worker is generic over it so the state machine
 /// is tested with an in-process mock; the binary uses [`BesuClient`].
 #[allow(async_fn_in_trait)]
@@ -76,6 +91,9 @@ pub trait ChainClient {
     async fn receipt(&self, hash: &str) -> Result<Option<Receipt>, ChainError>;
     async fn head(&self) -> Result<u64, ChainError>;
     async fn is_registered(&self, tx_id: &str) -> Result<bool, ChainError>;
+    /// Every registration the node still holds logs for. Read-only; used by the
+    /// DB↔chain audit, never on the submission path.
+    async fn registrations(&self) -> Result<Vec<Registration>, ChainError>;
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -764,6 +782,8 @@ async fn append_event(
 /// reachable yet the worker retries the connection without stopping the API.
 pub async fn run(pool: PgPool, config: ChainConfig) {
     let confirmations = config.confirmations;
+    let audit_period =
+        (config.audit_interval_secs > 0).then(|| Duration::from_secs(config.audit_interval_secs));
     let client = loop {
         match BesuClient::connect(&config).await {
             Ok(client) => break client,
@@ -776,12 +796,42 @@ pub async fn run(pool: PgPool, config: ChainConfig) {
 
     let mut ticker = tokio::time::interval(WORKER_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut next_audit = audit_period.map(|period| tokio::time::Instant::now() + period);
     loop {
         ticker.tick().await;
         match run_once(&pool, &client, confirmations, WORKER_BATCH_LIMIT).await {
             Ok(0) => {}
             Ok(processed) => tracing::info!(processed, "processed chain outbox rows"),
             Err(error) => tracing::error!(%error, "chain worker tick failed"),
+        }
+
+        if next_audit.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+            match crate::audit::audit(&pool, &client).await {
+                Ok(report) if report.ok => tracing::debug!(
+                    checked_at_block = report.checked_at_block,
+                    reconciled = report.reconciled,
+                    chain_registrations = report.chain_registrations,
+                    "chain audit found no discrepancies"
+                ),
+                Ok(report) => {
+                    tracing::warn!(
+                        findings = report.findings.len(),
+                        checked_at_block = report.checked_at_block,
+                        "chain audit found discrepancies between the database and the notary"
+                    );
+                    for finding in &report.findings {
+                        tracing::warn!(
+                            kind = finding.kind,
+                            tx_id = %finding.tx_id,
+                            state = ?finding.state,
+                            chain_status = ?finding.chain_status,
+                            "chain audit finding"
+                        );
+                    }
+                }
+                Err(error) => tracing::warn!(%error, "chain audit failed"),
+            }
+            next_audit = audit_period.map(|period| tokio::time::Instant::now() + period);
         }
     }
 }
@@ -925,6 +975,70 @@ impl BesuClient {
         let raw = raw.strip_prefix("0x").unwrap_or(raw);
         Ok(u128::from_str_radix(raw, 16).unwrap_or(0) != 0)
     }
+
+    /// Reads every retained `TransactionRegistered` log for the notary.
+    ///
+    /// The notary emits one event per registration and stores no payload, so
+    /// the indexed `txId` topic is the whole record. A node that prunes logs
+    /// only returns the retained window; point the audit at a full node for a
+    /// complete history.
+    async fn registrations_inner(&self) -> Result<Vec<Registration>, ChainError> {
+        let value = self
+            .rpc(
+                "eth_getLogs",
+                json!([{
+                    "address": format!("0x{}", hex::encode(self.notary)),
+                    "fromBlock": "0x0",
+                    "toBlock": "latest",
+                    "topics": [transaction_registered_topic()],
+                }]),
+            )
+            .await?;
+        let logs = value
+            .as_array()
+            .ok_or_else(|| ChainError::Transport("eth_getLogs returned no array".to_owned()))?;
+
+        let mut registrations = Vec::with_capacity(logs.len());
+        for log in logs {
+            let raw_tx_id = log
+                .get("topics")
+                .and_then(Value::as_array)
+                .and_then(|topics| topics.get(1))
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ChainError::Transport("registration log has no txId topic".to_owned())
+                })?;
+            let tx_id = raw_tx_id
+                .strip_prefix("0x")
+                .unwrap_or(raw_tx_id)
+                .to_ascii_lowercase();
+            if tx_id.len() != 64 || !tx_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(ChainError::Transport(format!(
+                    "registration log txId `{raw_tx_id}` is not 32-byte hex"
+                )));
+            }
+
+            let block_number = quantity(
+                log.get("blockNumber")
+                    .ok_or_else(|| ChainError::Transport("log has no block number".to_owned()))?,
+                "log.blockNumber",
+            )?;
+            let block_number = u64::try_from(block_number).map_err(|_| {
+                ChainError::Transport("log block number does not fit u64".to_owned())
+            })?;
+            let transaction_hash = log
+                .get("transactionHash")
+                .and_then(Value::as_str)
+                .map(|hash| hash.to_ascii_lowercase());
+
+            registrations.push(Registration {
+                tx_id,
+                block_number,
+                transaction_hash,
+            });
+        }
+        Ok(registrations)
+    }
 }
 
 impl ChainClient for BesuClient {
@@ -1034,6 +1148,18 @@ impl ChainClient for BesuClient {
     async fn is_registered(&self, tx_id: &str) -> Result<bool, ChainError> {
         self.is_registered_inner(tx_id).await
     }
+
+    async fn registrations(&self) -> Result<Vec<Registration>, ChainError> {
+        self.registrations_inner().await
+    }
+}
+
+/// Keccak topic of `TransactionRegistered(bytes32 indexed,address indexed,uint256)`.
+fn transaction_registered_topic() -> String {
+    format!(
+        "0x{}",
+        hex::encode(keccak(b"TransactionRegistered(bytes32,address,uint256)"))
+    )
 }
 
 fn tx_id_bytes(tx_id: &str) -> Result<[u8; 32], ChainError> {

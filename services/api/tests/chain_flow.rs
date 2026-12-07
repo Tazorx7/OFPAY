@@ -11,7 +11,8 @@ use axum::body::Body;
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use axum::Router;
 use http_body_util::BodyExt as _;
-use ofpay_api::chain::{ChainClient, ChainError, Receipt, SubmitOutcome};
+use ofpay_api::chain::{BesuClient, ChainClient, ChainError, Receipt, Registration, SubmitOutcome};
+use ofpay_api::config::ChainConfig;
 use ofpay_api::{app, AppState, Config};
 use rand::RngCore;
 use serde_json::{json, Value};
@@ -279,6 +280,7 @@ struct MockChain {
     receipts: Mutex<VecDeque<Option<Receipt>>>,
     heads: Mutex<VecDeque<u64>>,
     registered: Mutex<VecDeque<bool>>,
+    registrations: Mutex<VecDeque<Vec<Registration>>>,
 }
 
 impl MockChain {
@@ -296,6 +298,11 @@ impl MockChain {
 
     fn with_heads(mut self, heads: Vec<u64>) -> Self {
         self.heads = Mutex::new(heads.into());
+        self
+    }
+
+    fn with_registrations(mut self, registrations: Vec<Vec<Registration>>) -> Self {
+        self.registrations = Mutex::new(registrations.into());
         self
     }
 }
@@ -348,6 +355,15 @@ impl ChainClient for MockChain {
             .expect("mock registered")
             .pop_front()
             .unwrap_or(false))
+    }
+
+    async fn registrations(&self) -> Result<Vec<Registration>, ChainError> {
+        Ok(self
+            .registrations
+            .lock()
+            .expect("mock registrations")
+            .pop_front()
+            .unwrap_or_default())
     }
 }
 
@@ -899,4 +915,253 @@ async fn reconciliation_history_is_participant_scoped_and_ordered() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+// ---------------------------------------------------------------------------
+// DB↔chain integrity audit
+// ---------------------------------------------------------------------------
+
+/// Settles one 3,000-pesewa payment through the mock worker and returns
+/// `(tx_id, chain_hash, block_number)`.
+async fn settle_one(pool: &PgPool) -> (String, String, i64) {
+    let (sender_user, sender_wallet) = seed_actor(pool, 497_000, 3_000).await;
+    let (_, recipient_wallet) = seed_actor(pool, 500_000, 0).await;
+    let tx_id = seed_transaction(pool, sender_user, sender_wallet, recipient_wallet, 3_000).await;
+
+    let mock = MockChain::new(vec![SubmitStep::Ok(hash_for(&tx_id))])
+        .with_receipts(vec![Some(receipt(true, 42))])
+        .with_heads(vec![42]);
+    ofpay_api::chain::run_once(pool, &mock, 1, 10)
+        .await
+        .expect("submit tick");
+    force_due(pool, &tx_id).await;
+    ofpay_api::chain::run_once(pool, &mock, 1, 10)
+        .await
+        .expect("settle tick");
+
+    let row = sqlx_core::query::query(
+        "SELECT blockchain_tx_hash, block_number, status \
+         FROM blockchain_records WHERE tx_id = $1",
+    )
+    .bind(&tx_id)
+    .fetch_one(pool)
+    .await
+    .expect("chain record");
+    assert_eq!(row.get::<String, _>("status"), "confirmed");
+    (
+        tx_id,
+        row.get::<String, _>("blockchain_tx_hash"),
+        row.get::<i64, _>("block_number"),
+    )
+}
+
+#[tokio::test]
+async fn audit_matches_settled_records_against_the_notary() {
+    let _guard = chain_guard().await;
+    let pool = pool().await;
+    let (tx_id, hash, block_number) = settle_one(&pool).await;
+
+    // A full node returns the registration the mock worker recorded.
+    let chain = MockChain::new(Vec::new()).with_registrations(vec![vec![Registration {
+        tx_id: tx_id.clone(),
+        block_number: block_number as u64,
+        transaction_hash: Some(hash),
+    }]]);
+
+    let report = ofpay_api::audit::audit(&pool, &chain).await.expect("audit");
+    assert!(report.ok, "unexpected findings: {:?}", report.findings);
+    assert_eq!(report.transactions, 1);
+    assert_eq!(report.reconciled, 1);
+    assert_eq!(report.confirmed_records, 1);
+    assert_eq!(report.chain_registrations, 1);
+    assert!(report.findings.is_empty());
+}
+
+#[tokio::test]
+async fn audit_flags_a_missing_registration_and_an_unknown_one() {
+    let _guard = chain_guard().await;
+    let pool = pool().await;
+    let (tx_id, _hash, _block_number) = settle_one(&pool).await;
+    let unknown = random_tx_id();
+
+    // The notary is missing the settled tx and holds a registration the DB
+    // never saw: either one is a tamper/integrity signal.
+    let chain = MockChain::new(Vec::new()).with_registrations(vec![vec![Registration {
+        tx_id: unknown.clone(),
+        block_number: 9,
+        transaction_hash: Some(format!("0x{}", "ab".repeat(32))),
+    }]]);
+
+    let report = ofpay_api::audit::audit(&pool, &chain).await.expect("audit");
+    assert!(!report.ok);
+    assert_eq!(report.findings.len(), 2, "{:?}", report.findings);
+
+    let missing = report
+        .findings
+        .iter()
+        .find(|finding| finding.tx_id == tx_id)
+        .expect("settled tx finding");
+    assert_eq!(missing.kind, ofpay_api::audit::CONFIRMED_NOT_ON_CHAIN);
+    assert_eq!(missing.state.as_deref(), Some("RECONCILED"));
+    assert_eq!(missing.chain_status.as_deref(), Some("confirmed"));
+
+    let orphan = report
+        .findings
+        .iter()
+        .find(|finding| finding.tx_id == unknown)
+        .expect("unknown tx finding");
+    assert_eq!(orphan.kind, ofpay_api::audit::CHAIN_REGISTRATION_UNKNOWN);
+    assert_eq!(orphan.chain_block_number, Some(9));
+}
+
+#[tokio::test]
+async fn audit_endpoint_is_admin_only_and_needs_a_configured_chain() {
+    let _guard = chain_guard().await;
+    let pool = pool().await;
+    let app = app(AppState::new(pool.clone(), test_config()));
+    let (_, _, token) = register(&app).await;
+    let (admin_user, _, admin_token) = register(&app).await;
+    grant_admin(&pool, admin_user).await;
+
+    let (status, _, body) = call(&app, "GET", "/blockchain/audit", Some(&token), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "FORBIDDEN");
+
+    // `test_config` has no chain, so the audit cannot connect to a notary.
+    let (status, _, body) = call(&app, "GET", "/blockchain/audit", Some(&admin_token), None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["code"], "BLOCKCHAIN_UNAVAILABLE");
+}
+
+// ---------------------------------------------------------------------------
+// Live Besu/QBFT test (ignored by default; needs a real node + deployed notary).
+// ---------------------------------------------------------------------------
+
+fn parse_hex_array<const N: usize>(value: &str) -> [u8; N] {
+    let trimmed = value.trim().trim_start_matches("0x");
+    let bytes = hex::decode(trimmed).expect("hex value");
+    assert_eq!(bytes.len(), N, "expected {N} bytes, got {}", bytes.len());
+    let mut out = [0u8; N];
+    out.copy_from_slice(&bytes);
+    out
+}
+
+/// Drives the real `BesuClient` (not the mock) end-to-end against a running
+/// Besu/QBFT node: submits `registerTransaction(bytes32)`, polls the receipt and
+/// settles the payment. Run with:
+///
+/// ```text
+/// BESU_RPC_URL=… OFPAY_NOTARY_ADDRESS=… BACKEND_SIGNER_PRIVATE_KEY=… \
+///   DATABASE_URL=… cargo test -p ofpay-api --test chain_flow -- --ignored live_
+/// ```
+#[tokio::test]
+#[ignore = "requires a live Besu node and a deployed notary"]
+async fn live_besu_submits_and_settles_a_payment() {
+    let pool = pool().await;
+    let rpc_url = std::env::var("BESU_RPC_URL").expect("BESU_RPC_URL");
+    let notary = parse_hex_array::<20>(
+        &std::env::var("OFPAY_NOTARY_ADDRESS").expect("OFPAY_NOTARY_ADDRESS"),
+    );
+    let signer_key = parse_hex_array::<32>(
+        &std::env::var("BACKEND_SIGNER_PRIVATE_KEY").expect("BACKEND_SIGNER_PRIVATE_KEY"),
+    );
+
+    let config = ChainConfig {
+        rpc_url,
+        notary,
+        signer_key: zeroize::Zeroizing::new(signer_key),
+        confirmations: 1,
+        gas_limit: 100_000,
+        audit_interval_secs: 300,
+    };
+    let client = BesuClient::connect(&config)
+        .await
+        .expect("connect to the live Besu node");
+
+    let (sender_user, sender_wallet) = seed_actor(&pool, 0, 3_000).await;
+    let (_recipient_user, recipient_wallet) = seed_actor(&pool, 0, 0).await;
+    let tx_id = seed_transaction(&pool, sender_user, sender_wallet, recipient_wallet, 3_000).await;
+
+    let _guard = chain_guard().await;
+
+    // First tick: claim the due row and submit registerTransaction to the chain.
+    let processed = ofpay_api::chain::run_once(&pool, &client, 1, 10)
+        .await
+        .expect("submit to the live node");
+    assert!(processed >= 1, "the worker should claim the due row");
+    let (status, _attempts) = outbox(&pool, &tx_id).await;
+    assert!(
+        status == "submitted" || status == "confirming",
+        "outbox should be submitted after a real submit, got {status}"
+    );
+
+    // Poll the receipt until the payment settles on chain.
+    let mut reconciled = false;
+    for _ in 0..20 {
+        force_due(&pool, &tx_id).await;
+        ofpay_api::chain::run_once(&pool, &client, 1, 10)
+            .await
+            .expect("poll the live receipt");
+        let (state, _failure) = transaction_state(&pool, &tx_id).await;
+        if state == "RECONCILED" {
+            reconciled = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+    assert!(reconciled, "the payment should reconcile on the live chain");
+
+    // Settlement moved the sender reserve to the recipient available balance.
+    let (sender_available, sender_reserved) = wallet(&pool, sender_wallet).await;
+    let (recipient_available, _recipient_reserved) = wallet(&pool, recipient_wallet).await;
+    assert_eq!(sender_reserved, 0, "settlement releases the sender reserve");
+    assert_eq!(sender_available, 0);
+    assert_eq!(recipient_available, 3_000, "recipient is credited");
+
+    let (status, _attempts) = outbox(&pool, &tx_id).await;
+    assert_eq!(status, "confirmed");
+
+    // A real chain hash was recorded and the tx is registered on the contract.
+    let row = sqlx_core::query::query(
+        "SELECT blockchain_tx_hash, status FROM blockchain_records WHERE tx_id = $1",
+    )
+    .bind(&tx_id)
+    .fetch_one(&pool)
+    .await
+    .expect("chain record");
+    let record_status: String = row.get("status");
+    assert_eq!(record_status, "confirmed");
+    let hash: Option<String> = row.get("blockchain_tx_hash");
+    let hash = hash.expect("a real submission records its transaction hash");
+    assert!(
+        hash.starts_with("0x") && hash.len() == 66,
+        "expected a 32-byte chain hash, got {hash}"
+    );
+
+    assert!(
+        client.is_registered(&tx_id).await.expect("isRegistered"),
+        "the tx_id must be registered on the live notary"
+    );
+
+    // The DB↔chain audit re-reads the notary's logs with `eth_getLogs`. The
+    // devnet may hold registrations from earlier runs that this fresh database
+    // does not know, so only this run's transaction must audit clean.
+    let report = ofpay_api::audit::audit(&pool, &client)
+        .await
+        .expect("live audit");
+    assert!(
+        report.chain_registrations >= 1,
+        "the notary log must be read"
+    );
+    assert_eq!(report.reconciled, 1);
+    assert_eq!(report.confirmed_records, 1);
+    let ours: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|finding| finding.tx_id == tx_id)
+        .collect();
+    assert!(
+        ours.is_empty(),
+        "the settled transaction should audit clean, got {ours:?}"
+    );
 }
