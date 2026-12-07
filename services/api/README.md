@@ -22,6 +22,7 @@ checks come from `payment-engine`, never from this crate.
 | `GET /transactions` | Participant-scoped newest-first history with `status`, `cursor`, `limit` |
 | `GET /transactions/{tx_id}` | Participant-scoped detail; `404` when not a party |
 | `GET /blockchain/transaction/{tx_id}` | Participant-scoped outbox/chain status from stored state (never calls Besu) |
+| `GET /blockchain/audit` | App-admin DB↔chain diff against the notary's registration logs |
 | `GET /reviews`, `GET /reviews/{id}` | App-admin review list/detail with both frozen claims and votes |
 | `POST /reviews/{id}/decisions` | One immutable vote per admin; 2-of-3 resolves atomically with recusal and chain-bound refusal |
 | `GET/POST/DELETE /admins` | App-admin list/add/remove with last-admin protection and audit events |
@@ -35,8 +36,11 @@ The binary also starts the allowance reserve-release scan every 30 s (§4.8 of
 [`docs/architecture.md`](../../docs/architecture.md)). When `BESU_RPC_URL`,
 `OFPAY_NOTARY_ADDRESS` and `BACKEND_SIGNER_PRIVATE_KEY` are all set it starts the
 chain worker too (§4.7): it submits held outbox rows to the notary and settles
-each payment on confirmation. Without all three the worker stays off and the
-service logs a warning.
+each payment on confirmation. It also runs the DB↔chain integrity audit every
+`OFPAY_CHAIN_AUDIT_INTERVAL_SECS` (default 300; `0` disables it) and logs every
+discrepancy; `GET /blockchain/audit` runs the same check for an app admin on
+demand. Without all three chain settings the worker stays off and the service
+logs a warning.
 
 ## Run
 
@@ -88,7 +92,8 @@ directly.
 A real-node test is checked in as
 `chain_flow::live_besu_submits_and_settles_a_payment` (ignored by default). With a
 running Besu/QBFT node and a deployed notary it drives the real `BesuClient`
-through submission, receipt polling and settlement:
+through submission, receipt polling and settlement, then re-reads the notary's
+registration logs through the DB↔chain audit:
 
 ```bash
 BESU_RPC_URL=http://127.0.0.1:8545 \

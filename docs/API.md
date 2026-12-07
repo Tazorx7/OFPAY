@@ -44,7 +44,7 @@ Clients branch on `error.code`, never on `message`. Idempotent replays return th
 | `PAYLOAD_TOO_LARGE` | 413 | terminal | Sync batch exceeds `OFPAY_MAX_SYNC_BATCH` |
 | `NOT_FOUND` | 404 | terminal | Unknown endpoint or resource |
 | `METHOD_NOT_ALLOWED` | 405 | terminal | Known path, unsupported method |
-| `BLOCKCHAIN_UNAVAILABLE` | 503 | transient — chain query only | Outbox retries; sync still succeeds |
+| `BLOCKCHAIN_UNAVAILABLE` | 503 | transient — chain query only | Outbox retries; sync still succeeds; `GET /blockchain/audit` needs a reachable node |
 | `RATE_LIMITED`, `INTERNAL` | 429 / 500 | transient | Retry with backoff |
 
 `POST /transactions/verify` reports reasons using the same codes with `data.valid = false`.
@@ -71,6 +71,7 @@ Clients branch on `error.code`, never on `message`. Idempotent replays return th
 | GET | `/transactions/{id}/reconciliation` | token | Append-only reconciliation event history |
 | GET | `/blockchain/transaction/{id}` | token | Chain status (`{id}` = canonical `tx_id`) |
 | POST | `/blockchain/transaction/{id}/retry` | app admin | Re-arm a `CHAIN_RETRY_EXHAUSTED` transaction |
+| GET | `/blockchain/audit` | app admin | Diff durable records against on-chain registrations |
 | GET | `/reviews` | app admin | Open or resolved reviews (`?state=&limit=`) |
 | GET | `/reviews/{id}` | app admin | One review with both frozen claims and votes |
 | POST | `/reviews/{id}/decisions` | app admin | 2-of-3 decision on a `REVIEW_REQUIRED` case |
@@ -267,6 +268,34 @@ untouched, so settlement still happens exactly once on confirmation. Any other
 state is `CONFLICT` (409); an unknown `tx_id` is `404`. Response:
 `{ "tx_id": "…", "state": "BLOCKCHAIN_SUBMISSION", "chain_status": "held" }`.
 
+`GET /blockchain/audit` is app-admin only and answers the other direction:
+"does the notary still agree with the database?" It reads every retained
+`TransactionRegistered` log from the notary (`eth_getLogs`) and diffs it against
+`transactions`/`blockchain_records`. The same check runs on a timer inside the
+chain worker (`OFPAY_CHAIN_AUDIT_INTERVAL_SECS`, default 300; `0` disables the
+timer) and logs each finding.
+
+```json
+GET /blockchain/audit
+→ { "ok": false, "chain_id": 1337, "checked_at_block": 42,
+    "transactions": 10, "reconciled": 8, "confirmed_records": 8,
+    "chain_registrations": 7, "findings": [
+      { "kind": "confirmed_not_on_chain", "tx_id": "…",
+        "state": "RECONCILED", "chain_status": "confirmed",
+        "db_block_number": 42, "db_tx_hash": "0x…" } ] }
+```
+
+`ok` is true only when `findings` is empty. Finding kinds are
+`reconciled_without_confirmed_record`, `confirmed_record_not_reconciled`,
+`confirmed_not_on_chain`, `block_mismatch`, `hash_mismatch`,
+`chain_registration_unknown` and `chain_registration_unsettled`. A
+`BLOCKCHAIN_SUBMISSION` transaction whose registration is already on chain is
+in flight, not a finding; it settles on a later worker tick. The endpoint
+connects to Besu on the request, so it is admin-only and absent a configured
+chain it returns `BLOCKCHAIN_UNAVAILABLE` (503). A node that prunes logs only
+returns its retained window; point the audit at a full node for the full
+history.
+
 Reconciliation history is exposed per transaction:
 
 ```json
@@ -397,6 +426,9 @@ Locked values (P1 confirmations; see PRD §21):
 | `GET /transactions` | Implemented — participant-scoped newest-first history, state filter and cursor pagination |
 | `GET /transactions/{id}` | Implemented — participant-scoped detail (`404` otherwise) |
 | `GET /blockchain/transaction/{id}` | Implemented — participant-scoped outbox/chain status from stored state |
+| `POST /blockchain/transaction/{id}/retry` | Implemented — app-admin re-arm of a `CHAIN_RETRY_EXHAUSTED` row; reserve untouched |
+| `GET /blockchain/audit` | Implemented — app-admin DB↔chain diff, on demand and on a worker timer |
+| `GET /transactions/{id}/reconciliation` | Implemented — participant-scoped append-only event history |
 | `GET /reviews`, `GET /reviews/{id}` | Implemented — admin-only review list/detail with both frozen claims and votes |
 | `POST /reviews/{id}/decisions` | Implemented — one immutable vote per admin, 2-of-3 resolution, recusal, atomic execution |
 | `GET/POST/DELETE /admins` | Implemented — active-admin list, idempotent add/reactivate, last-admin protection, audit events |
@@ -408,8 +440,8 @@ Locked values (P1 confirmations; see PRD §21):
 All endpoints listed in §3 are implemented.
 
 - **Schema:** `0001_core_auth.sql` creates `users`, `wallets` and `sessions`; `0002_devices.sql` creates `devices`, `device_public_keys` and `device_challenges`; `0003_allowances.sql` creates `offline_allowances`; `0004_idempotency.sql` creates `idempotency_keys`; `0005_admins.sql` creates `admins` and `admin_events`; `0006_transactions.sql` creates `transactions`, `blockchain_outbox` and `reconciliation_events`; `0007_reviews.sql` creates `reviews`, `review_claims` and `review_votes` and replaces the blanket counter constraints with live-state partial unique indexes; `0008_chain_records.sql` creates `blockchain_records` (nullable `blockchain_tx_hash`, because an `AlreadyRegistered` duplicate settles without a new hash). Migrations run at service start (sqlx) and are also applied by the CI `migrations` job.
-- **Configuration:** `DATABASE_URL` is required. Optional: `OFPAY_BIND` (default `127.0.0.1:8080`), `OFPAY_ALLOWANCE_CAP_MINOR` (10,000), `OFPAY_WALLET_SEED_MINOR` (500,000), `OFPAY_CONTEST_WINDOW_SECS` (300), `OFPAY_SESSION_TTL_SECS` (86,400), `OFPAY_CHALLENGE_TTL_SECS` (300), `OFPAY_ALLOWANCE_TTL_SECS` (1,800), `OFPAY_ISSUER_SEED` (base64 32-byte Ed25519 seed; derived public key is also served by `GET /config/keys`), `OFPAY_ISSUER_KEYS` (comma-separated base64 Ed25519 public keys), `OFPAY_CHAIN_CONTEXT` (`ofpay-devnet`; every signed payment must match it), `OFPAY_MAX_SYNC_BATCH` (100), and `OFPAY_INITIAL_ADMINS` (comma-separated UUIDs, E.164 phones, or `user_id=…;login=…` entries). The cap and seeded wallet are enforced by `POST /allowances`; without `OFPAY_ISSUER_SEED` issuance returns `INTERNAL`.
+- **Configuration:** `DATABASE_URL` is required. Optional: `OFPAY_BIND` (default `127.0.0.1:8080`), `OFPAY_ALLOWANCE_CAP_MINOR` (10,000), `OFPAY_WALLET_SEED_MINOR` (500,000), `OFPAY_CONTEST_WINDOW_SECS` (300), `OFPAY_SESSION_TTL_SECS` (86,400), `OFPAY_CHALLENGE_TTL_SECS` (300), `OFPAY_ALLOWANCE_TTL_SECS` (1,800), `OFPAY_ISSUER_SEED` (base64 32-byte Ed25519 seed; derived public key is also served by `GET /config/keys`), `OFPAY_ISSUER_KEYS` (comma-separated base64 Ed25519 public keys), `OFPAY_CHAIN_CONTEXT` (`ofpay-devnet`; every signed payment must match it), `OFPAY_MAX_SYNC_BATCH` (100), and `OFPAY_INITIAL_ADMINS` (comma-separated UUIDs, E.164 phones, or `user_id=…;login=…` entries). The chain worker starts only when `BESU_RPC_URL`, `OFPAY_NOTARY_ADDRESS` and `BACKEND_SIGNER_PRIVATE_KEY` are all set; `OFPAY_CHAIN_CONFIRMATIONS` (1), `OFPAY_CHAIN_GAS_LIMIT` (100,000) and `OFPAY_CHAIN_AUDIT_INTERVAL_SECS` (300; `0` disables the timer, the endpoint still runs on demand) tune it. The cap and seeded wallet are enforced by `POST /allowances`; without `OFPAY_ISSUER_SEED` issuance returns `INTERNAL`.
 
   The chain worker is **disabled unless all three** of `BESU_RPC_URL` (http(s) JSON-RPC endpoint), `OFPAY_NOTARY_ADDRESS` (20-byte hex notary address) and `BACKEND_SIGNER_PRIVATE_KEY` (32-byte hex signer key) are set; a partial set is a startup error. Optional chain settings: `OFPAY_CHAIN_CONFIRMATIONS` (1; QBFT gives immediate finality) and `OFPAY_CHAIN_GAS_LIMIT` (100,000). The worker polls the outbox every 5 s, polls receipts every 5 s, reclaims a locked row after 120 s, and processes 20 rows per tick.
 - **Framework errors:** unknown path → `NOT_FOUND`, wrong method → `METHOD_NOT_ALLOWED`, malformed or missing JSON → `PAYLOAD_MALFORMED`.
-- **Tests:** unit tests cover config parsing, error-code mapping, envelope, password/token handling, challenge proof binding and idempotency-key validation; `auth_flow.rs` drives register/login/wallet, `devices_flow.rs` covers the device lifecycle and the allowance-bounded rotation overlap, `allowances_flow.rs` covers issuance/caps/replay and reserve release, `admin_flow.rs` covers bootstrap/list/add/remove/last-admin and device revocation, `sync_flow.rs` covers accepted/held, duplicate replay, sync `Idempotency-Key` replay/body-conflict, counter conflict, expiry, bad signatures, unknown recipients, foreign/revoked devices, exhaustion, the batch cap, read-only verify and participant-scoped history/detail pagination, `reviews_flow.rs` covers conflict persistence, all three decisions, vote/recusal rules, chain-bound refusal, listing and cross-allowance counter conflicts, and `chain_flow.rs` drives submission, confirmation-depth gating, settlement, `AlreadyRegistered` handling, retry/exhaustion, open-review blocking, the admin chain retry and the participant-scoped chain-status and reconciliation-history endpoints through a mock `ChainClient`.
+- **Tests:** unit tests cover config parsing, error-code mapping, envelope, password/token handling, challenge proof binding and idempotency-key validation; `auth_flow.rs` drives register/login/wallet, `devices_flow.rs` covers the device lifecycle and the allowance-bounded rotation overlap, `allowances_flow.rs` covers issuance/caps/replay and reserve release, `admin_flow.rs` covers bootstrap/list/add/remove/last-admin and device revocation, `sync_flow.rs` covers accepted/held, duplicate replay, sync `Idempotency-Key` replay/body-conflict, counter conflict, expiry, bad signatures, unknown recipients, foreign/revoked devices, exhaustion, the batch cap, read-only verify and participant-scoped history/detail pagination, `reviews_flow.rs` covers conflict persistence, all three decisions, vote/recusal rules, chain-bound refusal, listing and cross-allowance counter conflicts, and `chain_flow.rs` drives submission, confirmation-depth gating, settlement, `AlreadyRegistered` handling, retry/exhaustion, open-review blocking, the admin chain retry, the participant-scoped chain-status and reconciliation-history endpoints, and the DB↔chain audit (clean pass, missing registration, unknown registration, admin-only access) through a mock `ChainClient`.

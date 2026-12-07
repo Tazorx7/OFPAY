@@ -5,6 +5,7 @@
 //! codes, endpoints) is `docs/API.md`.
 
 pub mod admin;
+pub mod audit;
 pub mod auth;
 pub mod chain;
 pub mod config;

@@ -27,6 +27,9 @@ pub const DEFAULT_MAX_SYNC_BATCH: usize = 100;
 pub const DEFAULT_CHAIN_CONFIRMATIONS: u64 = 1;
 /// Gas limit used for a `registerTransaction(bytes32)` call.
 pub const DEFAULT_CHAIN_GAS_LIMIT: u64 = 100_000;
+/// How often the DB↔chain integrity audit runs. `0` disables the timer; the
+/// admin endpoint still runs it on demand.
+pub const DEFAULT_CHAIN_AUDIT_INTERVAL_SECS: u64 = 300;
 
 /// An allowance issuer key exposed by `GET /config/keys`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -78,6 +81,8 @@ pub struct ChainConfig {
     pub signer_key: Zeroizing<[u8; 32]>,
     pub confirmations: u64,
     pub gas_limit: u64,
+    /// Seconds between DB↔chain audits inside the worker; `0` disables them.
+    pub audit_interval_secs: u64,
 }
 
 impl std::fmt::Debug for ChainConfig {
@@ -89,6 +94,7 @@ impl std::fmt::Debug for ChainConfig {
             .field("signer_key", &"redacted")
             .field("confirmations", &self.confirmations)
             .field("gas_limit", &self.gas_limit)
+            .field("audit_interval_secs", &self.audit_interval_secs)
             .finish()
     }
 }
@@ -234,12 +240,18 @@ impl Config {
                 name: "OFPAY_CHAIN_GAS_LIMIT",
             });
         }
+        let chain_audit_interval_secs = number(
+            lookup("OFPAY_CHAIN_AUDIT_INTERVAL_SECS"),
+            "OFPAY_CHAIN_AUDIT_INTERVAL_SECS",
+            DEFAULT_CHAIN_AUDIT_INTERVAL_SECS,
+        )?;
         let chain = parse_chain_config(
             lookup("BESU_RPC_URL"),
             lookup("OFPAY_NOTARY_ADDRESS"),
             lookup("BACKEND_SIGNER_PRIVATE_KEY"),
             chain_confirmations,
             chain_gas_limit,
+            chain_audit_interval_secs,
         )?;
 
         let issuer_seed = parse_issuer_seed(lookup("OFPAY_ISSUER_SEED").as_deref())?;
@@ -343,6 +355,7 @@ fn parse_chain_config(
     signer_key: Option<String>,
     confirmations: u64,
     gas_limit: u64,
+    audit_interval_secs: u64,
 ) -> Result<Option<ChainConfig>, ConfigError> {
     let present = [
         rpc_url.as_deref().map(str::trim).filter(|v| !v.is_empty()),
@@ -385,6 +398,7 @@ fn parse_chain_config(
         signer_key: Zeroizing::new(signer_key),
         confirmations,
         gas_limit,
+        audit_interval_secs,
     }))
 }
 

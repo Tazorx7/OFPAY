@@ -262,13 +262,26 @@ QBFT finality. `OFPAY_CHAIN_CONFIRMATIONS` (default 1) and
 the worker is disabled and the API logs a warning; a partial set is a startup
 error. The worker requires no `forge`/`cast` at runtime.
 
+### Integrity audit
+
+The chain only helps if something checks it. The API diffs the database against
+the notary every `OFPAY_CHAIN_AUDIT_INTERVAL_SECS` (default `300`; `0` disables
+the timer) and on demand with `GET /blockchain/audit` (app admin). It reads the
+notary's `TransactionRegistered` logs with `eth_getLogs` and flags a confirmed
+record with no registration (or a block/hash mismatch), a reconciled row without
+a confirmed record, and a registration the backend does not know or has parked
+on a terminal state. An in-flight `BLOCKCHAIN_SUBMISSION` registration is
+expected and not flagged. A pruned node returns only its retained log window, so
+point the audit at a node that keeps the full history.
+
 ### Automated live smoke test
 
 The API carries an ignored integration test that drives the real `BesuClient`
 (not the mock) against this network: it seeds a due payment, submits
 `registerTransaction(bytes32)`, polls the receipt and asserts the reserve moves
-to the recipient and `isRegistered(tx_id)` is true. With the network up, the
-notary deployed, and a fresh database:
+to the recipient, `isRegistered(tx_id)` is true, and the DB↔chain audit re-reads
+the notary's logs clean for that transaction. With the network up, the notary
+deployed, and a fresh database:
 
 ```bash
 # From the repository root, with BESU_RPC_URL, OFPAY_NOTARY_ADDRESS and
