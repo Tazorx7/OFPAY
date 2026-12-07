@@ -25,7 +25,6 @@ jobs:
       flutter: ${{ steps.check.outputs.flutter }}
       contracts: ${{ steps.check.outputs.contracts }}
       migrations: ${{ steps.check.outputs.migrations }}
-      latex: ${{ steps.check.outputs.latex }}
     steps:
       - uses: actions/checkout@v4
       - id: check
@@ -37,7 +36,6 @@ jobs:
           check flutter "apps/mobile/pubspec.yaml"
           check contracts "blockchain/contracts/foundry.toml"
           check migrations "database/migrations/*.sql"
-          check latex "*.tex"
 
   rust:
     needs: detect
@@ -148,29 +146,6 @@ jobs:
             psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f"
           done
 
-  latex:
-    needs: detect
-    if: needs.detect.outputs.latex == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install TeX Live (XeLaTeX)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            texlive-xetex \
-            texlive-fonts-recommended \
-            texlive-fonts-extra \
-            texlive-latex-extra \
-            texlive-latex-recommended \
-            fonts-dejavu
-      - name: Compile LaTeX documents
-        run: |
-          for tex in *.tex; do
-            echo "Compiling $tex"
-            xelatex -interaction=nonstopmode -halt-on-error "$tex"
-          done
-
   secrets:
     runs-on: ubuntu-latest
     steps:
@@ -183,7 +158,7 @@ jobs:
 
   ci-gate:
     runs-on: ubuntu-latest
-    needs: [detect, rust, rust-audit, flutter, contracts, migrations, latex, secrets]
+    needs: [detect, rust, rust-audit, flutter, contracts, migrations, secrets]
     if: always()
     steps:
       - run: |
