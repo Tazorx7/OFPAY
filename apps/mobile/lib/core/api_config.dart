@@ -8,6 +8,7 @@ class ApiConfig {
   /// Base URL of the API. Override via environment or runtime config.
   static String get baseUrl {
     // Allow override from a dart define: --dart-define=OFPAY_API_BASE_URL=...
+    // ignore: prefer_const_constructors
     final fromEnv = String.fromEnvironment('OFPAY_API_BASE_URL');
     if (fromEnv.isNotEmpty) return fromEnv;
 
