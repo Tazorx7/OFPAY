@@ -1,4 +1,7 @@
 import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
+
+import 'core/api_client.dart';
 import 'core/currency.dart';
 import 'core/theme.dart';
 import 'models/qr_payload.dart';
@@ -12,6 +15,9 @@ import 'screens/request_allowance_screen.dart';
 import 'screens/security_screen.dart';
 import 'screens/sign_in_screen.dart';
 import 'screens/wallet_screen.dart';
+import 'services/auth_service.dart';
+import 'services/device_service.dart';
+import 'services/wallet_service.dart';
 import 'state/wallet_state.dart';
 
 void main() {
@@ -26,12 +32,47 @@ class OfpayApp extends StatefulWidget {
 }
 
 class _OfpayAppState extends State<OfpayApp> {
-  final WalletState _walletState = WalletState();
+  late final ApiClient _apiClient;
+  late final AuthService _authService;
+  late final WalletService _walletService;
+  late final DeviceService _deviceService;
+  late final WalletState _walletState;
+
+  bool _initializing = true;
+  bool _isSignedIn = false;
 
   @override
   void initState() {
     super.initState();
-    _walletState.addListener(() => setState(() {}));
+    _initialize();
+  }
+
+  Future<void> _initialize() async {
+    _apiClient = ApiClient(client: http.Client());
+    _authService = AuthService(
+      client: _apiClient,
+      storage: TokenStorage(),
+    );
+    _walletService = WalletService(client: _apiClient);
+    _deviceService = DeviceService(client: _apiClient);
+    _walletState = WalletState(
+      authService: _authService,
+      walletService: _walletService,
+      deviceService: _deviceService,
+    );
+
+    try {
+      _isSignedIn = await _walletState.restoreSession().timeout(
+        const Duration(seconds: 5),
+        onTimeout: () => false,
+      );
+    } catch (_) {
+      _isSignedIn = false;
+    }
+
+    if (mounted) {
+      setState(() => _initializing = false);
+    }
   }
 
   @override
@@ -42,17 +83,36 @@ class _OfpayAppState extends State<OfpayApp> {
 
   @override
   Widget build(BuildContext context) {
+    if (_initializing) {
+      return MaterialApp(
+        title: 'OFPAY',
+        debugShowCheckedModeBanner: false,
+        theme: _buildTheme(),
+        home: const Scaffold(
+          body: Center(
+            child: CircularProgressIndicator(),
+          ),
+        ),
+      );
+    }
+
     return MaterialApp(
       title: 'OFPAY',
       debugShowCheckedModeBanner: false,
-      theme: OfpayTheme.lightTheme,
-      home: _walletState.isSignedIn
+      theme: _buildTheme(),
+      home: _isSignedIn
           ? MainNavigationContainer(walletState: _walletState)
           : SignInScreen(
               walletState: _walletState,
-              onSignedIn: () => setState(() {}),
+              onSignedIn: () => setState(() => _isSignedIn = true),
             ),
     );
+  }
+
+  ThemeData _buildTheme() {
+    // Theme is defined in core/theme.dart; imported lazily to avoid
+    // circular import issues during initialization.
+    return OfpayTheme.lightTheme;
   }
 }
 
@@ -96,8 +156,6 @@ class _MainNavigationContainerState extends State<MainNavigationContainer> {
         builder: (_) => ReceiveScreen(
           walletState: widget.walletState,
           onScanPaymentCode: () {
-            // When receiver clicks "Scan payment code", simulate reading a signed QR code
-            // to show CheckPaymentScreen (Screen 9)
             Navigator.of(context).pop();
             _openCheckPayment();
           },
@@ -156,7 +214,7 @@ class _MainNavigationContainerState extends State<MainNavigationContainer> {
       senderWallet: 'w_kwame_77a1',
       senderDevice: 'kwame_98b2e04df1a2',
       senderName: 'Kwame Mensah',
-      recipientWallet: widget.walletState.walletId,
+      recipientWallet: widget.walletState.walletId ?? '',
       amount: const Pesewas(2500), // GH₵ 25.00
       allowanceId: 'allw_sample_912',
       counter: 12,

@@ -29,7 +29,7 @@ class _RequestAllowanceScreenState extends State<RequestAllowanceScreen> {
 
   Pesewas get _requestedPesewas => Pesewas.parse(_amountController.text);
 
-  void _handleRequest() {
+  Future<void> _handleRequest() async {
     setState(() => _validationError = null);
 
     if (!widget.walletState.isOnline) {
@@ -54,9 +54,13 @@ class _RequestAllowanceScreenState extends State<RequestAllowanceScreen> {
       return;
     }
 
-    final success = widget.walletState.requestAllowance(amount);
-    if (success) {
+    try {
+      await widget.walletState.requestAllowance(amount.amount);
       widget.onAllowanceGranted();
+    } catch (e) {
+      setState(() {
+        _validationError = e.toString();
+      });
     }
   }
 
@@ -217,7 +221,7 @@ class _RequestAllowanceScreenState extends State<RequestAllowanceScreen> {
               const Spacer(),
               OfpayButton(
                 text: 'Request allowance',
-                onPressed: isOffline ? null : _handleRequest,
+                onPressed: isOffline ? null : () => _handleRequest(),
               ),
               const SizedBox(height: 8),
               OfpayButton(

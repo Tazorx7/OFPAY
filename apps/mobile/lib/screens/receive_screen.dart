@@ -31,7 +31,7 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
   @override
   Widget build(BuildContext context) {
     final payload = RecipientQrPayload(
-      walletId: widget.walletState.walletId,
+      walletId: widget.walletState.walletId ?? '',
       deviceId: widget.walletState.deviceId,
       recipientName: widget.walletState.userName,
     );

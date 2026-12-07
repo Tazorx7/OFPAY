@@ -25,7 +25,7 @@ class _SignInScreenState extends State<SignInScreen> {
       TextEditingController(text: '••••••••');
   String? _errorMessage;
 
-  void _handleSignIn() {
+  Future<void> _handleSignIn() async {
     setState(() => _errorMessage = null);
 
     if (!widget.walletState.isOnline) {
@@ -44,11 +44,17 @@ class _SignInScreenState extends State<SignInScreen> {
       return;
     }
 
-    widget.walletState.signIn(
-      _emailController.text.trim(),
-      _passwordController.text.trim(),
-    );
-    widget.onSignedIn();
+    try {
+      await widget.walletState.login(
+        phoneE164: _emailController.text.trim(),
+        password: _passwordController.text.trim(),
+      );
+      widget.onSignedIn();
+    } catch (e) {
+      setState(() {
+        _errorMessage = 'Email or password is incorrect.';
+      });
+    }
   }
 
   @override
@@ -144,7 +150,7 @@ class _SignInScreenState extends State<SignInScreen> {
               const Spacer(),
               OfpayButton(
                 text: 'Sign in',
-                onPressed: _handleSignIn,
+                onPressed: () => _handleSignIn(),
               ),
               const SizedBox(height: 8),
               OfpayButton(

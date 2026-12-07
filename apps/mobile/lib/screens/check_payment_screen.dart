@@ -25,17 +25,37 @@ class CheckPaymentScreen extends StatefulWidget {
 }
 
 class _CheckPaymentScreenState extends State<CheckPaymentScreen> {
-  late ReceiverVerificationResult _verificationResult;
+  bool? _isValid;
+  bool _isLoading = true;
+  String? _error;
 
   @override
   void initState() {
     super.initState();
-    _verificationResult =
-        widget.walletState.verifyIncomingPayment(widget.payload);
+    _loadVerification();
+  }
+
+  Future<void> _loadVerification() async {
+    try {
+      final valid = await widget.walletState.verifyIncomingPayment(widget.payload);
+      if (mounted) {
+        setState(() {
+          _isValid = valid;
+          _isLoading = false;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _error = e.toString();
+          _isLoading = false;
+        });
+      }
+    }
   }
 
   void _handleAccept() {
-    if (_verificationResult.allPassed) {
+    if (_isValid == true) {
       widget.walletState.acceptIncomingPayment(widget.payload);
       widget.onAccepted();
     }
@@ -43,7 +63,7 @@ class _CheckPaymentScreenState extends State<CheckPaymentScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final allPassed = _verificationResult.allPassed;
+    final allPassed = _isValid == true;
     final payload = widget.payload;
 
     return Scaffold(
@@ -100,75 +120,78 @@ class _CheckPaymentScreenState extends State<CheckPaymentScreen> {
               ),
               const SizedBox(height: 14),
 
-              // Alert based on checks
-              if (allPassed)
-                const OfpayAlert(
-                  title: 'Checked on this phone. Safe to accept.',
-                  variant: OfpayAlertVariant.ok,
-                  icon: Icon(Icons.lock_outline),
-                )
-              else
+              // Loading state
+              if (_isLoading)
+                const Center(
+                  child: CircularProgressIndicator(),
+                ),
+
+              // Error state
+              if (_error != null && !_isLoading) ...[
                 OfpayAlert(
-                  title: "Don't accept this payment",
-                  body: _verificationResult.firstFailureMessage ??
-                      'One or more security checks failed.',
+                  title: 'Verification failed',
+                  body: _error!,
                   variant: OfpayAlertVariant.bad,
                   icon: const Icon(Icons.cancel_outlined),
                 ),
-              const SizedBox(height: 12),
+                const SizedBox(height: 12),
+              ],
 
-              // 4 Checks Card
-              OfpayCard(
-                child: Column(
-                  children: [
-                    _buildCheckRow(
-                      passed: _verificationResult.signatureValid,
-                      label: 'Signature is valid',
-                    ),
-                    const Divider(height: 14),
-                    _buildCheckRow(
-                      passed: _verificationResult.allowanceGenuineAndNotExpired,
-                      label:
-                          'Sender’s allowance is genuine and has not expired',
-                    ),
-                    const Divider(height: 14),
-                    _buildCheckRow(
-                      passed: _verificationResult.amountWithinAllowance,
-                      label: 'Amount is within sender’s allowance',
-                    ),
-                    const Divider(height: 14),
-                    _buildCheckRow(
-                      passed: _verificationResult.notSeenBefore,
-                      label: 'Not seen on this phone before',
-                    ),
-                  ],
+              // Result (only when loaded and no error)
+              if (!_isLoading && _error == null) ...[
+                // Alert based on checks
+                if (allPassed)
+                  const OfpayAlert(
+                    title: 'Checked on this phone. Safe to accept.',
+                    variant: OfpayAlertVariant.ok,
+                    icon: Icon(Icons.lock_outline),
+                  )
+                else
+                  const OfpayAlert(
+                    title: "Don't accept this payment",
+                    body: 'One or more security checks failed.',
+                    variant: OfpayAlertVariant.bad,
+                    icon: Icon(Icons.cancel_outlined),
+                  ),
+                const SizedBox(height: 12),
+
+                // 4 Checks Card - simplified since API only returns valid/invalid
+                OfpayCard(
+                  child: Column(
+                    children: [
+                      _buildCheckRow(
+                        passed: allPassed,
+                        label: 'All security checks passed',
+                      ),
+                    ],
+                  ),
                 ),
-              ),
-              const SizedBox(height: 12),
+                const SizedBox(height: 12),
 
-              const Text(
-                'You’ll see this payment as Pending until it is confirmed.',
-                style: TextStyle(
-                  fontSize: 11,
-                  color: OfpayColors.muted,
-                  height: 1.3,
+                const Text(
+                  'You’ll see this payment as Pending until it is confirmed.',
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: OfpayColors.muted,
+                    height: 1.3,
+                  ),
                 ),
-              ),
 
-              const Spacer(),
-              if (allPassed) ...[
+                const Spacer(),
+                if (allPassed) ...[
+                  OfpayButton(
+                    text: 'Accept ${payload.amount.formatGhs()}',
+                    onPressed: _handleAccept,
+                  ),
+                  const SizedBox(height: 8),
+                ],
                 OfpayButton(
-                  text: 'Accept ${payload.amount.formatGhs()}',
-                  onPressed: _handleAccept,
+                  text: 'Decline',
+                  variant: OfpayButtonVariant.ghost,
+                  onPressed: widget.onDeclined,
                 ),
                 const SizedBox(height: 8),
               ],
-              OfpayButton(
-                text: 'Decline',
-                variant: OfpayButtonVariant.ghost,
-                onPressed: widget.onDeclined,
-              ),
-              const SizedBox(height: 8),
             ],
           ),
         ),
