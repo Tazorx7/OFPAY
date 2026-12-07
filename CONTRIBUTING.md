@@ -2,13 +2,23 @@
 
 Thank you for helping build OFPAY — a cryptographically secured offline peer-to-peer payment prototype using a permissioned blockchain. Please read [`docs/PRD.md`](docs/PRD.md) before proposing changes. The PRD defines the scope, architecture and transaction lifecycle that all contributions must respect.
 
-## Current phase: governance only
+## Current phase: engine implemented, API foundation in progress
 
-We are in the setup phase. **No application code is being merged yet.**
+The Rust workstream was unblocked. The cryptographic engine (`crates/payment-engine`),
+its C ABI (`crates/payment-engine-ffi`), golden vectors, CI and the Solidity notary
+(`blockchain/contracts`) are on `master` (the notary initially landed on `main` and is
+synced here). The Axum service in `services/api/` has its foundation — envelope and
+request ids, register/login, wallet read, issuer keys, `/healthz` — with the remaining
+endpoints and the chain worker still to come. The Flutter app under `apps/mobile/` is in
+progress.
 
-- The Rust workstream (cryptographic payment engine and Axum backend) is **on hold** until the group finishes its discussion. The project owner will take that workstream afterwards.
-- DevOps will add the initial infrastructure code (containers, CI, local network configuration) in a separate, later change.
-- For now, only governance and documentation changes should be proposed. Do not open PRs adding Flutter, Rust, Solidity, database or CI code until the group agrees on the API/database contracts and workstream ownership.
+- The remaining API endpoints, most database tables and the chain worker are **not yet
+  implemented**; their contracts live in `docs/API.md` and `docs/architecture.md`.
+- API tests need Postgres: export `DATABASE_URL` (CI starts one for the `rust` job).
+- DevOps owns infrastructure and CI (`.github/workflows/ci.yml`, `scripts/ci-local.sh`).
+- Feature PRs are welcome in the areas above, but respect the component boundaries: only
+  the engine may encode canonical CBOR, hash or sign, and Dart/Axum call it rather than
+  reimplementing it. See [`docs/FFI.md`](docs/FFI.md) for the Dart boundary.
 
 ## Branch model (summary)
 
@@ -36,7 +46,8 @@ After each promotion, `main` and `master` must have **identical content** (GitHu
 4. Feature work targets `master`. A PR may target `main` **only** to promote an already-tested `master` commit, or for a documented emergency fix approved by the admin.
 5. Keep PRs focused and describe what changed, how you tested it, and which PRD requirement it supports.
 6. Do not force-push to `main` or `master`. Force pushes are blocked.
-7. Once CI is introduced by DevOps, required status checks will be added to the protections. Do not try to merge with failing checks.
+7. CI is live (`.github/workflows/ci.yml`, required `ci-gate`). Do not try to merge with failing checks.
+8. A separate weekly scheduled audit (`.github/workflows/scheduled-audit.yml`) runs `cargo audit`, OSV-Scanner over every dependency lockfile, and Slither on the contracts. It is advisory and not part of `ci-gate`; treat a red run as a prompt to open a fix PR. Accepted OSV advisories are listed in `osv-scanner.toml`.
 
 ## Copilot and AI agents are not contributors
 
@@ -61,8 +72,8 @@ Workstreams are areas of responsibility, not fixed assignments. Claim one only a
 
 - **A — Mobile application** (Flutter, Android, QR, SQLite).
 - **B — Backend and database** (Rust/Axum, PostgreSQL, migrations).
-- **C — Cryptographic payment engine** (Rust, Ed25519, hashing, canonical encoding) — *on hold, owner to take after discussion*.
-- **D — Blockchain infrastructure** (Besu/QBFT, Solidity contract) — DevOps will handle initial infrastructure.
+- **C — Cryptographic payment engine** (Rust, Ed25519, hashing, canonical encoding) — implemented on `master`; changes must preserve the golden vectors and FFI contract.
+- **D — Blockchain infrastructure** (Besu/QBFT, Solidity contract) — notary contract and local deployment guide implemented; production network/infrastructure stays with DevOps.
 - **E — Integration, testing and documentation**.
 
 Agree on API contracts and database schemas before implementing in parallel (PRD §11–12).
@@ -72,7 +83,7 @@ Agree on API contracts and database schemas before implementing in parallel (PRD
 - [ ] Based on `master` (unless this is a promotion PR to `main`).
 - [ ] No direct pushes to protected branches.
 - [ ] Changes match the PRD scope; no real money, bank or mobile-money integrations.
-- [ ] Tests/demonstration steps described (no code yet during this phase).
+- [ ] Tests/demonstration steps described (and the relevant `cargo test` / `flutter test` / `forge test` output).
 - [ ] No Copilot/bot authorship or co-authorship.
 - [ ] Branch deletion not requested without admin approval.
 - [ ] Documentation updated where behaviour or process changed.

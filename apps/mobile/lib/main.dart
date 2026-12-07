@@ -207,7 +207,6 @@ class _MainNavigationContainerState extends State<MainNavigationContainer> {
   }
 
   void _openCheckPayment() {
-    // Generate a sample verified incoming payment payload from Kwame Mensah
     final samplePayload = PaymentQrPayload(
       transactionId:
           'tx_${DateTime.now().millisecondsSinceEpoch.toRadixString(16)}',
@@ -215,7 +214,7 @@ class _MainNavigationContainerState extends State<MainNavigationContainer> {
       senderDevice: 'kwame_98b2e04df1a2',
       senderName: 'Kwame Mensah',
       recipientWallet: widget.walletState.walletId ?? '',
-      amount: const Pesewas(2500), // GH₵ 25.00
+      amount: const Pesewas(2500),
       allowanceId: 'allw_sample_912',
       counter: 12,
       timestamp: DateTime.now(),
@@ -229,11 +228,10 @@ class _MainNavigationContainerState extends State<MainNavigationContainer> {
           payload: samplePayload,
           onAccepted: () {
             Navigator.of(context).pop();
-            setState(() => _tabIndex = 1); // switch to Activity to see pending
+            setState(() => _tabIndex = 1);
             ScaffoldMessenger.of(context).showSnackBar(
               const SnackBar(
-                content:
-                    Text('Payment accepted as Pending local verification.'),
+                content: Text('Payment accepted as Pending local verification.'),
               ),
             );
           },

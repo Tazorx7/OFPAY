@@ -31,7 +31,7 @@ feature/*     ●───PR────●───────────PR�
 | Block force pushes | on | History cannot be rewritten. |
 | Block branch deletion | on | Branches cannot be deleted. |
 | Enforce protections for administrators | on | The owner is bound by the same rules. |
-| Required status checks | none yet | Will be added when DevOps introduces CI; do not add check names before the workflows exist, otherwise all PRs would be blocked. |
+| Required status checks | `ci-gate` (strict) | Branch must be up to date and the aggregate `ci-gate` check green before merge (fmt, clippy, workspace tests, `cargo audit`, Flutter, secrets/detect). |
 
 To inspect the live settings:
 
@@ -39,6 +39,11 @@ To inspect the live settings:
 gh api repos/Tazorx7/OFPAY/branches/main/protection
 gh api repos/Tazorx7/OFPAY/branches/master/protection
 ```
+
+The required check stays `ci-gate` only. A separate weekly scheduled audit
+(`.github/workflows/scheduled-audit.yml`) scans Rust, Dart and Solidity
+dependencies and the contracts against `master`. It is advisory, does not gate
+merges, and its OSV allowlist lives in `osv-scanner.toml`.
 
 Do not weaken these settings without an explicit decision recorded in an issue or PR.
 
@@ -63,6 +68,8 @@ Do not weaken these settings without an explicit decision recorded in an issue o
 
 Use a merge or squash strategy consistently. Because both branches are protected, prefer the PR flow over pushing the same SHA to both refs manually.
 
+**If a change lands on `main` by mistake:** open a backport PR from that change to `master` (cherry-pick the same commits) before further feature work, then promote `master` back to `main` once the trees match. Besides keeping `master` as the integration branch, this matters for CI: `detect` only runs the `contracts` job when `blockchain/contracts/foundry.toml` exists on the branch being tested.
+
 ## 4. Emergency fixes to `main`
 
 `main` is sacred: emergency direct changes are not allowed. If a release blocker is found:
@@ -83,4 +90,4 @@ Copilot and other bots are not contributors and must not author or co-author com
 
 ## 7. Ownership
 
-`@Tazorx7` (Prince) is the repository admin and code owner. Workstream ownership and API/database contracts are decided by group discussion before implementation begins; the Rust workstream is currently on hold.
+`@Tazorx7` (Prince) is the repository admin and code owner. Workstream ownership and API/database contracts are decided by group discussion. The Rust engine and FFI layer are implemented; the Axum API, database and chain worker are still open workstreams.

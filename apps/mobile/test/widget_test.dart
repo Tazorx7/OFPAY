@@ -12,7 +12,6 @@ void main() {
     await tester.pumpWidget(const OfpayApp());
     await tester.pumpAndSettle();
 
-    // App should show sign-in screen (no backend available in tests)
     expect(find.text('Sign in to your wallet'), findsOneWidget);
     expect(find.text('Email'), findsOneWidget);
     expect(find.text('Password'), findsOneWidget);
@@ -25,8 +24,6 @@ void main() {
     await tester.pumpWidget(const OfpayApp());
     await tester.pumpAndSettle();
 
-    // On sign-in screen, tap sign in (will fail without backend, but
-    // the button should exist)
     expect(find.text('Sign in'), findsOneWidget);
   });
 }

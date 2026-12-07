@@ -1,0 +1,902 @@
+//! Chain worker, settlement and chain-status integration tests.
+//!
+//! Requires `DATABASE_URL`. The worker is driven through a mock [`ChainClient`],
+//! so no Besu node is needed. Tests share a database, so a global async mutex
+//! serialises the tests that make outbox rows due.
+
+use std::collections::VecDeque;
+use std::sync::Mutex;
+
+use axum::body::Body;
+use axum::http::{header, HeaderMap, Request, StatusCode};
+use axum::Router;
+use http_body_util::BodyExt as _;
+use ofpay_api::chain::{ChainClient, ChainError, Receipt, SubmitOutcome};
+use ofpay_api::{app, AppState, Config};
+use rand::RngCore;
+use serde_json::{json, Value};
+use sqlx_core::row::Row;
+use sqlx_postgres::{PgPool, PgPoolOptions};
+use tower::ServiceExt as _;
+use uuid::Uuid;
+
+/// Derives the mock's chain hash from the (random) `tx_id`, so records never
+/// collide across tests or across runs against the shared test database.
+fn hash_for(tx_id: &str) -> String {
+    format!("0x{tx_id}")
+}
+
+async fn pool() -> PgPool {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::new("error"))
+        .try_init();
+    let url = std::env::var("DATABASE_URL")
+        .expect("DATABASE_URL must be set to run the API integration tests");
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&url)
+        .await
+        .expect("connect to Postgres");
+    ofpay_api::db::migrate(&pool)
+        .await
+        .expect("apply migrations");
+    // The worker scans the whole outbox, so every run must start without rows
+    // left behind by an earlier run of this shared test database. Every test
+    // holds `CHAIN_LOCK`, so this truncation is serialised and cannot race a
+    // sibling test's seeded rows. Truncating `transactions` cascades to the
+    // whole chain graph (outbox, records, reviews, events).
+    sqlx_core::query::query("TRUNCATE TABLE transactions CASCADE")
+        .execute(&pool)
+        .await
+        .expect("reset chain tables");
+    pool
+}
+
+fn test_config() -> Config {
+    Config {
+        bind: "127.0.0.1:0".to_owned(),
+        database_url: "unused-in-tests".to_owned(),
+        allowance_cap_minor: 10_000,
+        wallet_seed_minor: 500_000,
+        contest_window_secs: 300,
+        session_ttl_secs: 86_400,
+        challenge_ttl_secs: 300,
+        allowance_ttl_secs: 1_800,
+        issuer_seed: None,
+        issuer_keys: Vec::new(),
+        chain_context: "ofpay-devnet".to_owned(),
+        max_sync_batch: 100,
+        initial_admins: Vec::new(),
+        chain: None,
+    }
+}
+
+/// The worker scans the shared outbox; running these tests concurrently would
+/// let one test submit another's rows.
+static CHAIN_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+async fn chain_guard() -> tokio::sync::MutexGuard<'static, ()> {
+    CHAIN_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await
+}
+
+fn phone() -> String {
+    let value = Uuid::new_v4().as_u128() % 1_000_000_000;
+    format!("+233{value:09}")
+}
+
+fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut bytes = [0u8; N];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    bytes
+}
+
+fn random_tx_id() -> String {
+    hex::encode(random_bytes::<32>())
+}
+
+async fn seed_actor(pool: &PgPool, available_minor: i64, reserved_minor: i64) -> (Uuid, Uuid) {
+    let user_id = Uuid::new_v4();
+    let wallet_id = Uuid::new_v4();
+    sqlx_core::query::query(
+        "INSERT INTO users (id, phone_e164, password_hash) VALUES ($1, $2, 'test')",
+    )
+    .bind(user_id)
+    .bind(phone())
+    .execute(pool)
+    .await
+    .expect("insert user");
+    sqlx_core::query::query(
+        "INSERT INTO wallets (id, user_id, available_minor, reserved_minor) \
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(wallet_id)
+    .bind(user_id)
+    .bind(available_minor)
+    .bind(reserved_minor)
+    .execute(pool)
+    .await
+    .expect("insert wallet");
+    (user_id, wallet_id)
+}
+
+/// Creates a due outbox row for an accepted 3,000-pesewa payment.
+async fn seed_transaction(
+    pool: &PgPool,
+    sender_user: Uuid,
+    sender_wallet: Uuid,
+    recipient_wallet: Uuid,
+    amount_minor: i64,
+) -> String {
+    let device_id = Uuid::new_v4();
+    let key_id = random_bytes::<8>();
+    let public_key = random_bytes::<32>();
+    let allowance_id = Uuid::new_v4();
+    let tx_id = random_tx_id();
+    let tx_bytes = hex::decode(&tx_id).expect("tx id hex");
+    let now = chrono::Utc::now().timestamp();
+
+    sqlx_core::query::query("INSERT INTO devices (id, user_id) VALUES ($1, $2)")
+        .bind(device_id)
+        .bind(sender_user)
+        .execute(pool)
+        .await
+        .expect("insert device");
+
+    sqlx_core::query::query(
+        "INSERT INTO device_public_keys (key_id, device_id, public_key) VALUES ($1, $2, $3)",
+    )
+    .bind(key_id.as_slice())
+    .bind(device_id)
+    .bind(public_key.as_slice())
+    .execute(pool)
+    .await
+    .expect("insert key");
+
+    sqlx_core::query::query(
+        "INSERT INTO offline_allowances \
+         (allowance_id, nonce, wallet_id, device_id, key_id, issuer_key_id, \
+          max_amount_minor, consumed_minor, mode, not_before, expires_at, signature) \
+         VALUES ($1, $2, $3, $4, $5, $6, 5000, $7, 'multi_spend', $8, $9, $10)",
+    )
+    .bind(allowance_id)
+    .bind(random_bytes::<32>().as_slice())
+    .bind(sender_wallet)
+    .bind(device_id)
+    .bind(key_id.as_slice())
+    .bind(random_bytes::<8>().as_slice())
+    .bind(amount_minor)
+    .bind(now - 60)
+    .bind(now + 1_800)
+    .bind([0u8; 64].as_slice())
+    .execute(pool)
+    .await
+    .expect("insert allowance");
+
+    sqlx_core::query::query(
+        "INSERT INTO transactions \
+         (tx_id, payload_hash, batch_id, allowance_id, sender_wallet_id, \
+          recipient_wallet_id, sender_device_id, sender_key_id, amount_minor, \
+          counter, created_at_device, payment_expires_at, state) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 1, $10, $11, \
+                 'BLOCKCHAIN_SUBMISSION')",
+    )
+    .bind(&tx_id)
+    .bind(tx_bytes.as_slice())
+    .bind(Uuid::new_v4())
+    .bind(allowance_id)
+    .bind(sender_wallet)
+    .bind(recipient_wallet)
+    .bind(device_id)
+    .bind(key_id.as_slice())
+    .bind(amount_minor)
+    .bind(now)
+    .bind(now + 1_800)
+    .execute(pool)
+    .await
+    .expect("insert transaction");
+
+    sqlx_core::query::query(
+        "INSERT INTO blockchain_outbox (tx_id, status, held_until) VALUES ($1, 'held', $2)",
+    )
+    .bind(&tx_id)
+    .bind(now - 1)
+    .execute(pool)
+    .await
+    .expect("insert outbox");
+
+    tx_id
+}
+
+async fn force_due(pool: &PgPool, tx_id: &str) {
+    sqlx_core::query::query(
+        "UPDATE blockchain_outbox \
+         SET next_attempt_at = now() - interval '1 second', locked_at = NULL \
+         WHERE tx_id = $1",
+    )
+    .bind(tx_id)
+    .execute(pool)
+    .await
+    .expect("force outbox row due");
+}
+
+async fn wallet(pool: &PgPool, wallet_id: Uuid) -> (i64, i64) {
+    let row = sqlx_core::query::query(
+        "SELECT available_minor, reserved_minor FROM wallets WHERE id = $1",
+    )
+    .bind(wallet_id)
+    .fetch_one(pool)
+    .await
+    .expect("wallet");
+    (row.get("available_minor"), row.get("reserved_minor"))
+}
+
+async fn outbox(pool: &PgPool, tx_id: &str) -> (String, i32) {
+    let row =
+        sqlx_core::query::query("SELECT status, attempts FROM blockchain_outbox WHERE tx_id = $1")
+            .bind(tx_id)
+            .fetch_one(pool)
+            .await
+            .expect("outbox");
+    (row.get("status"), row.get("attempts"))
+}
+
+async fn transaction_state(pool: &PgPool, tx_id: &str) -> (String, Option<String>) {
+    let row =
+        sqlx_core::query::query("SELECT state, failure_code FROM transactions WHERE tx_id = $1")
+            .bind(tx_id)
+            .fetch_one(pool)
+            .await
+            .expect("transaction");
+    (row.get("state"), row.get("failure_code"))
+}
+
+async fn event_count(pool: &PgPool, tx_id: &str, event_type: &str) -> i64 {
+    sqlx_core::query::query(
+        "SELECT count(*) AS n FROM reconciliation_events \
+         WHERE tx_id = $1 AND event_type = $2",
+    )
+    .bind(tx_id)
+    .bind(event_type)
+    .fetch_one(pool)
+    .await
+    .expect("events")
+    .get("n")
+}
+
+#[derive(Debug)]
+enum SubmitStep {
+    Ok(String),
+    Already,
+    Err(String),
+}
+
+#[derive(Default)]
+struct MockChain {
+    submits: Mutex<VecDeque<SubmitStep>>,
+    receipts: Mutex<VecDeque<Option<Receipt>>>,
+    heads: Mutex<VecDeque<u64>>,
+    registered: Mutex<VecDeque<bool>>,
+}
+
+impl MockChain {
+    fn new(submits: Vec<SubmitStep>) -> Self {
+        Self {
+            submits: Mutex::new(submits.into()),
+            ..Self::default()
+        }
+    }
+
+    fn with_receipts(mut self, receipts: Vec<Option<Receipt>>) -> Self {
+        self.receipts = Mutex::new(receipts.into());
+        self
+    }
+
+    fn with_heads(mut self, heads: Vec<u64>) -> Self {
+        self.heads = Mutex::new(heads.into());
+        self
+    }
+}
+
+impl ChainClient for MockChain {
+    fn chain_id(&self) -> u64 {
+        1337
+    }
+
+    async fn submit(&self, tx_id: &str) -> Result<SubmitOutcome, ChainError> {
+        match self
+            .submits
+            .lock()
+            .expect("mock submits")
+            .pop_front()
+            .unwrap_or_else(|| SubmitStep::Ok(hash_for(tx_id)))
+        {
+            SubmitStep::Ok(hash) => Ok(SubmitOutcome::Submitted { hash }),
+            SubmitStep::Already => Ok(SubmitOutcome::AlreadyRegistered),
+            SubmitStep::Err(message) => Err(ChainError::Transport(message)),
+        }
+    }
+
+    async fn receipt(&self, hash: &str) -> Result<Option<Receipt>, ChainError> {
+        Ok(self
+            .receipts
+            .lock()
+            .expect("mock receipts")
+            .pop_front()
+            .flatten()
+            .map(|mut receipt| {
+                receipt.transaction_hash = hash.to_owned();
+                receipt
+            }))
+    }
+
+    async fn head(&self) -> Result<u64, ChainError> {
+        Ok(self
+            .heads
+            .lock()
+            .expect("mock heads")
+            .pop_front()
+            .unwrap_or(100))
+    }
+
+    async fn is_registered(&self, _tx_id: &str) -> Result<bool, ChainError> {
+        Ok(self
+            .registered
+            .lock()
+            .expect("mock registered")
+            .pop_front()
+            .unwrap_or(false))
+    }
+}
+
+fn receipt(success: bool, block_number: u64) -> Receipt {
+    Receipt {
+        success,
+        block_number,
+        transaction_hash: String::new(),
+    }
+}
+
+#[tokio::test]
+async fn submits_then_settles_and_moves_reserve_to_recipient() {
+    let _guard = chain_guard().await;
+    let pool = pool().await;
+    let (sender_user, sender_wallet) = seed_actor(&pool, 495_000, 5_000).await;
+    let (_, recipient_wallet) = seed_actor(&pool, 500_000, 0).await;
+    let tx_id = seed_transaction(&pool, sender_user, sender_wallet, recipient_wallet, 3_000).await;
+
+    let mock = MockChain::new(vec![SubmitStep::Ok(hash_for(&tx_id))])
+        .with_receipts(vec![Some(receipt(true, 42))])
+        .with_heads(vec![42]);
+
+    assert_eq!(
+        ofpay_api::chain::run_once(&pool, &mock, 1, 10)
+            .await
+            .expect("submit tick"),
+        1
+    );
+    assert_eq!(outbox(&pool, &tx_id).await, ("submitted".to_owned(), 1));
+    assert_eq!(wallet(&pool, sender_wallet).await, (495_000, 5_000));
+    assert_eq!(event_count(&pool, &tx_id, "chain_submitted").await, 1);
+
+    let record = sqlx_core::query::query(
+        "SELECT status, blockchain_tx_hash FROM blockchain_records WHERE tx_id = $1",
+    )
+    .bind(&tx_id)
+    .fetch_one(&pool)
+    .await
+    .expect("chain record");
+    assert_eq!(record.get::<String, _>("status"), "submitted");
+    assert_eq!(
+        record.get::<String, _>("blockchain_tx_hash"),
+        hash_for(&tx_id)
+    );
+
+    force_due(&pool, &tx_id).await;
+    assert_eq!(
+        ofpay_api::chain::run_once(&pool, &mock, 1, 10)
+            .await
+            .expect("receipt tick"),
+        1
+    );
+
+    assert_eq!(outbox(&pool, &tx_id).await, ("confirmed".to_owned(), 1));
+    assert_eq!(
+        transaction_state(&pool, &tx_id).await,
+        ("RECONCILED".to_owned(), None)
+    );
+    assert_eq!(wallet(&pool, sender_wallet).await, (495_000, 2_000));
+    assert_eq!(wallet(&pool, recipient_wallet).await, (503_000, 0));
+    assert_eq!(event_count(&pool, &tx_id, "chain_confirmed").await, 1);
+    assert_eq!(event_count(&pool, &tx_id, "wallet_settled").await, 1);
+
+    let record = sqlx_core::query::query(
+        "SELECT status, block_number, confirmed_at IS NOT NULL AS confirmed \
+         FROM blockchain_records WHERE tx_id = $1",
+    )
+    .bind(&tx_id)
+    .fetch_one(&pool)
+    .await
+    .expect("chain record");
+    assert_eq!(record.get::<String, _>("status"), "confirmed");
+    assert_eq!(record.get::<i64, _>("block_number"), 42);
+    assert!(record.get::<bool, _>("confirmed"));
+
+    // A second tick cannot settle or move money twice.
+    force_due(&pool, &tx_id).await;
+    let _ = ofpay_api::chain::run_once(&pool, &mock, 1, 10)
+        .await
+        .expect("idempotent tick");
+    assert_eq!(wallet(&pool, sender_wallet).await, (495_000, 2_000));
+    assert_eq!(wallet(&pool, recipient_wallet).await, (503_000, 0));
+}
+
+#[tokio::test]
+async fn waits_for_the_configured_confirmation_depth() {
+    let _guard = chain_guard().await;
+    let pool = pool().await;
+    let (sender_user, sender_wallet) = seed_actor(&pool, 495_000, 5_000).await;
+    let (_, recipient_wallet) = seed_actor(&pool, 500_000, 0).await;
+    let tx_id = seed_transaction(&pool, sender_user, sender_wallet, recipient_wallet, 3_000).await;
+
+    let mock = MockChain::new(vec![SubmitStep::Ok(hash_for(&tx_id))])
+        .with_receipts(vec![Some(receipt(true, 42)), Some(receipt(true, 42))])
+        .with_heads(vec![42, 44]);
+
+    ofpay_api::chain::run_once(&pool, &mock, 3, 10)
+        .await
+        .expect("submit tick");
+    force_due(&pool, &tx_id).await;
+    ofpay_api::chain::run_once(&pool, &mock, 3, 10)
+        .await
+        .expect("short confirmation tick");
+
+    assert_eq!(outbox(&pool, &tx_id).await.0, "confirming");
+    assert_eq!(
+        transaction_state(&pool, &tx_id).await.0,
+        "BLOCKCHAIN_SUBMISSION"
+    );
+    assert_eq!(wallet(&pool, sender_wallet).await, (495_000, 5_000));
+
+    force_due(&pool, &tx_id).await;
+    ofpay_api::chain::run_once(&pool, &mock, 3, 10)
+        .await
+        .expect("confirmed tick");
+
+    assert_eq!(outbox(&pool, &tx_id).await.0, "confirmed");
+    assert_eq!(transaction_state(&pool, &tx_id).await.0, "RECONCILED");
+    assert_eq!(wallet(&pool, sender_wallet).await, (495_000, 2_000));
+    assert_eq!(wallet(&pool, recipient_wallet).await, (503_000, 0));
+}
+
+#[tokio::test]
+async fn retries_with_backoff_and_escalates_after_five_attempts() {
+    let _guard = chain_guard().await;
+    let pool = pool().await;
+    let (sender_user, sender_wallet) = seed_actor(&pool, 495_000, 5_000).await;
+    let (_, recipient_wallet) = seed_actor(&pool, 500_000, 0).await;
+    let tx_id = seed_transaction(&pool, sender_user, sender_wallet, recipient_wallet, 3_000).await;
+
+    let mock = MockChain::new(
+        (0..5)
+            .map(|_| SubmitStep::Err("node unavailable".to_owned()))
+            .collect(),
+    );
+
+    for attempt in 1..=5 {
+        force_due(&pool, &tx_id).await;
+        ofpay_api::chain::run_once(&pool, &mock, 1, 10)
+            .await
+            .expect("failure tick");
+        if attempt < 5 {
+            assert_eq!(outbox(&pool, &tx_id).await, ("held".to_owned(), attempt));
+            assert_eq!(
+                transaction_state(&pool, &tx_id).await.0,
+                "BLOCKCHAIN_SUBMISSION"
+            );
+        }
+    }
+
+    assert_eq!(outbox(&pool, &tx_id).await, ("review".to_owned(), 5));
+    assert_eq!(
+        transaction_state(&pool, &tx_id).await,
+        (
+            "REVIEW_REQUIRED".to_owned(),
+            Some("CHAIN_RETRY_EXHAUSTED".to_owned())
+        )
+    );
+    assert_eq!(event_count(&pool, &tx_id, "chain_submit_failed").await, 4);
+    assert_eq!(event_count(&pool, &tx_id, "chain_retry_exhausted").await, 1);
+    assert_eq!(wallet(&pool, sender_wallet).await, (495_000, 5_000));
+}
+
+#[tokio::test]
+async fn already_registered_is_final_and_settles() {
+    let _guard = chain_guard().await;
+    let pool = pool().await;
+    let (sender_user, sender_wallet) = seed_actor(&pool, 495_000, 5_000).await;
+    let (_, recipient_wallet) = seed_actor(&pool, 500_000, 0).await;
+    let tx_id = seed_transaction(&pool, sender_user, sender_wallet, recipient_wallet, 3_000).await;
+
+    let mock = MockChain::new(vec![SubmitStep::Already]);
+    ofpay_api::chain::run_once(&pool, &mock, 1, 10)
+        .await
+        .expect("duplicate tick");
+
+    assert_eq!(outbox(&pool, &tx_id).await.0, "confirmed");
+    assert_eq!(transaction_state(&pool, &tx_id).await.0, "RECONCILED");
+    assert_eq!(wallet(&pool, sender_wallet).await, (495_000, 2_000));
+    assert_eq!(wallet(&pool, recipient_wallet).await, (503_000, 0));
+
+    let record = sqlx_core::query::query(
+        "SELECT status, blockchain_tx_hash FROM blockchain_records WHERE tx_id = $1",
+    )
+    .bind(&tx_id)
+    .fetch_one(&pool)
+    .await
+    .expect("chain record");
+    assert_eq!(record.get::<String, _>("status"), "confirmed");
+    assert!(record
+        .try_get::<Option<String>, _>("blockchain_tx_hash")
+        .expect("hash")
+        .is_none());
+}
+
+#[tokio::test]
+async fn open_review_blocks_submission_and_reserve_release_until_resolved() {
+    let _guard = chain_guard().await;
+    let pool = pool().await;
+    let (sender_user, sender_wallet) = seed_actor(&pool, 495_000, 5_000).await;
+    let (_, recipient_wallet) = seed_actor(&pool, 500_000, 0).await;
+    let tx_id = seed_transaction(&pool, sender_user, sender_wallet, recipient_wallet, 3_000).await;
+    let allowance_id: Uuid =
+        sqlx_core::query::query("SELECT allowance_id FROM transactions WHERE tx_id = $1")
+            .bind(&tx_id)
+            .fetch_one(&pool)
+            .await
+            .expect("allowance id")
+            .get("allowance_id");
+
+    let review_id = Uuid::new_v4();
+    sqlx_core::query::query(
+        "INSERT INTO reviews (review_id, reason, first_tx_id, other_tx_id) \
+         VALUES ($1, 'COUNTER_REPLAY', $2, $3)",
+    )
+    .bind(review_id)
+    .bind(&tx_id)
+    .bind(random_tx_id())
+    .execute(&pool)
+    .await
+    .expect("insert review");
+
+    let now = chrono::Utc::now().timestamp();
+    sqlx_core::query::query(
+        "UPDATE offline_allowances SET not_before = $2, expires_at = $3 \
+         WHERE allowance_id = $1",
+    )
+    .bind(allowance_id)
+    .bind(now - 3_600)
+    .bind(now - 600)
+    .execute(&pool)
+    .await
+    .expect("expire allowance");
+
+    let mock = MockChain::new(vec![SubmitStep::Ok(hash_for(&tx_id))]);
+
+    let _ = ofpay_api::release::release_expired_allowances(&pool, 300, 10_000)
+        .await
+        .expect("release scan");
+    assert_eq!(
+        ofpay_api::chain::run_once(&pool, &mock, 1, 10)
+            .await
+            .expect("blocked tick"),
+        0,
+        "an open review must keep the first claim out of the chain"
+    );
+    assert_eq!(outbox(&pool, &tx_id).await.0, "held");
+    assert_eq!(wallet(&pool, sender_wallet).await, (495_000, 5_000));
+
+    let status: String =
+        sqlx_core::query::query("SELECT status FROM offline_allowances WHERE allowance_id = $1")
+            .bind(allowance_id)
+            .fetch_one(&pool)
+            .await
+            .expect("allowance")
+            .get("status");
+    assert_eq!(status, "active", "an allowance under review stays reserved");
+
+    sqlx_core::query::query(
+        "UPDATE reviews SET state = 'resolved', decision = 'CONFIRM_FIRST', \
+         resolved_at = now() WHERE review_id = $1",
+    )
+    .bind(review_id)
+    .execute(&pool)
+    .await
+    .expect("resolve review");
+
+    let _ = ofpay_api::release::release_expired_allowances(&pool, 300, 10_000)
+        .await
+        .expect("release scan");
+    assert_eq!(
+        wallet(&pool, sender_wallet).await,
+        (497_000, 3_000),
+        "unused 2,000 returns; the spent 3,000 stays reserved"
+    );
+
+    assert_eq!(
+        ofpay_api::chain::run_once(&pool, &mock, 1, 10)
+            .await
+            .expect("submit after review"),
+        1
+    );
+    assert_eq!(outbox(&pool, &tx_id).await.0, "submitted");
+
+    let mock = MockChain::new(Vec::new())
+        .with_receipts(vec![Some(receipt(true, 7))])
+        .with_heads(vec![7]);
+    force_due(&pool, &tx_id).await;
+    ofpay_api::chain::run_once(&pool, &mock, 1, 10)
+        .await
+        .expect("settle tick");
+    assert_eq!(transaction_state(&pool, &tx_id).await.0, "RECONCILED");
+    assert_eq!(wallet(&pool, sender_wallet).await, (497_000, 0));
+    assert_eq!(wallet(&pool, recipient_wallet).await, (503_000, 0));
+}
+
+async fn call(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, HeaderMap, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(token) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let body = match body {
+        Some(value) => {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            Body::from(value.to_string())
+        }
+        None => Body::empty(),
+    };
+    let response = app
+        .clone()
+        .oneshot(builder.body(body).expect("request"))
+        .await
+        .expect("router response");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    let json: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, headers, json)
+}
+
+async fn register(app: &Router) -> (Uuid, Uuid, String) {
+    let (status, _, body) = call(
+        app,
+        "POST",
+        "/auth/register",
+        None,
+        Some(json!({
+            "phone_e164": phone(),
+            "password": "correct horse battery",
+            "display_name": "Ama"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    (
+        body["data"]["user_id"]
+            .as_str()
+            .expect("user")
+            .parse()
+            .expect("uuid"),
+        body["data"]["wallet_id"]
+            .as_str()
+            .expect("wallet")
+            .parse()
+            .expect("uuid"),
+        body["data"]["token"].as_str().expect("token").to_owned(),
+    )
+}
+
+#[tokio::test]
+async fn chain_status_endpoint_is_participant_scoped() {
+    let _guard = chain_guard().await;
+    let pool = pool().await;
+    let app = app(AppState::new(pool.clone(), test_config()));
+
+    let (sender_user, sender_wallet, sender_token) = register(&app).await;
+    let (_, recipient_wallet, recipient_token) = register(&app).await;
+    let (_, _, stranger_token) = register(&app).await;
+    let tx_id = seed_transaction(&pool, sender_user, sender_wallet, recipient_wallet, 3_000).await;
+
+    sqlx_core::query::query("UPDATE blockchain_outbox SET status = 'confirmed' WHERE tx_id = $1")
+        .bind(&tx_id)
+        .execute(&pool)
+        .await
+        .expect("confirm outbox");
+    sqlx_core::query::query(
+        "INSERT INTO blockchain_records \
+         (tx_id, chain_id, blockchain_tx_hash, block_number, status, confirmed_at) \
+         VALUES ($1, 1337, $2, 42, 'confirmed', now())",
+    )
+    .bind(&tx_id)
+    .bind(hash_for(&tx_id))
+    .execute(&pool)
+    .await
+    .expect("insert chain record");
+
+    let uri = format!("/blockchain/transaction/{tx_id}");
+    let (status, _, body) = call(&app, "GET", &uri, Some(&sender_token), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["tx_id"], tx_id);
+    assert_eq!(body["data"]["state"], "BLOCKCHAIN_SUBMISSION");
+    assert_eq!(body["data"]["chain_status"], "confirmed");
+    assert_eq!(body["data"]["blockchain_tx_hash"], hash_for(&tx_id));
+    assert_eq!(body["data"]["block_number"], 42);
+    assert!(!body["data"]
+        .as_object()
+        .expect("data")
+        .contains_key("attempts"));
+
+    let (status, _, body) = call(&app, "GET", &uri, Some(&recipient_token), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, _, body) = call(&app, "GET", &uri, Some(&stranger_token), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    let (status, _, _) = call(&app, "GET", &uri, None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, _, _) = call(
+        &app,
+        "GET",
+        &format!("/blockchain/transaction/{}", random_tx_id()),
+        Some(&sender_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// Grants an existing user the app-admin role (the guard reads `admins`).
+async fn grant_admin(pool: &PgPool, user_id: Uuid) {
+    sqlx_core::query::query("INSERT INTO admins (user_id) VALUES ($1)")
+        .bind(user_id)
+        .execute(pool)
+        .await
+        .expect("insert admin");
+}
+
+#[tokio::test]
+async fn admin_retry_rearms_an_exhausted_transaction_and_rejects_other_states() {
+    let _guard = chain_guard().await;
+    let pool = pool().await;
+    let app = app(AppState::new(pool.clone(), test_config()));
+
+    let (sender_user, sender_wallet, sender_token) = register(&app).await;
+    let (_, recipient_wallet, _) = register(&app).await;
+    let (admin_user, _, admin_token) = register(&app).await;
+    grant_admin(&pool, admin_user).await;
+
+    let tx_id = seed_transaction(&pool, sender_user, sender_wallet, recipient_wallet, 3_000).await;
+    sqlx_core::query::query(
+        "UPDATE blockchain_outbox SET status = 'review', attempts = 5, \
+         next_attempt_at = NULL, locked_at = NULL WHERE tx_id = $1",
+    )
+    .bind(&tx_id)
+    .execute(&pool)
+    .await
+    .expect("park outbox");
+    sqlx_core::query::query(
+        "UPDATE transactions SET state = 'REVIEW_REQUIRED', \
+         failure_code = 'CHAIN_RETRY_EXHAUSTED' WHERE tx_id = $1",
+    )
+    .bind(&tx_id)
+    .execute(&pool)
+    .await
+    .expect("mark transaction review required");
+
+    let uri = format!("/blockchain/transaction/{tx_id}/retry");
+
+    // A participant who is not an app admin cannot retry.
+    let (status, _, body) = call(&app, "POST", &uri, Some(&sender_token), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "FORBIDDEN");
+
+    let (status, _, body) = call(&app, "POST", &uri, Some(&admin_token), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["tx_id"], tx_id);
+    assert_eq!(body["data"]["state"], "BLOCKCHAIN_SUBMISSION");
+    assert_eq!(body["data"]["chain_status"], "held");
+
+    assert_eq!(outbox(&pool, &tx_id).await, ("held".to_owned(), 0));
+    let (state, failure) = transaction_state(&pool, &tx_id).await;
+    assert_eq!(state, "BLOCKCHAIN_SUBMISSION");
+    assert_eq!(failure, None);
+    assert_eq!(event_count(&pool, &tx_id, "chain_retry_requested").await, 1);
+
+    // Once re-armed, another retry is a conflict rather than a second reset.
+    let (status, _, body) = call(&app, "POST", &uri, Some(&admin_token), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "CONFLICT");
+
+    // An unknown transaction is not found.
+    let (status, _, _) = call(
+        &app,
+        "POST",
+        &format!("/blockchain/transaction/{}/retry", random_tx_id()),
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn reconciliation_history_is_participant_scoped_and_ordered() {
+    let _guard = chain_guard().await;
+    let pool = pool().await;
+    let app = app(AppState::new(pool.clone(), test_config()));
+
+    let (sender_user, sender_wallet, sender_token) = register(&app).await;
+    let (_, recipient_wallet, recipient_token) = register(&app).await;
+    let (_, _, stranger_token) = register(&app).await;
+    let tx_id = seed_transaction(&pool, sender_user, sender_wallet, recipient_wallet, 3_000).await;
+
+    for (event_type, to_state) in [
+        ("sync_accepted", "BLOCKCHAIN_SUBMISSION"),
+        ("chain_submitted", "BLOCKCHAIN_SUBMISSION"),
+    ] {
+        sqlx_core::query::query(
+            "INSERT INTO reconciliation_events \
+             (id, tx_id, event_type, from_state, to_state, actor_user, detail) \
+             VALUES ($1, $2, $3, NULL, $4, NULL, '{}'::jsonb)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(&tx_id)
+        .bind(event_type)
+        .bind(to_state)
+        .execute(&pool)
+        .await
+        .expect("insert reconciliation event");
+    }
+
+    let uri = format!("/transactions/{tx_id}/reconciliation");
+    let (status, _, body) = call(&app, "GET", &uri, Some(&sender_token), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["tx_id"], tx_id);
+    let events = body["data"]["events"].as_array().expect("events");
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["event_type"], "sync_accepted");
+    assert_eq!(events[1]["event_type"], "chain_submitted");
+
+    let (status, _, body) = call(&app, "GET", &uri, Some(&recipient_token), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, _, _) = call(&app, "GET", &uri, Some(&stranger_token), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _, _) = call(&app, "GET", &uri, None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, _, _) = call(
+        &app,
+        "GET",
+        &format!("/transactions/{}/reconciliation", random_tx_id()),
+        Some(&sender_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

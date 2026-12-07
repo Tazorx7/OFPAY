@@ -1,0 +1,1258 @@
+//! Chain worker and wallet settlement (`docs/architecture.md` §4.7).
+//!
+//! The outbox is the queue. Ready rows are claimed by moving `locked_at`
+//! forward in a short transaction, then processed without holding a database
+//! lock across the JSON-RPC call. A crashed worker's lock is reclaimed after
+//! [`LOCK_TIMEOUT_SECS`]; a live worker's row is protected by `locked_at`, and
+//! rows attached to an open review are never submitted.
+//!
+//! Submission signs a legacy EIP-155 Ethereum transaction that calls
+//! `registerTransaction(bytes32)` on the notary. A successful receipt is
+//! required before a transaction becomes `RECONCILED`; confirmation then moves
+//! the spent pesewas from the sender's reserve to the recipient's available
+//! balance in the same database transaction. The notary itself only stores the
+//! `tx_id` and remains a notary, not a balance authority.
+//!
+//! Failures are retried with the documented backoff. After
+//! [`MAX_ATTEMPTS`] the transaction becomes `REVIEW_REQUIRED` with
+//! `CHAIN_RETRY_EXHAUSTED` and the outbox row is parked in `review`.
+
+use std::time::Duration;
+
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::Request;
+use hyper::Uri;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::TokioExecutor;
+use k256::ecdsa::SigningKey;
+use serde_json::{json, Value};
+use sha3::{Digest, Keccak256};
+use sqlx_core::row::Row;
+use sqlx_postgres::{PgConnection, PgPool};
+use uuid::Uuid;
+
+use crate::config::ChainConfig;
+
+/// How often the worker looks for due outbox rows.
+pub const WORKER_INTERVAL: Duration = Duration::from_secs(5);
+/// Maximum rows processed per tick.
+pub const WORKER_BATCH_LIMIT: i64 = 20;
+/// A claimed row whose worker died is reclaimed after this long.
+pub const LOCK_TIMEOUT_SECS: i64 = 120;
+/// Delay between receipt polls for a submitted transaction.
+pub const RECEIPT_POLL_SECS: i64 = 5;
+/// Documented retry backoff after a failed submission or receipt.
+pub const BACKOFF_SECS: [i64; 5] = [10, 60, 300, 900, 3_600];
+/// Attempts before a transaction is escalated to `REVIEW_REQUIRED`.
+pub const MAX_ATTEMPTS: i32 = 5;
+/// How often a failed client connection is retried by the service binary.
+const CONNECT_RETRY: Duration = Duration::from_secs(30);
+
+/// What the notary accepted for one submission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubmitOutcome {
+    /// The node accepted a transaction and returned its hash.
+    Submitted { hash: String },
+    /// The notary already has this `tx_id`; the original registration is final.
+    AlreadyRegistered,
+}
+
+/// A mined receipt, reduced to the fields the worker needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Receipt {
+    pub success: bool,
+    pub block_number: u64,
+    pub transaction_hash: String,
+}
+
+/// Minimal chain interface. The worker is generic over it so the state machine
+/// is tested with an in-process mock; the binary uses [`BesuClient`].
+#[allow(async_fn_in_trait)]
+pub trait ChainClient {
+    fn chain_id(&self) -> u64;
+    async fn submit(&self, tx_id: &str) -> Result<SubmitOutcome, ChainError>;
+    async fn receipt(&self, hash: &str) -> Result<Option<Receipt>, ChainError>;
+    async fn head(&self) -> Result<u64, ChainError>;
+    async fn is_registered(&self, tx_id: &str) -> Result<bool, ChainError>;
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ChainError {
+    #[error("chain database error: {0}")]
+    Db(#[from] sqlx_core::Error),
+    #[error("chain RPC transport error: {0}")]
+    Transport(String),
+    #[error("chain RPC {method} failed ({code}): {message}")]
+    Rpc {
+        method: String,
+        code: i64,
+        message: String,
+    },
+    #[error("chain configuration error: {0}")]
+    Config(String),
+    #[error("could not sign the notary transaction: {0}")]
+    Signing(String),
+    #[error("transaction {tx_id} has no matching outbox or transaction row")]
+    MissingData { tx_id: String },
+    #[error("wallet {wallet_id} reserve is below the {amount}-pesewa settlement")]
+    ReserveUnderflow { wallet_id: Uuid, amount: i64 },
+}
+
+#[derive(Debug)]
+struct Claim {
+    tx_id: String,
+    status: String,
+    attempts: i32,
+}
+
+/// Claims and processes up to `limit` due outbox rows. Safe to call from more
+/// than one worker: rows are claimed with `FOR UPDATE SKIP LOCKED` and marked
+/// with `locked_at` for [`LOCK_TIMEOUT_SECS`].
+pub async fn run_once<C: ChainClient>(
+    pool: &PgPool,
+    client: &C,
+    confirmations: u64,
+    limit: i64,
+) -> Result<u64, ChainError> {
+    if limit <= 0 {
+        return Ok(0);
+    }
+
+    let mut processed = 0u64;
+    for _ in 0..limit {
+        let Some(claim) = claim_next(pool).await? else {
+            break;
+        };
+        process(pool, client, confirmations, claim).await?;
+        processed += 1;
+    }
+    Ok(processed)
+}
+
+async fn claim_next(pool: &PgPool) -> Result<Option<Claim>, ChainError> {
+    let sql = format!(
+        "UPDATE blockchain_outbox o \
+         SET locked_at = now(), updated_at = now() \
+         WHERE o.tx_id = ( \
+             SELECT c.tx_id FROM blockchain_outbox c \
+             WHERE ( \
+                     (c.status = 'held' \
+                      AND c.held_until <= EXTRACT(EPOCH FROM now())::bigint \
+                      AND (c.next_attempt_at IS NULL OR c.next_attempt_at <= now() \
+                           OR (c.locked_at IS NOT NULL \
+                               AND c.locked_at < now() - interval '{LOCK_TIMEOUT_SECS} seconds'))) \
+                  OR (c.status IN ('submitted', 'confirming') \
+                      AND (c.next_attempt_at IS NULL OR c.next_attempt_at <= now() \
+                           OR (c.locked_at IS NOT NULL \
+                               AND c.locked_at < now() - interval '{LOCK_TIMEOUT_SECS} seconds'))) \
+                 ) \
+               AND NOT EXISTS ( \
+                     SELECT 1 FROM reviews r \
+                     WHERE r.state = 'open' AND r.first_tx_id = c.tx_id \
+                 ) \
+             ORDER BY c.held_until, c.tx_id \
+             FOR UPDATE SKIP LOCKED \
+             LIMIT 1 \
+         ) \
+         RETURNING o.tx_id, o.status, o.attempts"
+    );
+
+    let row = sqlx_core::query::query(&sql).fetch_optional(pool).await?;
+    Ok(row.map(|row| Claim {
+        tx_id: row.get("tx_id"),
+        status: row.get("status"),
+        attempts: row.get("attempts"),
+    }))
+}
+
+async fn process<C: ChainClient>(
+    pool: &PgPool,
+    client: &C,
+    confirmations: u64,
+    claim: Claim,
+) -> Result<(), ChainError> {
+    let Some(tx_state) = live_transaction(pool, &claim.tx_id).await? else {
+        unlock_pool(pool, &claim.tx_id).await?;
+        return Ok(());
+    };
+
+    // A decision, expiry or earlier failure can close the transaction while it
+    // waited in the outbox. Mirror the terminal state instead of submitting it.
+    if tx_state != "BLOCKCHAIN_SUBMISSION" {
+        let outbox_status = match tx_state.as_str() {
+            "RECONCILED" => "confirmed",
+            "REVIEW_REQUIRED" => "review",
+            _ => "failed",
+        };
+        close_outbox(pool, &claim.tx_id, outbox_status).await?;
+        return Ok(());
+    }
+
+    match claim.status.as_str() {
+        "held" => submit_new(pool, client, &claim).await,
+        "submitted" | "confirming" => poll_submitted(pool, client, confirmations, &claim).await,
+        _ => {
+            unlock_pool(pool, &claim.tx_id).await?;
+            Ok(())
+        }
+    }
+}
+
+async fn submit_new<C: ChainClient>(
+    pool: &PgPool,
+    client: &C,
+    claim: &Claim,
+) -> Result<(), ChainError> {
+    match client.submit(&claim.tx_id).await {
+        Ok(SubmitOutcome::Submitted { hash }) => {
+            record_submission(pool, client, &claim.tx_id, &hash).await
+        }
+        Ok(SubmitOutcome::AlreadyRegistered) => {
+            settle(
+                pool,
+                client.chain_id(),
+                &claim.tx_id,
+                None,
+                None,
+                Some("already_registered"),
+            )
+            .await
+        }
+        Err(error) => record_failure(pool, claim, &error).await,
+    }
+}
+
+/// Persists an accepted submission, unless a review decision or terminal state
+/// won the race while the RPC call was in flight. In that case the row is not
+/// resurrected; the event records the orphaned submission for reconciliation.
+async fn record_submission<C: ChainClient>(
+    pool: &PgPool,
+    client: &C,
+    tx_id: &str,
+    hash: &str,
+) -> Result<(), ChainError> {
+    let mut transaction = pool.begin().await?;
+    let tx_state = lock_transaction(&mut transaction, tx_id).await?;
+    let outbox_status = lock_outbox(&mut transaction, tx_id).await?;
+
+    if tx_state != "BLOCKCHAIN_SUBMISSION" || outbox_status != "held" {
+        append_event(
+            &mut transaction,
+            tx_id,
+            "chain_submission_orphaned",
+            Some(&tx_state),
+            None,
+            json!({ "blockchain_tx_hash": hash, "outbox_status": outbox_status }),
+        )
+        .await?;
+        transaction.commit().await?;
+        return Ok(());
+    }
+
+    sqlx_core::query::query(
+        "INSERT INTO blockchain_records \
+         (tx_id, chain_id, blockchain_tx_hash, block_number, status) \
+         VALUES ($1, $2, $3, NULL, 'submitted') \
+         ON CONFLICT (tx_id) DO UPDATE SET \
+             chain_id = EXCLUDED.chain_id, \
+             blockchain_tx_hash = EXCLUDED.blockchain_tx_hash, \
+             block_number = NULL, \
+             status = 'submitted', \
+             confirmed_at = NULL, \
+             updated_at = now()",
+    )
+    .bind(tx_id)
+    .bind(client.chain_id() as i64)
+    .bind(hash)
+    .execute(&mut *transaction)
+    .await?;
+
+    sqlx_core::query::query(
+        "UPDATE blockchain_outbox \
+         SET status = 'submitted', attempts = attempts + 1, \
+             next_attempt_at = now() + make_interval(secs => $2), \
+             locked_at = NULL, updated_at = now() \
+         WHERE tx_id = $1",
+    )
+    .bind(tx_id)
+    .bind(RECEIPT_POLL_SECS as f64)
+    .execute(&mut *transaction)
+    .await?;
+
+    append_event(
+        &mut transaction,
+        tx_id,
+        "chain_submitted",
+        Some("BLOCKCHAIN_SUBMISSION"),
+        Some("BLOCKCHAIN_SUBMISSION"),
+        json!({ "blockchain_tx_hash": hash, "chain_id": client.chain_id() }),
+    )
+    .await?;
+
+    transaction.commit().await?;
+    Ok(())
+}
+
+async fn poll_submitted<C: ChainClient>(
+    pool: &PgPool,
+    client: &C,
+    confirmations: u64,
+    claim: &Claim,
+) -> Result<(), ChainError> {
+    let hash: Option<String> = sqlx_core::query::query(
+        "SELECT blockchain_tx_hash FROM blockchain_records WHERE tx_id = $1",
+    )
+    .bind(&claim.tx_id)
+    .fetch_optional(pool)
+    .await?
+    .and_then(|row| row.try_get("blockchain_tx_hash").ok().flatten());
+
+    let Some(hash) = hash else {
+        // A previous submission response was lost before it could be stored;
+        // resubmit it. The contract dedupes a duplicate `tx_id`.
+        resubmit(pool, &claim.tx_id).await?;
+        return Ok(());
+    };
+
+    let receipt = match client.receipt(&hash).await {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            tracing::warn!(tx_id = %claim.tx_id, %error, "receipt poll failed");
+            reschedule_poll(pool, &claim.tx_id).await?;
+            return Ok(());
+        }
+    };
+
+    match receipt {
+        None => {
+            reschedule_poll(pool, &claim.tx_id).await?;
+            Ok(())
+        }
+        Some(receipt) if !receipt.success => {
+            if client.is_registered(&claim.tx_id).await.unwrap_or(false) {
+                settle(
+                    pool,
+                    client.chain_id(),
+                    &claim.tx_id,
+                    None,
+                    None,
+                    Some("duplicate_revert"),
+                )
+                .await
+            } else {
+                record_failure(
+                    pool,
+                    claim,
+                    &ChainError::Rpc {
+                        method: "eth_getTransactionReceipt".to_owned(),
+                        code: 0,
+                        message: format!(
+                            "transaction {} reverted in block {}",
+                            receipt.transaction_hash, receipt.block_number
+                        ),
+                    },
+                )
+                .await
+            }
+        }
+        Some(receipt) => {
+            let head = match client.head().await {
+                Ok(head) => head,
+                Err(error) => {
+                    tracing::warn!(tx_id = %claim.tx_id, %error, "chain head poll failed");
+                    reschedule_poll(pool, &claim.tx_id).await?;
+                    return Ok(());
+                }
+            };
+
+            if head.saturating_add(1) < receipt.block_number.saturating_add(confirmations) {
+                mark_confirming(pool, &claim.tx_id, receipt.block_number).await?;
+                return Ok(());
+            }
+
+            settle(
+                pool,
+                client.chain_id(),
+                &claim.tx_id,
+                Some(&receipt.transaction_hash),
+                Some(receipt.block_number),
+                None,
+            )
+            .await
+        }
+    }
+}
+
+/// Settles a confirmed transaction exactly once: sender reserve → recipient
+/// available, `RECONCILED`, outbox `confirmed`, chain record `confirmed`.
+async fn settle(
+    pool: &PgPool,
+    chain_id: u64,
+    tx_id: &str,
+    hash: Option<&str>,
+    block_number: Option<u64>,
+    note: Option<&str>,
+) -> Result<(), ChainError> {
+    let mut transaction = pool.begin().await?;
+    let tx_state = lock_transaction(&mut transaction, tx_id).await?;
+    let outbox_status = lock_outbox(&mut transaction, tx_id).await?;
+
+    if tx_state != "BLOCKCHAIN_SUBMISSION"
+        || !matches!(outbox_status.as_str(), "held" | "submitted" | "confirming")
+    {
+        // A review decision or a parallel worker already closed this row.
+        unlock(&mut transaction, tx_id).await?;
+        transaction.commit().await?;
+        return Ok(());
+    }
+
+    let row = sqlx_core::query::query(
+        "SELECT sender_wallet_id, recipient_wallet_id, amount_minor \
+         FROM transactions WHERE tx_id = $1",
+    )
+    .bind(tx_id)
+    .fetch_one(&mut *transaction)
+    .await?;
+
+    let sender_wallet_id: Uuid = row.get("sender_wallet_id");
+    let recipient_wallet_id: Uuid = row.get("recipient_wallet_id");
+    let amount_minor: i64 = row.get("amount_minor");
+    if amount_minor <= 0 {
+        return Err(ChainError::ReserveUnderflow {
+            wallet_id: sender_wallet_id,
+            amount: amount_minor,
+        });
+    }
+
+    let deducted = sqlx_core::query::query(
+        "UPDATE wallets \
+         SET reserved_minor = reserved_minor - $2, version = version + 1 \
+         WHERE id = $1 AND reserved_minor >= $2",
+    )
+    .bind(sender_wallet_id)
+    .bind(amount_minor)
+    .execute(&mut *transaction)
+    .await?;
+    if deducted.rows_affected() != 1 {
+        return Err(ChainError::ReserveUnderflow {
+            wallet_id: sender_wallet_id,
+            amount: amount_minor,
+        });
+    }
+
+    let credited = sqlx_core::query::query(
+        "UPDATE wallets \
+         SET available_minor = available_minor + $2, version = version + 1 \
+         WHERE id = $1",
+    )
+    .bind(recipient_wallet_id)
+    .bind(amount_minor)
+    .execute(&mut *transaction)
+    .await?;
+    if credited.rows_affected() != 1 {
+        return Err(ChainError::MissingData {
+            tx_id: tx_id.to_owned(),
+        });
+    }
+
+    sqlx_core::query::query(
+        "UPDATE transactions \
+         SET state = 'RECONCILED', failure_code = NULL \
+         WHERE tx_id = $1 AND state = 'BLOCKCHAIN_SUBMISSION'",
+    )
+    .bind(tx_id)
+    .execute(&mut *transaction)
+    .await?;
+
+    sqlx_core::query::query(
+        "UPDATE blockchain_outbox \
+         SET status = 'confirmed', locked_at = NULL, next_attempt_at = NULL, \
+             decision = NULL, updated_at = now() \
+         WHERE tx_id = $1",
+    )
+    .bind(tx_id)
+    .execute(&mut *transaction)
+    .await?;
+
+    sqlx_core::query::query(
+        "INSERT INTO blockchain_records \
+         (tx_id, chain_id, blockchain_tx_hash, block_number, status, confirmed_at) \
+         VALUES ($1, $2, $3, $4, 'confirmed', now()) \
+         ON CONFLICT (tx_id) DO UPDATE SET \
+             chain_id = EXCLUDED.chain_id, \
+             blockchain_tx_hash = COALESCE(EXCLUDED.blockchain_tx_hash, \
+                                            blockchain_records.blockchain_tx_hash), \
+             block_number = COALESCE(EXCLUDED.block_number, \
+                                     blockchain_records.block_number), \
+             status = 'confirmed', \
+             confirmed_at = now(), \
+             updated_at = now()",
+    )
+    .bind(tx_id)
+    .bind(chain_id as i64)
+    .bind(hash)
+    .bind(block_number.map(|value| value as i64))
+    .execute(&mut *transaction)
+    .await?;
+
+    append_event(
+        &mut transaction,
+        tx_id,
+        "chain_confirmed",
+        Some("BLOCKCHAIN_SUBMISSION"),
+        Some("RECONCILED"),
+        json!({
+            "blockchain_tx_hash": hash,
+            "block_number": block_number,
+            "note": note,
+        }),
+    )
+    .await?;
+
+    append_event(
+        &mut transaction,
+        tx_id,
+        "wallet_settled",
+        Some("BLOCKCHAIN_SUBMISSION"),
+        Some("RECONCILED"),
+        json!({
+            "amount_minor": amount_minor,
+            "sender_wallet_id": sender_wallet_id,
+            "recipient_wallet_id": recipient_wallet_id,
+        }),
+    )
+    .await?;
+
+    transaction.commit().await?;
+    Ok(())
+}
+
+/// Stores the failure, schedules the documented backoff, and escalates to
+/// `REVIEW_REQUIRED` once [`MAX_ATTEMPTS`] is reached.
+async fn record_failure(
+    pool: &PgPool,
+    claim: &Claim,
+    error: &ChainError,
+) -> Result<(), ChainError> {
+    let attempts = claim.attempts + 1;
+    let message = error.to_string();
+
+    let mut transaction = pool.begin().await?;
+    let tx_state = lock_transaction(&mut transaction, &claim.tx_id).await?;
+    let outbox_status = lock_outbox(&mut transaction, &claim.tx_id).await?;
+
+    if tx_state != "BLOCKCHAIN_SUBMISSION" || outbox_status == "confirmed" {
+        unlock(&mut transaction, &claim.tx_id).await?;
+        transaction.commit().await?;
+        return Ok(());
+    }
+
+    if attempts >= MAX_ATTEMPTS {
+        sqlx_core::query::query(
+            "UPDATE blockchain_outbox \
+             SET status = 'review', attempts = $2, locked_at = NULL, \
+                 next_attempt_at = NULL, updated_at = now() \
+             WHERE tx_id = $1",
+        )
+        .bind(&claim.tx_id)
+        .bind(attempts)
+        .execute(&mut *transaction)
+        .await?;
+
+        sqlx_core::query::query(
+            "UPDATE transactions \
+             SET state = 'REVIEW_REQUIRED', failure_code = 'CHAIN_RETRY_EXHAUSTED' \
+             WHERE tx_id = $1 AND state = 'BLOCKCHAIN_SUBMISSION'",
+        )
+        .bind(&claim.tx_id)
+        .execute(&mut *transaction)
+        .await?;
+
+        append_event(
+            &mut transaction,
+            &claim.tx_id,
+            "chain_retry_exhausted",
+            Some("BLOCKCHAIN_SUBMISSION"),
+            Some("REVIEW_REQUIRED"),
+            json!({ "attempts": attempts, "error": message }),
+        )
+        .await?;
+    } else {
+        let backoff = BACKOFF_SECS[(attempts as usize - 1).min(BACKOFF_SECS.len() - 1)];
+        sqlx_core::query::query(
+            "UPDATE blockchain_outbox \
+             SET status = 'held', attempts = $2, locked_at = NULL, \
+                 next_attempt_at = now() + make_interval(secs => $3), \
+                 updated_at = now() \
+             WHERE tx_id = $1",
+        )
+        .bind(&claim.tx_id)
+        .bind(attempts)
+        .bind(backoff as f64)
+        .execute(&mut *transaction)
+        .await?;
+
+        append_event(
+            &mut transaction,
+            &claim.tx_id,
+            "chain_submit_failed",
+            Some("BLOCKCHAIN_SUBMISSION"),
+            Some("BLOCKCHAIN_SUBMISSION"),
+            json!({ "attempts": attempts, "backoff_secs": backoff, "error": message }),
+        )
+        .await?;
+    }
+
+    transaction.commit().await?;
+    Ok(())
+}
+
+async fn live_transaction(pool: &PgPool, tx_id: &str) -> Result<Option<String>, ChainError> {
+    let row = sqlx_core::query::query(
+        "SELECT t.state \
+         FROM blockchain_outbox o JOIN transactions t ON t.tx_id = o.tx_id \
+         WHERE o.tx_id = $1",
+    )
+    .bind(tx_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|row| row.get("state")))
+}
+
+async fn lock_transaction(conn: &mut PgConnection, tx_id: &str) -> Result<String, ChainError> {
+    let row = sqlx_core::query::query("SELECT state FROM transactions WHERE tx_id = $1 FOR UPDATE")
+        .bind(tx_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| ChainError::MissingData {
+            tx_id: tx_id.to_owned(),
+        })?;
+    Ok(row.get("state"))
+}
+
+async fn lock_outbox(conn: &mut PgConnection, tx_id: &str) -> Result<String, ChainError> {
+    let row =
+        sqlx_core::query::query("SELECT status FROM blockchain_outbox WHERE tx_id = $1 FOR UPDATE")
+            .bind(tx_id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or_else(|| ChainError::MissingData {
+                tx_id: tx_id.to_owned(),
+            })?;
+    Ok(row.get("status"))
+}
+
+async fn unlock(conn: &mut PgConnection, tx_id: &str) -> Result<(), ChainError> {
+    sqlx_core::query::query(
+        "UPDATE blockchain_outbox SET locked_at = NULL, updated_at = now() \
+         WHERE tx_id = $1",
+    )
+    .bind(tx_id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+async fn unlock_pool(pool: &PgPool, tx_id: &str) -> Result<(), ChainError> {
+    sqlx_core::query::query(
+        "UPDATE blockchain_outbox SET locked_at = NULL, updated_at = now() \
+         WHERE tx_id = $1",
+    )
+    .bind(tx_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn close_outbox(pool: &PgPool, tx_id: &str, status: &str) -> Result<(), ChainError> {
+    sqlx_core::query::query(
+        "UPDATE blockchain_outbox \
+         SET status = $2, locked_at = NULL, next_attempt_at = NULL, updated_at = now() \
+         WHERE tx_id = $1",
+    )
+    .bind(tx_id)
+    .bind(status)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn reschedule_poll(pool: &PgPool, tx_id: &str) -> Result<(), ChainError> {
+    sqlx_core::query::query(
+        "UPDATE blockchain_outbox \
+         SET next_attempt_at = now() + make_interval(secs => $2), \
+             locked_at = NULL, updated_at = now() \
+         WHERE tx_id = $1 AND status IN ('submitted', 'confirming')",
+    )
+    .bind(tx_id)
+    .bind(RECEIPT_POLL_SECS as f64)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn resubmit(pool: &PgPool, tx_id: &str) -> Result<(), ChainError> {
+    sqlx_core::query::query(
+        "UPDATE blockchain_outbox \
+         SET status = 'held', next_attempt_at = NULL, locked_at = NULL, \
+             updated_at = now() \
+         WHERE tx_id = $1 AND status IN ('submitted', 'confirming')",
+    )
+    .bind(tx_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn mark_confirming(pool: &PgPool, tx_id: &str, block_number: u64) -> Result<(), ChainError> {
+    let mut transaction = pool.begin().await?;
+    let outbox_status = lock_outbox(&mut transaction, tx_id).await?;
+    if matches!(outbox_status.as_str(), "submitted" | "confirming") {
+        sqlx_core::query::query(
+            "UPDATE blockchain_outbox \
+             SET status = 'confirming', \
+                 next_attempt_at = now() + make_interval(secs => $2), \
+                 locked_at = NULL, updated_at = now() \
+             WHERE tx_id = $1",
+        )
+        .bind(tx_id)
+        .bind(RECEIPT_POLL_SECS as f64)
+        .execute(&mut *transaction)
+        .await?;
+
+        sqlx_core::query::query(
+            "UPDATE blockchain_records \
+             SET status = 'confirming', block_number = $2, updated_at = now() \
+             WHERE tx_id = $1 AND status = 'submitted'",
+        )
+        .bind(tx_id)
+        .bind(block_number as i64)
+        .execute(&mut *transaction)
+        .await?;
+    }
+    transaction.commit().await?;
+    Ok(())
+}
+
+async fn append_event(
+    conn: &mut PgConnection,
+    tx_id: &str,
+    event_type: &str,
+    from_state: Option<&str>,
+    to_state: Option<&str>,
+    detail: Value,
+) -> Result<(), ChainError> {
+    sqlx_core::query::query(
+        "INSERT INTO reconciliation_events \
+         (id, tx_id, event_type, from_state, to_state, actor_user, detail) \
+         VALUES ($1, $2, $3, $4, $5, NULL, $6)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(tx_id)
+    .bind(event_type)
+    .bind(from_state)
+    .bind(to_state)
+    .bind(detail)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Background loop started by the service binary. If the endpoint is not
+/// reachable yet the worker retries the connection without stopping the API.
+pub async fn run(pool: PgPool, config: ChainConfig) {
+    let confirmations = config.confirmations;
+    let client = loop {
+        match BesuClient::connect(&config).await {
+            Ok(client) => break client,
+            Err(error) => {
+                tracing::warn!(%error, "chain worker cannot connect; retrying");
+                tokio::time::sleep(CONNECT_RETRY).await;
+            }
+        }
+    };
+
+    let mut ticker = tokio::time::interval(WORKER_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        ticker.tick().await;
+        match run_once(&pool, &client, confirmations, WORKER_BATCH_LIMIT).await {
+            Ok(0) => {}
+            Ok(processed) => tracing::info!(processed, "processed chain outbox rows"),
+            Err(error) => tracing::error!(%error, "chain worker tick failed"),
+        }
+    }
+}
+
+/// JSON-RPC client for Besu. It sends legacy EIP-155 transactions from the
+/// `BACKEND_SIGNER_PRIVATE_KEY` account to `registerTransaction(bytes32)`.
+pub struct BesuClient {
+    uri: Uri,
+    http: Client<HttpConnector, Full<Bytes>>,
+    signer: SigningKey,
+    address: [u8; 20],
+    notary: [u8; 20],
+    chain_id: u64,
+    gas_limit: u64,
+    nonce: tokio::sync::Mutex<Option<u64>>,
+}
+
+impl BesuClient {
+    pub async fn connect(config: &ChainConfig) -> Result<Self, ChainError> {
+        let uri: Uri = config
+            .rpc_url
+            .parse()
+            .map_err(|_| ChainError::Config("BESU_RPC_URL is not a URI".to_owned()))?;
+        if !matches!(uri.scheme_str(), Some("http" | "https")) || uri.authority().is_none() {
+            return Err(ChainError::Config(
+                "BESU_RPC_URL must be an absolute http(s) URL".to_owned(),
+            ));
+        }
+
+        let signer = SigningKey::from_slice(config.signer_key.as_ref())
+            .map_err(|error| ChainError::Signing(error.to_string()))?;
+        let address = address_of(&signer);
+        let http = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+
+        let mut client = Self {
+            uri,
+            http,
+            signer,
+            address,
+            notary: config.notary,
+            chain_id: 0,
+            gas_limit: config.gas_limit,
+            nonce: tokio::sync::Mutex::new(None),
+        };
+        let chain_id = quantity(&client.rpc("eth_chainId", json!([])).await?, "eth_chainId")?;
+        let chain_id = u64::try_from(chain_id)
+            .map_err(|_| ChainError::Config("chain id does not fit u64".to_owned()))?;
+        if chain_id == 0 {
+            return Err(ChainError::Config("chain id must be positive".to_owned()));
+        }
+        client.chain_id = chain_id;
+        Ok(client)
+    }
+
+    async fn rpc(&self, method: &str, params: Value) -> Result<Value, ChainError> {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params,
+        });
+        let request = Request::builder()
+            .method("POST")
+            .uri(self.uri.clone())
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(payload.to_string())))
+            .map_err(|error| ChainError::Transport(error.to_string()))?;
+
+        let response = self
+            .http
+            .request(request)
+            .await
+            .map_err(|error| ChainError::Transport(error.to_string()))?;
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .map_err(|error| ChainError::Transport(error.to_string()))?
+            .to_bytes();
+        if !status.is_success() {
+            return Err(ChainError::Transport(format!(
+                "HTTP {status}: {}",
+                String::from_utf8_lossy(&bytes)
+            )));
+        }
+
+        let value: Value = serde_json::from_slice(&bytes)
+            .map_err(|error| ChainError::Transport(error.to_string()))?;
+        if let Some(error) = value.get("error") {
+            return Err(ChainError::Rpc {
+                method: method.to_owned(),
+                code: error.get("code").and_then(Value::as_i64).unwrap_or(0),
+                message: error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown RPC error")
+                    .to_owned(),
+            });
+        }
+        Ok(value.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    async fn transaction_count(&self) -> Result<u64, ChainError> {
+        let value = self
+            .rpc(
+                "eth_getTransactionCount",
+                json!([format!("0x{}", hex::encode(self.address)), "pending"]),
+            )
+            .await?;
+        let count = quantity(&value, "eth_getTransactionCount")?;
+        u64::try_from(count)
+            .map_err(|_| ChainError::Config("transaction count does not fit u64".to_owned()))
+    }
+
+    async fn gas_price(&self) -> Result<u128, ChainError> {
+        let value = self.rpc("eth_gasPrice", json!([])).await?;
+        quantity(&value, "eth_gasPrice")
+    }
+
+    async fn is_registered_inner(&self, tx_id: &str) -> Result<bool, ChainError> {
+        let tx_bytes = tx_id_bytes(tx_id)?;
+        let mut data = selector(b"isRegistered(bytes32)").to_vec();
+        data.extend_from_slice(&tx_bytes);
+
+        let value = self
+            .rpc(
+                "eth_call",
+                json!([
+                    {
+                        "to": format!("0x{}", hex::encode(self.notary)),
+                        "data": format!("0x{}", hex::encode(data)),
+                    },
+                    "latest"
+                ]),
+            )
+            .await?;
+        let raw = value
+            .as_str()
+            .ok_or_else(|| ChainError::Transport("eth_call returned no data".to_owned()))?;
+        let raw = raw.strip_prefix("0x").unwrap_or(raw);
+        Ok(u128::from_str_radix(raw, 16).unwrap_or(0) != 0)
+    }
+}
+
+impl ChainClient for BesuClient {
+    fn chain_id(&self) -> u64 {
+        self.chain_id
+    }
+
+    async fn submit(&self, tx_id: &str) -> Result<SubmitOutcome, ChainError> {
+        let tx_bytes = tx_id_bytes(tx_id)?;
+        let mut data = selector(b"registerTransaction(bytes32)").to_vec();
+        data.extend_from_slice(&tx_bytes);
+
+        let mut nonce_guard = self.nonce.lock().await;
+        let nonce = match *nonce_guard {
+            Some(nonce) => nonce,
+            None => self.transaction_count().await?,
+        };
+        let gas_price = self.gas_price().await?;
+
+        let signed = sign_legacy(
+            &self.signer,
+            LegacyTx {
+                nonce,
+                gas_price,
+                gas_limit: self.gas_limit,
+                to: self.notary,
+                value: 0,
+                data: &data,
+                chain_id: self.chain_id,
+            },
+        )?;
+        let local_hash = format!("0x{}", hex::encode(keccak(&signed)));
+        let raw = format!("0x{}", hex::encode(&signed));
+
+        match self.rpc("eth_sendRawTransaction", json!([raw])).await {
+            Ok(value) => {
+                *nonce_guard = Some(nonce.saturating_add(1));
+                let hash = value.as_str().map(str::to_owned).unwrap_or(local_hash);
+                Ok(SubmitOutcome::Submitted { hash })
+            }
+            Err(ChainError::Rpc { message, .. })
+                if message.contains("AlreadyRegistered")
+                    || message.contains("already registered") =>
+            {
+                *nonce_guard = None;
+                if self.is_registered_inner(tx_id).await? {
+                    Ok(SubmitOutcome::AlreadyRegistered)
+                } else {
+                    Err(ChainError::Rpc {
+                        method: "eth_sendRawTransaction".to_owned(),
+                        code: 0,
+                        message,
+                    })
+                }
+            }
+            Err(ChainError::Rpc { message, .. }) if message.contains("already known") => {
+                *nonce_guard = Some(nonce.saturating_add(1));
+                Ok(SubmitOutcome::Submitted { hash: local_hash })
+            }
+            Err(error) => {
+                *nonce_guard = None;
+                Err(error)
+            }
+        }
+    }
+
+    async fn receipt(&self, hash: &str) -> Result<Option<Receipt>, ChainError> {
+        let value = self.rpc("eth_getTransactionReceipt", json!([hash])).await?;
+        if value.is_null() {
+            return Ok(None);
+        }
+
+        let status = quantity(
+            value
+                .get("status")
+                .ok_or_else(|| ChainError::Transport("receipt has no status".to_owned()))?,
+            "receipt.status",
+        )?;
+        let block_number = quantity(
+            value
+                .get("blockNumber")
+                .ok_or_else(|| ChainError::Transport("receipt has no block number".to_owned()))?,
+            "receipt.blockNumber",
+        )?;
+        let transaction_hash = value
+            .get("transactionHash")
+            .and_then(Value::as_str)
+            .unwrap_or(hash)
+            .to_owned();
+
+        Ok(Some(Receipt {
+            success: status != 0,
+            block_number: u64::try_from(block_number).map_err(|_| {
+                ChainError::Transport("receipt block number does not fit u64".to_owned())
+            })?,
+            transaction_hash,
+        }))
+    }
+
+    async fn head(&self) -> Result<u64, ChainError> {
+        let value = self.rpc("eth_blockNumber", json!([])).await?;
+        let head = quantity(&value, "eth_blockNumber")?;
+        u64::try_from(head)
+            .map_err(|_| ChainError::Transport("block number does not fit u64".to_owned()))
+    }
+
+    async fn is_registered(&self, tx_id: &str) -> Result<bool, ChainError> {
+        self.is_registered_inner(tx_id).await
+    }
+}
+
+fn tx_id_bytes(tx_id: &str) -> Result<[u8; 32], ChainError> {
+    if tx_id.len() != 64 || !tx_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(ChainError::Config(format!(
+            "tx_id `{tx_id}` is not 32-byte lower-case hex"
+        )));
+    }
+    let mut bytes = [0u8; 32];
+    hex::decode_to_slice(tx_id, &mut bytes)
+        .map_err(|_| ChainError::Config(format!("tx_id `{tx_id}` is not hex")))?;
+    Ok(bytes)
+}
+
+fn quantity(value: &Value, label: &str) -> Result<u128, ChainError> {
+    let raw = value
+        .as_str()
+        .ok_or_else(|| ChainError::Transport(format!("{label} is not a hex string")))?;
+    let raw = raw.strip_prefix("0x").unwrap_or(raw);
+    if raw.is_empty() {
+        return Ok(0);
+    }
+    u128::from_str_radix(raw, 16)
+        .map_err(|_| ChainError::Transport(format!("{label} is not a hex quantity")))
+}
+
+/// Keccak-256, used only for Ethereum wire encoding (EIP-155 and selectors).
+/// OFPAY's own hashing stays in `payment-engine`.
+fn keccak(bytes: &[u8]) -> [u8; 32] {
+    let digest = Keccak256::digest(bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+fn selector(signature: &[u8]) -> [u8; 4] {
+    let hash = keccak(signature);
+    [hash[0], hash[1], hash[2], hash[3]]
+}
+
+fn address_of(signer: &SigningKey) -> [u8; 20] {
+    let point = signer.verifying_key().to_sec1_point(false);
+    let hash = keccak(&point.as_bytes()[1..]);
+    let mut address = [0u8; 20];
+    address.copy_from_slice(&hash[12..]);
+    address
+}
+
+/// Inputs of a legacy (type-0) Ethereum transaction. The notary call uses zero
+/// value and carries the `bytes32` argument in `data`.
+pub struct LegacyTx<'a> {
+    pub nonce: u64,
+    pub gas_price: u128,
+    pub gas_limit: u64,
+    pub to: [u8; 20],
+    pub value: u128,
+    pub data: &'a [u8],
+    pub chain_id: u64,
+}
+
+/// RLP-encodes and EIP-155-signs one legacy transaction. Returns the raw
+/// transaction bytes (without a `0x` prefix).
+pub fn sign_legacy(signer: &SigningKey, tx: LegacyTx<'_>) -> Result<Vec<u8>, ChainError> {
+    let unsigned = rlp_list(&[
+        rlp_uint(tx.nonce as u128),
+        rlp_uint(tx.gas_price),
+        rlp_uint(tx.gas_limit as u128),
+        rlp_bytes(&tx.to),
+        rlp_uint(tx.value),
+        rlp_bytes(tx.data),
+        rlp_uint(tx.chain_id as u128),
+        rlp_uint(0),
+        rlp_uint(0),
+    ]);
+
+    let (signature, recovery_id) = signer.sign_prehash_recoverable(&keccak(&unsigned));
+    let signature_bytes = signature.to_bytes();
+
+    let recovery = u128::from(recovery_id.to_byte());
+    let v = recovery
+        .checked_add(35)
+        .and_then(|value| value.checked_add(u128::from(tx.chain_id) * 2))
+        .ok_or_else(|| ChainError::Signing("chain id overflow".to_owned()))?;
+
+    Ok(rlp_list(&[
+        rlp_uint(tx.nonce as u128),
+        rlp_uint(tx.gas_price),
+        rlp_uint(tx.gas_limit as u128),
+        rlp_bytes(&tx.to),
+        rlp_uint(tx.value),
+        rlp_bytes(tx.data),
+        rlp_uint(v),
+        rlp_big(&signature_bytes[..32]),
+        rlp_big(&signature_bytes[32..]),
+    ]))
+}
+
+/// RLP bytes for a big-endian integer of arbitrary width, with leading zeros
+/// stripped. `r` and `s` can exceed `u128`, so they cannot go through
+/// [`rlp_uint`].
+fn rlp_big(bytes: &[u8]) -> Vec<u8> {
+    let first = bytes
+        .iter()
+        .position(|byte| *byte != 0)
+        .unwrap_or(bytes.len());
+    rlp_bytes(&bytes[first..])
+}
+
+fn rlp_uint(value: u128) -> Vec<u8> {
+    let bytes = value.to_be_bytes();
+    let first = bytes
+        .iter()
+        .position(|byte| *byte != 0)
+        .unwrap_or(bytes.len());
+    rlp_bytes(&bytes[first..])
+}
+
+fn rlp_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len() + 4);
+    if bytes.len() == 1 && bytes[0] < 0x80 {
+        out.push(bytes[0]);
+    } else if bytes.len() <= 55 {
+        out.push(0x80 + bytes.len() as u8);
+        out.extend_from_slice(bytes);
+    } else {
+        let len = bytes.len();
+        let encoded = len.to_be_bytes();
+        let first = encoded
+            .iter()
+            .position(|byte| *byte != 0)
+            .expect("a non-zero length");
+        out.push(0xb7 + (encoded.len() - first) as u8);
+        out.extend_from_slice(&encoded[first..]);
+        out.extend_from_slice(bytes);
+    }
+    out
+}
+
+fn rlp_list(items: &[Vec<u8>]) -> Vec<u8> {
+    let payload_len: usize = items.iter().map(Vec::len).sum();
+    let mut out = Vec::with_capacity(payload_len + 4);
+    if payload_len <= 55 {
+        out.push(0xc0 + payload_len as u8);
+    } else {
+        let encoded = payload_len.to_be_bytes();
+        let first = encoded
+            .iter()
+            .position(|byte| *byte != 0)
+            .expect("a non-zero length");
+        out.push(0xf7 + (encoded.len() - first) as u8);
+        out.extend_from_slice(&encoded[first..]);
+    }
+    for item in items {
+        out.extend_from_slice(item);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn signer(hex_key: &str) -> SigningKey {
+        let key: [u8; 32] = hex::decode(hex_key)
+            .expect("hex key")
+            .try_into()
+            .expect("32 bytes");
+        SigningKey::from_slice(&key).expect("secp256k1 key")
+    }
+
+    #[test]
+    fn selector_matches_the_well_known_transfer_selector() {
+        assert_eq!(
+            selector(b"transfer(address,uint256)"),
+            [0xa9, 0x05, 0x9c, 0xbb]
+        );
+    }
+
+    #[test]
+    fn address_matches_a_known_private_key() {
+        let signer = signer("4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318");
+        assert_eq!(
+            hex::encode(address_of(&signer)),
+            "2c7536e3605d9c16a7a3d7b1898e529396a65c23"
+        );
+    }
+
+    // EIP-155's reference vector, including the signed transaction bytes.
+    #[test]
+    fn signs_the_eip155_reference_transaction() {
+        let signer = signer("4646464646464646464646464646464646464646464646464646464646464646");
+        let mut to = [0u8; 20];
+        to.fill(0x35);
+
+        let raw = sign_legacy(
+            &signer,
+            LegacyTx {
+                nonce: 9,
+                gas_price: 20_000_000_000,
+                gas_limit: 21_000,
+                to,
+                value: 1_000_000_000_000_000_000,
+                data: &[],
+                chain_id: 1,
+            },
+        )
+        .expect("signed");
+
+        assert_eq!(
+            hex::encode(raw),
+            "f86c098504a817c800825208943535353535353535353535353535353535353535880de0b6b3a76400008025a028ef61340bd939bc2195fe537567866003e1a15d3c71ff63e1590620aa636276a067cbe9d8997f761aecb703304b3800ccf555c9f3dc64214b297fb1966a3b6d83"
+        );
+    }
+
+    #[test]
+    fn rlp_encodes_small_and_long_byte_strings() {
+        assert_eq!(rlp_bytes(b""), vec![0x80]);
+        assert_eq!(rlp_bytes(&[0x01]), vec![0x01]);
+        assert_eq!(rlp_bytes(&[0x80]), vec![0x81, 0x80]);
+        assert_eq!(rlp_bytes(&[0u8; 56])[..2], [0xb8, 0x38]);
+    }
+}
