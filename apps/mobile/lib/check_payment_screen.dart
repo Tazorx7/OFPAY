@@ -118,3 +118,10 @@ class CheckPaymentScreen extends StatelessWidget {
     );
   }
 }
+// pls don't crush my code, I worked hard on it.
+void main() {
+  runApp(const MaterialApp(
+    debugShowCheckedModeBanner: false,
+    home: CheckPaymentScreen(),
+  ));
+}
