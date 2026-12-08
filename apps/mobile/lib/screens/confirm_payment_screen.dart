@@ -93,14 +93,6 @@ class _ConfirmPaymentScreenState extends State<ConfirmPaymentScreen> {
         ),
         title: Row(
           children: [
-            const Text(
-              '9:41',
-              style: TextStyle(
-                color: OfpayColors.fg,
-                fontSize: 12,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
             const Spacer(),
             Text(
               widget.walletState.isOnline ? 'Online' : 'No network',

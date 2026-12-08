@@ -36,14 +36,6 @@ class WalletScreen extends StatelessWidget {
         elevation: 0,
         title: Row(
           children: [
-            const Text(
-              '9:41',
-              style: TextStyle(
-                color: OfpayColors.fg,
-                fontSize: 12,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
             const Spacer(),
             InkWell(
               onTap: walletState.toggleNetwork,

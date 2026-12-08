@@ -30,14 +30,6 @@ class PaymentReadyScreen extends StatelessWidget {
         automaticallyImplyLeading: false,
         title: Row(
           children: [
-            const Text(
-              '9:41',
-              style: TextStyle(
-                color: OfpayColors.fg,
-                fontSize: 12,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
             const Spacer(),
             Text(
               walletState.isOnline ? 'Online' : 'No network',
