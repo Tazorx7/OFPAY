@@ -274,6 +274,18 @@ on a terminal state. An in-flight `BLOCKCHAIN_SUBMISSION` registration is
 expected and not flagged. A pruned node returns only its retained log window, so
 point the audit at a node that keeps the full history.
 
+### Checkpoint anchors
+
+Every `OFPAY_CHAIN_CHECKPOINT_INTERVAL_SECS` (default `900`; `0` disables
+anchoring) the worker commits the reconciled `tx_id` set to a root and calls
+`anchorCheckpoint(epoch, checkpointHash)` when the root changed. Epochs are
+strictly increasing and each is written once, the hashes link through
+`previous_hash`, and a submitted anchor is confirmed through its receipt and
+`checkpointAt`. The audit re-derives each root/hash, reads `checkpointAt` and
+requires every committed `tx_id` to remain confirmed, so a rewritten database no
+longer matches the anchor. `GET /blockchain/checkpoints` (app admin) lists the
+rows.
+
 ### Automated live smoke test
 
 The API carries an ignored integration test that drives the real `BesuClient`
