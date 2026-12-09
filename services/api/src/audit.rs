@@ -1,8 +1,8 @@
 //! Database ↔ chain integrity audit (`docs/architecture.md` §4.7).
 //!
 //! Notarisation is only tamper-*evidence* if someone actually looks. The chain
-//! stores `tx_id → true` and nothing else, so there is exactly one fact to
-//! check in each direction:
+//! stores `tx_id → true` and checkpoint anchors, so there are three facts to
+//! check:
 //!
 //! - **DB → chain:** every `RECONCILED` transaction must have a `confirmed`
 //!   `blockchain_records` row whose block and transaction hash agree with a
@@ -11,6 +11,9 @@
 //!   transaction the backend knows and has not parked on a terminal state.
 //!   A `BLOCKCHAIN_SUBMISSION` claim is in flight and expected, so it is not a
 //!   finding.
+//! - **checkpoints:** every anchored checkpoint must hash to its stored payload,
+//!   be present on the notary, link to the previous anchor, and still contain
+//!   only confirmed, reconciled transactions.
 //!
 //! The audit is read-only. [`crate::chain::run`] runs it on a timer and logs
 //! findings; `GET /blockchain/audit` returns the same report to an app admin.
@@ -24,6 +27,7 @@ use sqlx_core::row::Row;
 use sqlx_postgres::PgPool;
 
 use crate::chain::{ChainClient, ChainError, Registration};
+use crate::checkpoint::{CheckpointRow, COLUMNS};
 
 /// A reconciled transaction has no `confirmed` durable chain record.
 pub const RECONCILED_WITHOUT_CONFIRMED_RECORD: &str = "reconciled_without_confirmed_record";
@@ -39,13 +43,26 @@ pub const HASH_MISMATCH: &str = "hash_mismatch";
 pub const CHAIN_REGISTRATION_UNKNOWN: &str = "chain_registration_unknown";
 /// The notary registered a `tx_id` whose DB state is terminal but not settled.
 pub const CHAIN_REGISTRATION_UNSETTLED: &str = "chain_registration_unsettled";
+/// An anchored checkpoint no longer hashes (or roots) to its stored payload.
+pub const CHECKPOINT_HASH_MISMATCH: &str = "checkpoint_hash_mismatch";
+/// An anchored checkpoint is missing from the notary or holds a different hash.
+pub const CHECKPOINT_NOT_ON_CHAIN: &str = "checkpoint_not_on_chain";
+/// A `tx_id` committed by an anchored checkpoint is no longer confirmed.
+pub const CHECKPOINT_ENTRY_UNSETTLED: &str = "checkpoint_entry_unsettled";
+/// An anchored checkpoint does not link to the previous anchor.
+pub const CHECKPOINT_CHAIN_BROKEN: &str = "checkpoint_chain_broken";
 
 /// One discrepancy between the database and the notary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AuditFinding {
     /// Machine-readable kind; one of the `*_` constants in this module.
     pub kind: &'static str,
-    pub tx_id: String,
+    /// Set for transaction-level findings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tx_id: Option<String>,
+    /// Set for checkpoint-level findings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<i64>,
     /// Transaction state from Postgres, when the row exists.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
@@ -60,6 +77,9 @@ pub struct AuditFinding {
     pub db_tx_hash: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chain_tx_hash: Option<String>,
+    /// Human-readable explanation for checkpoint findings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 /// Summary of one audit pass. `ok` is true only when `findings` is empty.
@@ -72,6 +92,10 @@ pub struct AuditReport {
     pub reconciled: u64,
     pub confirmed_records: u64,
     pub chain_registrations: u64,
+    /// Number of anchored checkpoints that were verified.
+    pub checkpoints: u64,
+    /// Highest anchored epoch, or `0` when there is no anchor.
+    pub last_checkpoint_epoch: i64,
     pub findings: Vec<AuditFinding>,
 }
 
@@ -82,8 +106,30 @@ struct DbRow {
     tx_hash: Option<String>,
 }
 
+fn tx_finding(
+    kind: &'static str,
+    tx_id: &str,
+    db: &DbRow,
+    chain_block_number: Option<u64>,
+    chain_tx_hash: Option<String>,
+) -> AuditFinding {
+    AuditFinding {
+        kind,
+        tx_id: Some(tx_id.to_owned()),
+        epoch: None,
+        state: Some(db.state.clone()),
+        chain_status: db.chain_status.clone(),
+        db_block_number: db.block_number,
+        chain_block_number,
+        db_tx_hash: db.tx_hash.clone(),
+        chain_tx_hash,
+        detail: None,
+    }
+}
+
 /// Diffs every durable transaction/record row against the notary's retained
-/// `TransactionRegistered` logs. Read-only; safe to run on a timer.
+/// logs, then verifies the anchored checkpoints. Read-only; safe to run on a
+/// timer.
 pub async fn audit<C: ChainClient>(pool: &PgPool, client: &C) -> Result<AuditReport, ChainError> {
     let head = client.head().await?;
     let mut registrations: HashMap<String, Registration> = HashMap::new();
@@ -124,54 +170,36 @@ pub async fn audit<C: ChainClient>(pool: &PgPool, client: &C) -> Result<AuditRep
         // A confirmed record and a RECONCILED transaction are written in the
         // same DB transaction, so a half-state is a tamper/integrity signal.
         if db.state == "RECONCILED" && db.chain_status.as_deref() != Some("confirmed") {
-            findings.push(AuditFinding {
-                kind: RECONCILED_WITHOUT_CONFIRMED_RECORD,
-                tx_id: tx_id.clone(),
-                state: Some(db.state.clone()),
-                chain_status: db.chain_status.clone(),
-                db_block_number: db.block_number,
-                chain_block_number: None,
-                db_tx_hash: db.tx_hash.clone(),
-                chain_tx_hash: None,
-            });
+            findings.push(tx_finding(
+                RECONCILED_WITHOUT_CONFIRMED_RECORD,
+                &tx_id,
+                &db,
+                None,
+                None,
+            ));
         } else if db.chain_status.as_deref() == Some("confirmed") && db.state != "RECONCILED" {
-            findings.push(AuditFinding {
-                kind: CONFIRMED_RECORD_NOT_RECONCILED,
-                tx_id: tx_id.clone(),
-                state: Some(db.state.clone()),
-                chain_status: db.chain_status.clone(),
-                db_block_number: db.block_number,
-                chain_block_number: None,
-                db_tx_hash: db.tx_hash.clone(),
-                chain_tx_hash: None,
-            });
+            findings.push(tx_finding(
+                CONFIRMED_RECORD_NOT_RECONCILED,
+                &tx_id,
+                &db,
+                None,
+                None,
+            ));
         } else if db.state == "RECONCILED" {
             match registrations.get(&tx_id) {
-                None => findings.push(AuditFinding {
-                    kind: CONFIRMED_NOT_ON_CHAIN,
-                    tx_id: tx_id.clone(),
-                    state: Some(db.state.clone()),
-                    chain_status: db.chain_status.clone(),
-                    db_block_number: db.block_number,
-                    chain_block_number: None,
-                    db_tx_hash: db.tx_hash.clone(),
-                    chain_tx_hash: None,
-                }),
+                None => findings.push(tx_finding(CONFIRMED_NOT_ON_CHAIN, &tx_id, &db, None, None)),
                 Some(registration) => {
                     let block_mismatch = db.block_number.is_some_and(|block_number| {
                         u64::try_from(block_number).ok() != Some(registration.block_number)
                     });
                     if block_mismatch {
-                        findings.push(AuditFinding {
-                            kind: BLOCK_MISMATCH,
-                            tx_id: tx_id.clone(),
-                            state: Some(db.state.clone()),
-                            chain_status: db.chain_status.clone(),
-                            db_block_number: db.block_number,
-                            chain_block_number: Some(registration.block_number),
-                            db_tx_hash: db.tx_hash.clone(),
-                            chain_tx_hash: registration.transaction_hash.clone(),
-                        });
+                        findings.push(tx_finding(
+                            BLOCK_MISMATCH,
+                            &tx_id,
+                            &db,
+                            Some(registration.block_number),
+                            registration.transaction_hash.clone(),
+                        ));
                     }
                     let hash_mismatch = match (&db.tx_hash, &registration.transaction_hash) {
                         (Some(db_hash), Some(chain_hash)) => {
@@ -180,16 +208,13 @@ pub async fn audit<C: ChainClient>(pool: &PgPool, client: &C) -> Result<AuditRep
                         _ => false,
                     };
                     if hash_mismatch {
-                        findings.push(AuditFinding {
-                            kind: HASH_MISMATCH,
-                            tx_id: tx_id.clone(),
-                            state: Some(db.state.clone()),
-                            chain_status: db.chain_status.clone(),
-                            db_block_number: db.block_number,
-                            chain_block_number: Some(registration.block_number),
-                            db_tx_hash: db.tx_hash.clone(),
-                            chain_tx_hash: registration.transaction_hash.clone(),
-                        });
+                        findings.push(tx_finding(
+                            HASH_MISMATCH,
+                            &tx_id,
+                            &db,
+                            Some(registration.block_number),
+                            registration.transaction_hash.clone(),
+                        ));
                     }
                 }
             }
@@ -204,31 +229,154 @@ pub async fn audit<C: ChainClient>(pool: &PgPool, client: &C) -> Result<AuditRep
         match by_id.get(tx_id) {
             None => findings.push(AuditFinding {
                 kind: CHAIN_REGISTRATION_UNKNOWN,
-                tx_id: tx_id.clone(),
+                tx_id: Some(tx_id.clone()),
+                epoch: None,
                 state: None,
                 chain_status: None,
                 db_block_number: None,
                 chain_block_number: Some(registration.block_number),
                 db_tx_hash: None,
                 chain_tx_hash: registration.transaction_hash.clone(),
+                detail: None,
             }),
             Some(db) if db.state == "RECONCILED" || db.state == "BLOCKCHAIN_SUBMISSION" => {}
-            Some(db) => findings.push(AuditFinding {
-                kind: CHAIN_REGISTRATION_UNSETTLED,
-                tx_id: tx_id.clone(),
-                state: Some(db.state.clone()),
-                chain_status: db.chain_status.clone(),
-                db_block_number: db.block_number,
-                chain_block_number: Some(registration.block_number),
-                db_tx_hash: db.tx_hash.clone(),
-                chain_tx_hash: registration.transaction_hash.clone(),
+            Some(db) => findings.push(tx_finding(
+                CHAIN_REGISTRATION_UNSETTLED,
+                tx_id,
+                db,
+                Some(registration.block_number),
+                registration.transaction_hash.clone(),
+            )),
+        }
+    }
+
+    // Checkpoint anchors: re-derive the payload, read the notary and confirm
+    // that every committed transaction is still settled.
+    let checkpoint_sql = format!(
+        "SELECT {COLUMNS} FROM chain_checkpoints \
+         WHERE status = 'anchored' ORDER BY epoch"
+    );
+    let checkpoint_rows = sqlx_core::query::query(&checkpoint_sql)
+        .fetch_all(pool)
+        .await?;
+
+    let mut checkpoints = 0u64;
+    let mut last_checkpoint_epoch = 0i64;
+    let mut expected_previous: Option<String> = None;
+    for row in &checkpoint_rows {
+        let row = CheckpointRow::from_row(row)?;
+        checkpoints += 1;
+        last_checkpoint_epoch = last_checkpoint_epoch.max(row.epoch);
+
+        match row.recompute() {
+            Ok((root, hash)) => {
+                if root != row.root || hash != row.checkpoint_hash {
+                    findings.push(AuditFinding {
+                        kind: CHECKPOINT_HASH_MISMATCH,
+                        tx_id: None,
+                        epoch: Some(row.epoch),
+                        state: None,
+                        chain_status: None,
+                        db_block_number: None,
+                        chain_block_number: None,
+                        db_tx_hash: Some(row.checkpoint_hash.clone()),
+                        chain_tx_hash: Some(hash.clone()),
+                        detail: Some(format!(
+                            "stored root {} (computed {root}); stored hash {} (computed {hash})",
+                            row.root, row.checkpoint_hash
+                        )),
+                    });
+                }
+            }
+            Err(error) => findings.push(AuditFinding {
+                kind: CHECKPOINT_HASH_MISMATCH,
+                tx_id: None,
+                epoch: Some(row.epoch),
+                state: None,
+                chain_status: None,
+                db_block_number: None,
+                chain_block_number: None,
+                db_tx_hash: Some(row.checkpoint_hash.clone()),
+                chain_tx_hash: None,
+                detail: Some(error.to_string()),
             }),
+        }
+
+        match client.checkpoint_at(row.epoch as u64).await? {
+            Some(on_chain) if on_chain.eq_ignore_ascii_case(&row.checkpoint_hash) => {}
+            Some(on_chain) => findings.push(AuditFinding {
+                kind: CHECKPOINT_NOT_ON_CHAIN,
+                tx_id: None,
+                epoch: Some(row.epoch),
+                state: None,
+                chain_status: None,
+                db_block_number: None,
+                chain_block_number: None,
+                db_tx_hash: Some(row.checkpoint_hash.clone()),
+                chain_tx_hash: Some(on_chain),
+                detail: Some("the notary holds a different checkpoint for this epoch".to_owned()),
+            }),
+            None => findings.push(AuditFinding {
+                kind: CHECKPOINT_NOT_ON_CHAIN,
+                tx_id: None,
+                epoch: Some(row.epoch),
+                state: None,
+                chain_status: None,
+                db_block_number: None,
+                chain_block_number: None,
+                db_tx_hash: Some(row.checkpoint_hash.clone()),
+                chain_tx_hash: None,
+                detail: Some("the notary has no checkpoint for this epoch".to_owned()),
+            }),
+        }
+
+        if row.previous_hash != expected_previous {
+            findings.push(AuditFinding {
+                kind: CHECKPOINT_CHAIN_BROKEN,
+                tx_id: None,
+                epoch: Some(row.epoch),
+                state: None,
+                chain_status: None,
+                db_block_number: None,
+                chain_block_number: None,
+                db_tx_hash: row.previous_hash.clone(),
+                chain_tx_hash: expected_previous.clone(),
+                detail: Some(
+                    "previous_hash does not match the preceding anchored checkpoint".to_owned(),
+                ),
+            });
+        }
+        expected_previous = Some(row.checkpoint_hash.clone());
+
+        for tx_id in &row.registrations {
+            let settled = by_id.get(tx_id).is_some_and(|db| {
+                db.state == "RECONCILED" && db.chain_status.as_deref() == Some("confirmed")
+            });
+            if !settled {
+                let db = by_id.get(tx_id);
+                findings.push(AuditFinding {
+                    kind: CHECKPOINT_ENTRY_UNSETTLED,
+                    tx_id: Some(tx_id.clone()),
+                    epoch: Some(row.epoch),
+                    state: db.map(|db| db.state.clone()),
+                    chain_status: db.and_then(|db| db.chain_status.clone()),
+                    db_block_number: db.and_then(|db| db.block_number),
+                    chain_block_number: None,
+                    db_tx_hash: db.and_then(|db| db.tx_hash.clone()),
+                    chain_tx_hash: None,
+                    detail: Some(
+                        "the checkpoint committed this tx_id but it is no longer confirmed"
+                            .to_owned(),
+                    ),
+                });
+            }
         }
     }
 
     findings.sort_by(|left, right| {
-        left.tx_id
-            .cmp(&right.tx_id)
+        left.epoch
+            .cmp(&right.epoch)
+            .then_with(|| left.tx_id.cmp(&right.tx_id))
             .then_with(|| left.kind.cmp(right.kind))
     });
 
@@ -240,6 +388,8 @@ pub async fn audit<C: ChainClient>(pool: &PgPool, client: &C) -> Result<AuditRep
         reconciled,
         confirmed_records,
         chain_registrations: registrations.len() as u64,
+        checkpoints,
+        last_checkpoint_epoch,
         findings,
     })
 }

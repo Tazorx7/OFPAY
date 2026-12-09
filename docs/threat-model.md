@@ -1,6 +1,6 @@
 # OFPAY threat model (agreed P0 and P1 decisions)
 
-**Status:** agreed P0 and P1 decisions (see `PRD.md` §§20–21). The engine, its C ABI, the Solidity notary, the full Axum API, the chain worker and the DB↔chain integrity audit are implemented; this document makes PRD §9's limitations explicit rather than hiding them.
+**Status:** agreed P0 and P1 decisions (see `PRD.md` §§20–21). The engine, its C ABI, the Solidity notary, the full Axum API, the chain worker, the DB↔chain integrity audit and periodic on-chain audit checkpoints are implemented; this document makes PRD §9's limitations explicit rather than hiding them.
 
 ## 1. Principle and trust boundaries
 
@@ -34,6 +34,7 @@ Preventive → detective → corrective:
 | QR size / scan failure | Raw binary CBOR + compact 8-byte `key_id`; 600 B target / 800 B hard cap at ECC M | Golden-vector size fixture fails CI above target | No multi-frame QR in MVP; a real oversize requires review, not silent field changes |
 | Chain failure / stuck submission | Outbox written in same DB commit as validation; held during contest window | Bounded backoff with attempt counter | Retry exhaustion → `REVIEW_REQUIRED`; never `RECONCILED` without receipt |
 | Silent DB↔chain divergence (faked settlement, edited chain record, unknown registration) | Backend remains the authority; chain write path restricted to the immutable backend signer | DB↔chain audit runs every `OFPAY_CHAIN_AUDIT_INTERVAL_SECS` (default 300 s) and on demand via `GET /blockchain/audit`; diffs confirmed records against `TransactionRegistered` logs (block/hash too) and flags chain registrations the DB does not know or has parked | Findings logged and surfaced to admins; the operator investigates from Postgres + signed payloads. Detection assumes the audit is actually run and the node retains logs |
+| History rewrite (DB and chain records edited together to deny a settled payment) | Periodic checkpoints anchor the reconciled `tx_id` set as a hash chain on the notary, signed by the same immutable backend signer | Every `OFPAY_CHAIN_CHECKPOINT_INTERVAL_SECS` (default 900 s) a checkpoint is anchored; the audit recomputes its root/hash, reads `checkpointAt`, verifies the `previous_hash` link and requires every committed id to remain confirmed | A rewritten row no longer matches the immutable anchor; detection still depends on running the audit, and a validator majority can rewrite the chain itself (limitation 9) |
 | On-chain privacy leak | Notary stores `txId` only + minimal event (`txId`, submitter, time); immutable `backendSigner` (zero-address constructor guard) | No amount, wallet ID or identity fields in call/event; Foundry tests cover duplicates and unauthorised callers | No pause/admin/rotation key in MVP; disputes stay off-chain |
 | Malicious or monopolised dispute decision | App-level `admins` table (`Tazorx7`, `asarepok`, `Neequaye279`, changeable via `/admins`); recusal of involved admins | 2-of-3 distinct approvals recorded in append-only `review_decisions`; admin changes append events | Owner alone cannot resolve; late conflicts after chain submission are not reversed |
 
@@ -48,7 +49,7 @@ Preventive → detective → corrective:
 7. **QR size is a measured metric with a fixed budget (PRD §15).** The QR carries the full signed allowance so the recipient can verify offline; raw CBOR with 8-byte `key_id` targets 600 B, hard cap 800 B at ECC M, verified by golden-vector CI.
 8. **Besu/QBFT gate reaffirmed.** Complexity is accepted for the MVP; DevOps adds initial infrastructure later.
 9. **QBFT with four validators is `f = 1`.** The chain survives one Byzantine node; two colluding validators — or an operator running all four — can rewrite history in principle. The notary is tamper-evident against outsiders and a single compromised node, **not** against a validator majority or the operator.
-10. **The chain only proves registration facts, and only if checked.** It stores `txId → true` plus a `TransactionRegistered(txId, submitter, timestamp)` event — no amounts, wallets or decisions. The DB↔chain audit (item 1 above) is what makes tampering detectable; a chain that is never audited is storage, not a control. The audit also depends on the node retaining the registration logs (a pruned node audits only its retained window).
+10. **The chain only proves registration and checkpoint facts, and only if checked.** It stores `txId → true` plus a `TransactionRegistered(txId, submitter, timestamp)` event and periodic checkpoint hashes — no amounts, wallets or decisions. The DB↔chain audit and checkpoint verification (item 1 above) are what make tampering detectable; a chain that is never audited is storage, not a control. The audit also depends on the node retaining the registration logs (a pruned node audits only its retained window).
 
 ## 4. Test scenarios from PRD §15
 
@@ -69,7 +70,7 @@ Preventive → detective → corrective:
 ## 5. Operational notes
 
 - Admin decisions, admin-list changes, auto-release, key rotation/revocation and conflict outcomes are append-only events; no silent rewrites.
-- The DB↔chain audit runs on a timer in the chain worker and on demand at `GET /blockchain/audit` (app admin); findings are logged with `kind` and `tx_id` so an operator can investigate. It is read-only and never on the payment path.
+- The DB↔chain audit runs on a timer in the chain worker and on demand at `GET /blockchain/audit` (app admin); findings are logged with `kind`, `tx_id`/`epoch` so an operator can investigate. Checkpoints are anchored on the same timer family and verified on every audit pass. Both are read-only and never on the payment path.
 - Only accepted claims go on-chain; the contract stores `tx_id` (the SHA-256 hash) only — no network field, PII, private keys or sensitive payloads.
 - All server configuration (caps, contest window, backoff, release delay, issuer keys) is versioned and reviewed like code.
 - CI is live in `.github/workflows/ci.yml`; the golden-vector and FFI tests run there, and `ci-gate` is required on `main` and `master`.

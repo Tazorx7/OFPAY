@@ -4,14 +4,16 @@
 //! so no Besu node is needed. Tests share a database, so a global async mutex
 //! serialises the tests that make outbox rows due.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
 
 use axum::body::Body;
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use axum::Router;
 use http_body_util::BodyExt as _;
-use ofpay_api::chain::{BesuClient, ChainClient, ChainError, Receipt, Registration, SubmitOutcome};
+use ofpay_api::chain::{
+    AnchorOutcome, BesuClient, ChainClient, ChainError, Receipt, Registration, SubmitOutcome,
+};
 use ofpay_api::config::ChainConfig;
 use ofpay_api::{app, AppState, Config};
 use rand::RngCore;
@@ -46,7 +48,7 @@ async fn pool() -> PgPool {
     // holds `CHAIN_LOCK`, so this truncation is serialised and cannot race a
     // sibling test's seeded rows. Truncating `transactions` cascades to the
     // whole chain graph (outbox, records, reviews, events).
-    sqlx_core::query::query("TRUNCATE TABLE transactions CASCADE")
+    sqlx_core::query::query("TRUNCATE TABLE transactions, chain_checkpoints CASCADE")
         .execute(&pool)
         .await
         .expect("reset chain tables");
@@ -274,6 +276,13 @@ enum SubmitStep {
     Err(String),
 }
 
+#[derive(Debug)]
+enum AnchorStep {
+    Ok(String),
+    Already,
+    Err(String),
+}
+
 #[derive(Default)]
 struct MockChain {
     submits: Mutex<VecDeque<SubmitStep>>,
@@ -281,6 +290,10 @@ struct MockChain {
     heads: Mutex<VecDeque<u64>>,
     registered: Mutex<VecDeque<bool>>,
     registrations: Mutex<VecDeque<Vec<Registration>>>,
+    anchors: Mutex<VecDeque<AnchorStep>>,
+    /// Anchored checkpoints by epoch; shared by `checkpoint_at`,
+    /// `last_anchored_epoch` and the audit.
+    checkpoints: Mutex<BTreeMap<u64, String>>,
 }
 
 impl MockChain {
@@ -304,6 +317,26 @@ impl MockChain {
     fn with_registrations(mut self, registrations: Vec<Vec<Registration>>) -> Self {
         self.registrations = Mutex::new(registrations.into());
         self
+    }
+
+    fn with_checkpoints(self, checkpoints: Vec<(u64, String)>) -> Self {
+        *self.checkpoints.lock().expect("mock checkpoints") = checkpoints.into_iter().collect();
+        self
+    }
+
+    fn push_receipt(&self, receipt: Option<Receipt>) {
+        self.receipts
+            .lock()
+            .expect("mock receipts")
+            .push_back(receipt);
+    }
+
+    fn checkpoint_hash(&self, epoch: u64) -> Option<String> {
+        self.checkpoints
+            .lock()
+            .expect("mock checkpoints")
+            .get(&epoch)
+            .cloned()
     }
 }
 
@@ -364,6 +397,55 @@ impl ChainClient for MockChain {
             .expect("mock registrations")
             .pop_front()
             .unwrap_or_default())
+    }
+
+    async fn anchor_checkpoint(
+        &self,
+        epoch: u64,
+        checkpoint_hash: &str,
+    ) -> Result<AnchorOutcome, ChainError> {
+        match self
+            .anchors
+            .lock()
+            .expect("mock anchors")
+            .pop_front()
+            .unwrap_or_else(|| {
+                // Distinct per epoch, like a real transaction hash.
+                AnchorStep::Ok(format!("0x{}", hex::encode([epoch as u8; 32])))
+            }) {
+            AnchorStep::Ok(hash) => {
+                self.checkpoints
+                    .lock()
+                    .expect("mock checkpoints")
+                    .insert(epoch, checkpoint_hash.to_owned());
+                Ok(AnchorOutcome::Submitted { hash })
+            }
+            AnchorStep::Already => {
+                // The epoch is already on-chain; record the hash the chain
+                // would hold so `checkpoint_at`/audit see a consistent state.
+                self.checkpoints
+                    .lock()
+                    .expect("mock checkpoints")
+                    .insert(epoch, checkpoint_hash.to_owned());
+                Ok(AnchorOutcome::AlreadyAnchored)
+            }
+            AnchorStep::Err(message) => Err(ChainError::Transport(message)),
+        }
+    }
+
+    async fn checkpoint_at(&self, epoch: u64) -> Result<Option<String>, ChainError> {
+        Ok(self.checkpoint_hash(epoch))
+    }
+
+    async fn last_anchored_epoch(&self) -> Result<u64, ChainError> {
+        Ok(self
+            .checkpoints
+            .lock()
+            .expect("mock checkpoints")
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(0))
     }
 }
 
@@ -999,7 +1081,7 @@ async fn audit_flags_a_missing_registration_and_an_unknown_one() {
     let missing = report
         .findings
         .iter()
-        .find(|finding| finding.tx_id == tx_id)
+        .find(|finding| finding.tx_id.as_deref() == Some(tx_id.as_str()))
         .expect("settled tx finding");
     assert_eq!(missing.kind, ofpay_api::audit::CONFIRMED_NOT_ON_CHAIN);
     assert_eq!(missing.state.as_deref(), Some("RECONCILED"));
@@ -1008,7 +1090,7 @@ async fn audit_flags_a_missing_registration_and_an_unknown_one() {
     let orphan = report
         .findings
         .iter()
-        .find(|finding| finding.tx_id == unknown)
+        .find(|finding| finding.tx_id.as_deref() == Some(unknown.as_str()))
         .expect("unknown tx finding");
     assert_eq!(orphan.kind, ofpay_api::audit::CHAIN_REGISTRATION_UNKNOWN);
     assert_eq!(orphan.chain_block_number, Some(9));
@@ -1031,6 +1113,291 @@ async fn audit_endpoint_is_admin_only_and_needs_a_configured_chain() {
     let (status, _, body) = call(&app, "GET", "/blockchain/audit", Some(&admin_token), None).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["error"]["code"], "BLOCKCHAIN_UNAVAILABLE");
+}
+
+// ---------------------------------------------------------------------------
+// On-chain audit checkpoints
+// ---------------------------------------------------------------------------
+
+async fn latest_checkpoint(pool: &PgPool) -> sqlx_postgres::PgRow {
+    sqlx_core::query::query("SELECT * FROM chain_checkpoints ORDER BY epoch DESC LIMIT 1")
+        .fetch_one(pool)
+        .await
+        .expect("checkpoint row")
+}
+
+async fn checkpoint_count(pool: &PgPool) -> i64 {
+    sqlx_core::query::query("SELECT count(*) AS n FROM chain_checkpoints")
+        .fetch_one(pool)
+        .await
+        .expect("checkpoint count")
+        .get("n")
+}
+
+#[tokio::test]
+async fn checkpoint_worker_anchors_the_confirmed_set_and_only_on_change() {
+    let _guard = chain_guard().await;
+    let pool = pool().await;
+    let (tx_id, _hash, block_number) = settle_one(&pool).await;
+
+    let mock = MockChain::new(Vec::new());
+    assert_eq!(
+        ofpay_api::checkpoint::run_once(&pool, &mock)
+            .await
+            .expect("first anchor"),
+        1
+    );
+    let row = latest_checkpoint(&pool).await;
+    assert_eq!(row.get::<i64, _>("epoch"), 1);
+    assert_eq!(row.get::<String, _>("status"), "submitted");
+    assert_eq!(row.get::<i64, _>("to_block"), block_number);
+    assert_eq!(row.get::<i64, _>("tx_count"), 1);
+    assert_eq!(row.get::<Option<String>, _>("previous_hash"), None);
+    let registrations: Vec<String> = row.get("registrations");
+    assert_eq!(registrations, vec![tx_id.clone()]);
+
+    // Mine the anchor; the receipt and `checkpointAt` confirm it.
+    mock.push_receipt(Some(receipt(true, 50)));
+    assert_eq!(
+        ofpay_api::checkpoint::run_once(&pool, &mock)
+            .await
+            .expect("confirm anchor"),
+        1
+    );
+    let row = latest_checkpoint(&pool).await;
+    assert_eq!(row.get::<String, _>("status"), "anchored");
+    assert_eq!(row.get::<Option<i64>, _>("anchor_block_number"), Some(50));
+    let anchored_hash: String = row.get("checkpoint_hash");
+
+    // The committed set did not change, so no second anchor is created.
+    assert_eq!(
+        ofpay_api::checkpoint::run_once(&pool, &mock)
+            .await
+            .expect("steady state"),
+        0
+    );
+    assert_eq!(checkpoint_count(&pool).await, 1);
+
+    // A new settled transaction changes the root and gets a new epoch that
+    // links back to the previous anchor.
+    let (second_tx, _second_hash, _second_block) = settle_one(&pool).await;
+    assert_eq!(
+        ofpay_api::checkpoint::run_once(&pool, &mock)
+            .await
+            .expect("second anchor"),
+        1
+    );
+    let row = latest_checkpoint(&pool).await;
+    assert_eq!(row.get::<i64, _>("epoch"), 2);
+    assert_eq!(
+        row.get::<Option<String>, _>("previous_hash"),
+        Some(anchored_hash)
+    );
+    assert_eq!(row.get::<i64, _>("tx_count"), 2);
+    let registrations: Vec<String> = row.get("registrations");
+    assert!(registrations.contains(&tx_id));
+    assert!(registrations.contains(&second_tx));
+}
+
+#[tokio::test]
+async fn checkpoint_audit_verifies_anchors_and_detects_tampering() {
+    let _guard = chain_guard().await;
+    let pool = pool().await;
+    let (tx_id, hash, block_number) = settle_one(&pool).await;
+
+    let worker = MockChain::new(Vec::new());
+    ofpay_api::checkpoint::run_once(&pool, &worker)
+        .await
+        .expect("anchor");
+    let row = latest_checkpoint(&pool).await;
+    let epoch = row.get::<i64, _>("epoch");
+    let checkpoint_hash: String = row.get("checkpoint_hash");
+    worker.push_receipt(Some(receipt(true, 50)));
+    ofpay_api::checkpoint::run_once(&pool, &worker)
+        .await
+        .expect("confirm anchor");
+    assert_eq!(
+        latest_checkpoint(&pool).await.get::<String, _>("status"),
+        "anchored"
+    );
+
+    let audit_chain = MockChain::new(Vec::new())
+        .with_registrations(vec![vec![Registration {
+            tx_id: tx_id.clone(),
+            block_number: block_number as u64,
+            transaction_hash: Some(hash),
+        }]])
+        .with_checkpoints(vec![(epoch as u64, checkpoint_hash)]);
+
+    let report = ofpay_api::audit::audit(&pool, &audit_chain)
+        .await
+        .expect("audit");
+    assert!(report.ok, "unexpected findings: {:?}", report.findings);
+    assert_eq!(report.checkpoints, 1);
+    assert_eq!(report.last_checkpoint_epoch, epoch);
+
+    // Rewriting the stored root no longer reproduces the on-chain anchor.
+    sqlx_core::query::query("UPDATE chain_checkpoints SET root = $2 WHERE epoch = $1")
+        .bind(epoch)
+        .bind("f".repeat(64))
+        .execute(&pool)
+        .await
+        .expect("tamper checkpoint root");
+
+    let report = ofpay_api::audit::audit(&pool, &audit_chain)
+        .await
+        .expect("audit");
+    assert!(!report.ok);
+    assert!(
+        report.findings.iter().any(|finding| {
+            finding.kind == ofpay_api::audit::CHECKPOINT_HASH_MISMATCH
+                && finding.epoch == Some(epoch)
+        }),
+        "missing tamper finding: {:?}",
+        report.findings
+    );
+}
+
+#[tokio::test]
+async fn checkpoint_audit_flags_an_entry_that_is_no_longer_settled() {
+    let _guard = chain_guard().await;
+    let pool = pool().await;
+    let (tx_id, hash, block_number) = settle_one(&pool).await;
+
+    let worker = MockChain::new(Vec::new());
+    ofpay_api::checkpoint::run_once(&pool, &worker)
+        .await
+        .expect("anchor");
+    let row = latest_checkpoint(&pool).await;
+    let epoch = row.get::<i64, _>("epoch");
+    let checkpoint_hash: String = row.get("checkpoint_hash");
+    worker.push_receipt(Some(receipt(true, 50)));
+    ofpay_api::checkpoint::run_once(&pool, &worker)
+        .await
+        .expect("confirm anchor");
+
+    // Break the settlement after the checkpoint committed it (a confirmed
+    // record cannot be un-confirmed by a constraint, so move the transaction).
+    sqlx_core::query::query("UPDATE transactions SET state = 'REVIEW_REQUIRED' WHERE tx_id = $1")
+        .bind(&tx_id)
+        .execute(&pool)
+        .await
+        .expect("unsettle transaction");
+
+    let audit_chain = MockChain::new(Vec::new())
+        .with_registrations(vec![vec![Registration {
+            tx_id: tx_id.clone(),
+            block_number: block_number as u64,
+            transaction_hash: Some(hash),
+        }]])
+        .with_checkpoints(vec![(epoch as u64, checkpoint_hash)]);
+
+    let report = ofpay_api::audit::audit(&pool, &audit_chain)
+        .await
+        .expect("audit");
+    assert!(
+        report.findings.iter().any(|finding| {
+            finding.kind == ofpay_api::audit::CHECKPOINT_ENTRY_UNSETTLED
+                && finding.epoch == Some(epoch)
+                && finding.tx_id.as_deref() == Some(tx_id.as_str())
+        }),
+        "missing unsettled-entry finding: {:?}",
+        report.findings
+    );
+}
+
+#[tokio::test]
+async fn checkpoints_endpoint_is_admin_only() {
+    let _guard = chain_guard().await;
+    let pool = pool().await;
+    let app = app(AppState::new(pool.clone(), test_config()));
+    let (_, _, token) = register(&app).await;
+    let (admin_user, _, admin_token) = register(&app).await;
+    grant_admin(&pool, admin_user).await;
+
+    let (status, _, body) = call(&app, "GET", "/blockchain/checkpoints", Some(&token), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "FORBIDDEN");
+
+    sqlx_core::query::query(
+        "INSERT INTO chain_checkpoints \
+         (epoch, chain_id, from_block, to_block, tx_count, root, checkpoint_hash, \
+          registrations, status) \
+         VALUES (1, 1337, 0, 42, 0, $1, $2, ARRAY[]::text[], 'anchored')",
+    )
+    .bind("a".repeat(64))
+    .bind("b".repeat(64))
+    .execute(&pool)
+    .await
+    .expect("insert checkpoint");
+
+    let (status, _, body) = call(
+        &app,
+        "GET",
+        "/blockchain/checkpoints",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let checkpoints = body["data"]["checkpoints"]
+        .as_array()
+        .expect("checkpoints array");
+    assert_eq!(checkpoints.len(), 1);
+    assert_eq!(checkpoints[0]["epoch"], 1);
+    assert_eq!(checkpoints[0]["status"], "anchored");
+}
+
+#[tokio::test]
+async fn checkpoint_worker_retries_a_failed_epoch_in_place() {
+    let _guard = chain_guard().await;
+    let pool = pool().await;
+    let _ = settle_one(&pool).await;
+
+    // A transport failure leaves the row failed without a transaction hash, so
+    // the same epoch is retried instead of skipping to a new snapshot.
+    let flaky = MockChain::new(Vec::new());
+    *flaky.anchors.lock().expect("mock anchors") =
+        vec![AnchorStep::Err("rpc down".to_owned())].into();
+    assert_eq!(
+        ofpay_api::checkpoint::run_once(&pool, &flaky)
+            .await
+            .expect("failed anchor"),
+        1
+    );
+    let row = latest_checkpoint(&pool).await;
+    assert_eq!(row.get::<String, _>("status"), "failed");
+    assert_eq!(row.get::<Option<String>, _>("anchor_tx_hash"), None);
+
+    assert_eq!(
+        ofpay_api::checkpoint::run_once(&pool, &flaky)
+            .await
+            .expect("retry"),
+        1
+    );
+    let row = latest_checkpoint(&pool).await;
+    assert_eq!(row.get::<String, _>("status"), "submitted");
+    assert_eq!(checkpoint_count(&pool).await, 1);
+}
+
+#[tokio::test]
+async fn checkpoint_worker_accepts_an_epoch_the_chain_already_has() {
+    let _guard = chain_guard().await;
+    let pool = pool().await;
+    let _ = settle_one(&pool).await;
+
+    let mock = MockChain::new(Vec::new());
+    *mock.anchors.lock().expect("mock anchors") = vec![AnchorStep::Already].into();
+    assert_eq!(
+        ofpay_api::checkpoint::run_once(&pool, &mock)
+            .await
+            .expect("already anchored"),
+        1
+    );
+    let row = latest_checkpoint(&pool).await;
+    assert_eq!(row.get::<String, _>("status"), "anchored");
+    // `checkpointAt` has no block, so the informational block stays NULL.
+    assert_eq!(row.get::<Option<i64>, _>("anchor_block_number"), None);
 }
 
 // ---------------------------------------------------------------------------
@@ -1073,6 +1440,7 @@ async fn live_besu_submits_and_settles_a_payment() {
         confirmations: 1,
         gas_limit: 100_000,
         audit_interval_secs: 300,
+        checkpoint_interval_secs: 900,
     };
     let client = BesuClient::connect(&config)
         .await
@@ -1158,7 +1526,7 @@ async fn live_besu_submits_and_settles_a_payment() {
     let ours: Vec<_> = report
         .findings
         .iter()
-        .filter(|finding| finding.tx_id == tx_id)
+        .filter(|finding| finding.tx_id.as_deref() == Some(tx_id.as_str()))
         .collect();
     assert!(
         ours.is_empty(),

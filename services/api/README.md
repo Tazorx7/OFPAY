@@ -23,6 +23,7 @@ checks come from `payment-engine`, never from this crate.
 | `GET /transactions/{tx_id}` | Participant-scoped detail; `404` when not a party |
 | `GET /blockchain/transaction/{tx_id}` | Participant-scoped outbox/chain status from stored state (never calls Besu) |
 | `GET /blockchain/audit` | App-admin DB↔chain diff against the notary's registration logs |
+| `GET /blockchain/checkpoints` | App-admin list of the newest on-chain audit checkpoints |
 | `GET /reviews`, `GET /reviews/{id}` | App-admin review list/detail with both frozen claims and votes |
 | `POST /reviews/{id}/decisions` | One immutable vote per admin; 2-of-3 resolves atomically with recusal and chain-bound refusal |
 | `GET/POST/DELETE /admins` | App-admin list/add/remove with last-admin protection and audit events |
@@ -39,8 +40,10 @@ chain worker too (§4.7): it submits held outbox rows to the notary and settles
 each payment on confirmation. It also runs the DB↔chain integrity audit every
 `OFPAY_CHAIN_AUDIT_INTERVAL_SECS` (default 300; `0` disables it) and logs every
 discrepancy; `GET /blockchain/audit` runs the same check for an app admin on
-demand. Without all three chain settings the worker stays off and the service
-logs a warning.
+demand. Every `OFPAY_CHAIN_CHECKPOINT_INTERVAL_SECS` (default 900; `0` disables
+it) it anchors the reconciled `tx_id` set on the notary as a linked checkpoint;
+`GET /blockchain/checkpoints` lists them. Without all three chain settings the
+worker stays off and the service logs a warning.
 
 ## Run
 

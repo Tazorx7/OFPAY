@@ -49,6 +49,7 @@ pub fn router(state: AppState) -> Router {
             post(blockchain::retry),
         )
         .route("/blockchain/audit", get(blockchain::audit))
+        .route("/blockchain/checkpoints", get(blockchain::checkpoints))
         .route("/reviews", get(reviews::list))
         .route("/reviews/{review_id}", get(reviews::detail))
         .route("/reviews/{review_id}/decisions", post(reviews::decide))
