@@ -30,6 +30,9 @@ pub const DEFAULT_CHAIN_GAS_LIMIT: u64 = 100_000;
 /// How often the DB↔chain integrity audit runs. `0` disables the timer; the
 /// admin endpoint still runs it on demand.
 pub const DEFAULT_CHAIN_AUDIT_INTERVAL_SECS: u64 = 300;
+/// How often the worker anchors an audit checkpoint on-chain. `0` disables
+/// anchoring; the DB↔chain audit still runs.
+pub const DEFAULT_CHAIN_CHECKPOINT_INTERVAL_SECS: u64 = 900;
 
 /// An allowance issuer key exposed by `GET /config/keys`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -83,6 +86,8 @@ pub struct ChainConfig {
     pub gas_limit: u64,
     /// Seconds between DB↔chain audits inside the worker; `0` disables them.
     pub audit_interval_secs: u64,
+    /// Seconds between on-chain audit checkpoints; `0` disables anchoring.
+    pub checkpoint_interval_secs: u64,
 }
 
 impl std::fmt::Debug for ChainConfig {
@@ -95,6 +100,7 @@ impl std::fmt::Debug for ChainConfig {
             .field("confirmations", &self.confirmations)
             .field("gas_limit", &self.gas_limit)
             .field("audit_interval_secs", &self.audit_interval_secs)
+            .field("checkpoint_interval_secs", &self.checkpoint_interval_secs)
             .finish()
     }
 }
@@ -245,6 +251,11 @@ impl Config {
             "OFPAY_CHAIN_AUDIT_INTERVAL_SECS",
             DEFAULT_CHAIN_AUDIT_INTERVAL_SECS,
         )?;
+        let chain_checkpoint_interval_secs = number(
+            lookup("OFPAY_CHAIN_CHECKPOINT_INTERVAL_SECS"),
+            "OFPAY_CHAIN_CHECKPOINT_INTERVAL_SECS",
+            DEFAULT_CHAIN_CHECKPOINT_INTERVAL_SECS,
+        )?;
         let chain = parse_chain_config(
             lookup("BESU_RPC_URL"),
             lookup("OFPAY_NOTARY_ADDRESS"),
@@ -252,6 +263,7 @@ impl Config {
             chain_confirmations,
             chain_gas_limit,
             chain_audit_interval_secs,
+            chain_checkpoint_interval_secs,
         )?;
 
         let issuer_seed = parse_issuer_seed(lookup("OFPAY_ISSUER_SEED").as_deref())?;
@@ -349,6 +361,7 @@ pub fn parse_issuer_keys(raw: Option<&str>) -> Result<Vec<IssuerKey>, ConfigErro
 
 /// Parses the three chain settings. They are all-or-nothing: a half-configured
 /// worker is a startup error rather than a silently disabled notary.
+#[allow(clippy::too_many_arguments)]
 fn parse_chain_config(
     rpc_url: Option<String>,
     notary: Option<String>,
@@ -356,6 +369,7 @@ fn parse_chain_config(
     confirmations: u64,
     gas_limit: u64,
     audit_interval_secs: u64,
+    checkpoint_interval_secs: u64,
 ) -> Result<Option<ChainConfig>, ConfigError> {
     let present = [
         rpc_url.as_deref().map(str::trim).filter(|v| !v.is_empty()),
@@ -399,6 +413,7 @@ fn parse_chain_config(
         confirmations,
         gas_limit,
         audit_interval_secs,
+        checkpoint_interval_secs,
     }))
 }
 

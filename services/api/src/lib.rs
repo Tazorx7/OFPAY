@@ -8,6 +8,7 @@ pub mod admin;
 pub mod audit;
 pub mod auth;
 pub mod chain;
+pub mod checkpoint;
 pub mod config;
 pub mod db;
 pub mod envelope;
