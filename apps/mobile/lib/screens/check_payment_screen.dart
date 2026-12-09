@@ -37,8 +37,8 @@ class _CheckPaymentScreenState extends State<CheckPaymentScreen> {
 
   Future<void> _loadVerification() async {
     try {
-      final valid =
-          await widget.walletState.verifyIncomingPayment(widget.payload);
+      final valid = await widget.walletState
+          .verifyIncomingPayment(widget.payload.encode());
       if (mounted) {
         setState(() {
           _isValid = valid;
@@ -57,7 +57,8 @@ class _CheckPaymentScreenState extends State<CheckPaymentScreen> {
 
   void _handleAccept() {
     if (_isValid == true) {
-      widget.walletState.acceptIncomingPayment(widget.payload);
+      widget.walletState.acceptIncomingPayment(
+          widget.payload.encode(), widget.payload);
       widget.onAccepted();
     }
   }

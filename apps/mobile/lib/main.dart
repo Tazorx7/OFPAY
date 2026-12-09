@@ -4,6 +4,7 @@ import 'package:http/http.dart' as http;
 import 'core/api_client.dart';
 import 'core/currency.dart';
 import 'core/theme.dart';
+import 'engine/pay_engine.dart';
 import 'models/qr_payload.dart';
 import 'screens/activity_screen.dart';
 import 'screens/check_payment_screen.dart';
@@ -17,8 +18,11 @@ import 'screens/sign_in_screen.dart';
 import 'screens/wallet_screen.dart';
 import 'services/auth_service.dart';
 import 'services/device_service.dart';
+import 'services/device_signer.dart';
+import 'services/database.dart';
 import 'services/wallet_service.dart';
 import 'state/wallet_state.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 void main() {
   runApp(const OfpayApp());
@@ -36,6 +40,9 @@ class _OfpayAppState extends State<OfpayApp> {
   late final AuthService _authService;
   late final WalletService _walletService;
   late final DeviceService _deviceService;
+  DeviceSigner? _deviceSigner;
+  PayEngine? _engine;
+  OfpayDatabase? _database;
   late final WalletState _walletState;
 
   bool _initializing = true;
@@ -55,10 +62,29 @@ class _OfpayAppState extends State<OfpayApp> {
     );
     _walletService = WalletService(client: _apiClient);
     _deviceService = DeviceService(client: _apiClient);
+
+    // Engine and database are optional in test/dev environments
+    PayEngine? engine;
+    OfpayDatabase? database;
+    try {
+      engine = PayEngine.open();
+      database = await OfpayDatabase.open();
+    } catch (_) {
+      // Engine/native lib not available (e.g. in tests) — continue without it
+    }
+
+    _deviceSigner = engine != null
+        ? DeviceSigner(storage: const FlutterSecureStorage(), engine: engine)
+        : null;
+    _engine = engine;
+    _database = database;
     _walletState = WalletState(
       authService: _authService,
       walletService: _walletService,
       deviceService: _deviceService,
+      deviceSigner: _deviceSigner,
+      engine: _engine,
+      database: _database,
     );
 
     try {
@@ -78,6 +104,7 @@ class _OfpayAppState extends State<OfpayApp> {
   @override
   void dispose() {
     _walletState.dispose();
+    _database?.close();
     super.dispose();
   }
 

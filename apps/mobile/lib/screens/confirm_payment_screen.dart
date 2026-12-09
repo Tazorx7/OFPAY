@@ -52,7 +52,7 @@ class _ConfirmPaymentScreenState extends State<ConfirmPaymentScreen> {
     if (!mounted) return;
 
     // Normal success flow
-    final payload = widget.walletState.createPaymentPayload(
+    final payload = await widget.walletState.createPaymentPayload(
       recipientWallet: widget.recipient.walletId,
       recipientName: widget.recipient.recipientName,
       amount: widget.amount,
