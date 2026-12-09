@@ -17,6 +17,11 @@ pub const ALLOWANCE_DOMAIN: &str = "ofpay/allowance/v1";
 pub const PAYMENT_DOMAIN: &str = "ofpay/payment/v1";
 pub const WALLET_ID_DOMAIN: &str = "ofpay/wallet-id/v1";
 pub const CHALLENGE_DOMAIN: &str = "ofpay/challenge/v1";
+/// Domain for the periodic on-chain audit checkpoint (`docs/architecture.md` §4.7).
+pub const CHECKPOINT_DOMAIN: &str = "ofpay/checkpoint/v1";
+/// Schema version written in every [`Checkpoint`]. Bumping it changes every
+/// checkpoint hash, so an old anchor can never be reinterpreted.
+pub const CHECKPOINT_VERSION: u16 = 1;
 pub const CURRENCY: &str = "GHS";
 pub const QR_HEADER: &[u8] = b"OFPAY1";
 pub const QR_TARGET_BYTES: usize = 600;
@@ -117,6 +122,32 @@ pub struct Challenge {
     pub challenge: Vec<u8>,
 }
 
+/// A snapshot of the reconciled transaction set, anchored on the notary.
+///
+/// `root` commits to the exact set of `tx_id`s (see [`checkpoint_root`]) and
+/// `previous` links the snapshot to the one before it, so the on-chain anchors
+/// form a hash chain. `from_block`/`to_block` describe the block window the
+/// snapshot was taken over; `tx_count` is the number of committed ids.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Checkpoint {
+    #[serde(rename = "v")]
+    pub schema_version: u16,
+    #[serde(rename = "ch")]
+    pub chain_id: u64,
+    #[serde(rename = "e")]
+    pub epoch: u64,
+    #[serde(rename = "fb")]
+    pub from_block: u64,
+    #[serde(rename = "tb")]
+    pub to_block: u64,
+    #[serde(rename = "n")]
+    pub tx_count: u64,
+    #[serde(rename = "r")]
+    pub root: String,
+    #[serde(rename = "p")]
+    pub previous: Option<String>,
+}
+
 /// Reasons the engine can emit. Axum maps these to the API error codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineError {
@@ -177,6 +208,7 @@ impl_signable!(Allowance, ALLOWANCE_DOMAIN);
 impl_signable!(Payment, PAYMENT_DOMAIN);
 impl_signable!(WalletIdQr, WALLET_ID_DOMAIN);
 impl_signable!(Challenge, CHALLENGE_DOMAIN);
+impl_signable!(Checkpoint, CHECKPOINT_DOMAIN);
 
 /// Sorts CBOR map keys by their canonical encoding (RFC 8949 §4.2.3).
 fn canonicalize(value: &mut Value) {
@@ -222,6 +254,53 @@ pub fn tx_id(payment: &Payment) -> Result<String, EngineError> {
 /// Hash of the signed allowance, bound into every payment for offline verification.
 pub fn allowance_hash(allowance: &Allowance) -> Result<[u8; 32], EngineError> {
     Ok(sha256(&signing_bytes(allowance)?))
+}
+
+fn hex_32(value: &str) -> Result<[u8; 32], EngineError> {
+    if value.len() != 64 {
+        return Err(EngineError::PayloadMalformed);
+    }
+    let bytes = hex::decode(value).map_err(|_| EngineError::PayloadMalformed)?;
+    bytes.try_into().map_err(|_| EngineError::PayloadMalformed)
+}
+
+/// Deterministic root over a set of transaction ids, independent of input order.
+///
+/// This is the value the notary anchor commits to. Each id becomes a
+/// domain-separated leaf; the root hashes the leaf count and the sorted leaves.
+/// Duplicate ids are rejected so a caller cannot silently inflate the set.
+pub fn checkpoint_root(tx_ids: &[String]) -> Result<String, EngineError> {
+    let mut ids = Vec::with_capacity(tx_ids.len());
+    for tx_id in tx_ids {
+        ids.push(hex_32(tx_id)?);
+    }
+    ids.sort_unstable();
+    if ids.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(EngineError::PayloadMalformed);
+    }
+
+    let mut bytes = Vec::with_capacity(CHECKPOINT_DOMAIN.len() + 5 + 8 + ids.len() * 32);
+    bytes.extend_from_slice(CHECKPOINT_DOMAIN.as_bytes());
+    bytes.extend_from_slice(b"/root");
+    bytes.extend_from_slice(&(ids.len() as u64).to_be_bytes());
+    for id in &ids {
+        let mut leaf = Vec::with_capacity(CHECKPOINT_DOMAIN.len() + 5 + 32);
+        leaf.extend_from_slice(CHECKPOINT_DOMAIN.as_bytes());
+        leaf.extend_from_slice(b"/leaf");
+        leaf.extend_from_slice(id);
+        bytes.extend_from_slice(&sha256(&leaf));
+    }
+    Ok(hex::encode(sha256(&bytes)))
+}
+
+/// Hash of a [`Checkpoint`]: SHA-256 of its domain-prefixed canonical CBOR.
+/// This is the value written to `anchorCheckpoint`.
+pub fn checkpoint_hash(checkpoint: &Checkpoint) -> Result<String, EngineError> {
+    hex_32(&checkpoint.root)?;
+    if let Some(previous) = &checkpoint.previous {
+        hex_32(previous)?;
+    }
+    Ok(hex::encode(sha256(&signing_bytes(checkpoint)?)))
 }
 
 /// Compact 8-byte key id derived from the Ed25519 public key (P1-3).
