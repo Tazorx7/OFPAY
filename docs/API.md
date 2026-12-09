@@ -1,6 +1,6 @@
 # OFPAY API contract
 
-**Status:** agreed P0 and P1 decisions (see `PRD.md` §§20–21). This document replaces the tentative proposals in PRD §11 where they differ. The engine and its C ABI are implemented (`crates/payment-engine`, `crates/payment-engine-ffi`, see [`FFI.md`](FFI.md)); the Axum service implements authentication, wallet read, issuer-key discovery, device enrolment/rotation/revocation, allowance issuance/discovery, transaction sync/verify/read, chain status and settlement, reconciliation history, admin chain retry, reviews and app-admin management (§3, §6).
+**Status:** agreed P0 and P1 decisions (see `PRD.md` §§20–21). This document replaces the tentative proposals in PRD §11 where they differ. The engine and its C ABI are implemented (`crates/payment-engine`, `crates/payment-engine-ffi`, see [`FFI.md`](FFI.md)); the Axum service implements authentication, wallet read, issuer-key discovery, device enrolment/rotation/revocation, allowance issuance/discovery, transaction sync/verify/read, chain status and settlement, reconciliation history, admin chain retry, the DB↔chain audit, periodic on-chain checkpoints, reviews and app-admin management (§3, §6).
 
 ## 1. Conventions
 
