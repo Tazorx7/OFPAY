@@ -7,7 +7,11 @@ payloads, scans them, verifies payments locally and queues them for sync.
 
 UI screens are in place (`lib/`), but the app still renders **mock QR payloads**
 (`payment_ready_screen.dart`, `receive_screen.dart`, `confirm_screen.dart`) and does
-not yet call the engine. Remaining frontend work:
+not yet call the engine. The full work package — blocking ABI gaps, FFI binding
+code, work packages, API shapes and acceptance criteria — is
+[`docs/MOBILE_INTEGRATION.md`](../../docs/MOBILE_INTEGRATION.md).
+
+Remaining frontend work:
 
 1. Bind `crates/payment-engine-ffi` with `dart:ffi` (the ABI is in
    [`docs/FFI.md`](../../docs/FFI.md)); free every returned string with
@@ -19,7 +23,9 @@ not yet call the engine. Remaining frontend work:
 4. Persist pending items and the device counter in SQLite.
 
 The engine owns all canonical CBOR, domain separation and hashing — do not reimplement
-them in Dart.
+them in Dart. Two ABI additions are required before enrolment/rotation and Stage 2
+can be completed; they are listed in
+[`docs/MOBILE_INTEGRATION.md`](../../docs/MOBILE_INTEGRATION.md) §2.
 
 ## Layout
 
