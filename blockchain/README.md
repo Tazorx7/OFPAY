@@ -193,6 +193,12 @@ printf '%s\n' "$BACKEND_SIGNER_ADDRESS"
 The chain ID must be `1337`, and the final two backend-signer addresses must
 match exactly.
 
+The private key is needed by the Foundry deploy script and is acceptable in a
+local devnet `.env`. A deployment keeps it in Vault instead: the API reads it
+from `OFPAY_VAULT_*` (see the *Signer key* section of
+[`services/api/README.md`](../services/api/README.md#signer-key)) and only
+`BACKEND_SIGNER_ADDRESS` is public.
+
 ### Compile, test, and deploy
 
 ```bash
@@ -257,7 +263,51 @@ With those values in `.env` the Axum service starts the chain worker
 outbox rows with `registerTransaction(bytes32)`, polls receipts every 5 s, and
 settles a payment once its receipt is mined — one inclusion block is enough under
 QBFT finality. `OFPAY_CHAIN_CONFIRMATIONS` (default 1) and
-`OFPAY_CHAIN_GAS_LIMIT` (default 100,000) tune the worker. If any of
-`BESU_RPC_URL`, `OFPAY_NOTARY_ADDRESS` or `BACKEND_SIGNER_PRIVATE_KEY` is missing
-the worker is disabled and the API logs a warning; a partial set is a startup
-error. The worker requires no `forge`/`cast` at runtime.
+`OFPAY_CHAIN_GAS_LIMIT` (default 100,000) tune the worker. Without
+`BESU_RPC_URL`, `OFPAY_NOTARY_ADDRESS` and a signer source the worker is
+disabled and the API logs a warning; a partial set is a startup error. The signer
+is either `BACKEND_SIGNER_PRIVATE_KEY` (as above, local development) or Vault —
+deployments set `OFPAY_VAULT_ADDR` and a credential instead, so the key never
+enters the API environment; see the *Signer key* section of
+[`services/api/README.md`](../services/api/README.md#signer-key). The worker
+requires no `forge`/`cast` at runtime.
+
+### Integrity audit
+
+The chain only helps if something checks it. The API diffs the database against
+the notary every `OFPAY_CHAIN_AUDIT_INTERVAL_SECS` (default `300`; `0` disables
+the timer) and on demand with `GET /blockchain/audit` (app admin). It reads the
+notary's `TransactionRegistered` logs with `eth_getLogs` and flags a confirmed
+record with no registration (or a block/hash mismatch), a reconciled row without
+a confirmed record, and a registration the backend does not know or has parked
+on a terminal state. An in-flight `BLOCKCHAIN_SUBMISSION` registration is
+expected and not flagged. A pruned node returns only its retained log window, so
+point the audit at a node that keeps the full history.
+
+### Checkpoint anchors
+
+Every `OFPAY_CHAIN_CHECKPOINT_INTERVAL_SECS` (default `900`; `0` disables
+anchoring) the worker commits the reconciled `tx_id` set to a root and calls
+`anchorCheckpoint(epoch, checkpointHash)` when the root changed. Epochs are
+strictly increasing and each is written once, the hashes link through
+`previous_hash`, and a submitted anchor is confirmed through its receipt and
+`checkpointAt`. The audit re-derives each root/hash, reads `checkpointAt` and
+requires every committed `tx_id` to remain confirmed, so a rewritten database no
+longer matches the anchor. `GET /blockchain/checkpoints` (app admin) lists the
+rows.
+
+### Automated live smoke test
+
+The API carries an ignored integration test that drives the real `BesuClient`
+(not the mock) against this network: it seeds a due payment, submits
+`registerTransaction(bytes32)`, polls the receipt and asserts the reserve moves
+to the recipient, `isRegistered(tx_id)` is true, and the DB↔chain audit re-reads
+the notary's logs clean for that transaction. With the network up, the notary
+deployed, and a fresh database:
+
+```bash
+# From the repository root, with BESU_RPC_URL, OFPAY_NOTARY_ADDRESS and
+# BACKEND_SIGNER_PRIVATE_KEY exported (see .env above):
+DATABASE_URL=postgres://ofpay:ofpay@127.0.0.1:5432/ofpay_test \
+  cargo test -p ofpay-api --test chain_flow -- --ignored live_
+```

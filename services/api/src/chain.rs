@@ -33,7 +33,8 @@ use sqlx_core::row::Row;
 use sqlx_postgres::{PgConnection, PgPool};
 use uuid::Uuid;
 
-use crate::config::ChainConfig;
+use crate::config::{ChainConfig, SignerKeySource};
+use crate::vault;
 
 /// How often the worker looks for due outbox rows.
 pub const WORKER_INTERVAL: Duration = Duration::from_secs(5);
@@ -59,12 +60,37 @@ pub enum SubmitOutcome {
     AlreadyRegistered,
 }
 
+/// What the notary returned for one checkpoint anchor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnchorOutcome {
+    /// The node accepted `anchorCheckpoint` and returned its hash.
+    Submitted { hash: String },
+    /// The epoch is already anchored on-chain with the same hash (a retry
+    /// after a crash between submission and the database update).
+    AlreadyAnchored,
+}
+
 /// A mined receipt, reduced to the fields the worker needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Receipt {
     pub success: bool,
     pub block_number: u64,
     pub transaction_hash: String,
+}
+
+/// One `TransactionRegistered` log the notary emitted.
+///
+/// The audit ([`crate::audit`]) compares these against the durable
+/// `blockchain_records`/`transactions` rows; the worker itself never needs the
+/// full log set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Registration {
+    /// Lower-case hex of the indexed `bytes32 txId` topic.
+    pub tx_id: String,
+    /// Block that included the registration.
+    pub block_number: u64,
+    /// Hash of the Ethereum transaction that emitted it, when the node reports it.
+    pub transaction_hash: Option<String>,
 }
 
 /// Minimal chain interface. The worker is generic over it so the state machine
@@ -76,6 +102,21 @@ pub trait ChainClient {
     async fn receipt(&self, hash: &str) -> Result<Option<Receipt>, ChainError>;
     async fn head(&self) -> Result<u64, ChainError>;
     async fn is_registered(&self, tx_id: &str) -> Result<bool, ChainError>;
+    /// Every registration the node still holds logs for. Read-only; used by the
+    /// DB↔chain audit, never on the submission path.
+    async fn registrations(&self) -> Result<Vec<Registration>, ChainError>;
+    /// Anchors a checkpoint hash for `epoch` on the notary.
+    async fn anchor_checkpoint(
+        &self,
+        epoch: u64,
+        checkpoint_hash: &str,
+    ) -> Result<AnchorOutcome, ChainError>;
+    /// Returns the anchored checkpoint hash for `epoch`, or `None` if the epoch
+    /// has no anchor. Read-only; used by the audit.
+    async fn checkpoint_at(&self, epoch: u64) -> Result<Option<String>, ChainError>;
+    /// Highest epoch anchored on the notary; `0` when none. The checkpoint
+    /// worker uses it to pick an epoch the chain has never seen.
+    async fn last_anchored_epoch(&self) -> Result<u64, ChainError>;
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -760,13 +801,65 @@ async fn append_event(
     Ok(())
 }
 
-/// Background loop started by the service binary. If the endpoint is not
-/// reachable yet the worker retries the connection without stopping the API.
+/// Loads the backend signer key from its configured source.
+///
+/// `BACKEND_SIGNER_PRIVATE_KEY` is the local-development path; deployments read
+/// the key from Vault (see [`crate::vault`]). When `BACKEND_SIGNER_ADDRESS` is
+/// set, the derived address must match it so a wrong secret path or a rotated
+/// key cannot silently submit from an account the notary rejects.
+pub async fn resolve_signer(config: &ChainConfig) -> Result<SigningKey, ChainError> {
+    let (key, source) = match &config.signer {
+        SignerKeySource::Inline(key) => (key.clone(), "BACKEND_SIGNER_PRIVATE_KEY"),
+        SignerKeySource::Vault(vault_config) => {
+            let key = vault::load_signer(vault_config).await.map_err(|error| {
+                if error.is_terminal() {
+                    ChainError::Config(error.to_string())
+                } else {
+                    ChainError::Transport(error.to_string())
+                }
+            })?;
+            (key, "vault")
+        }
+    };
+
+    let signer = SigningKey::from_slice(key.as_ref())
+        .map_err(|error| ChainError::Signing(error.to_string()))?;
+    let address = address_of(&signer);
+    if let Some(expected) = config.expected_signer {
+        if expected != address {
+            return Err(ChainError::Config(format!(
+                "BACKEND_SIGNER_ADDRESS 0x{} does not match the key loaded from {source} \
+                 (0x{})",
+                hex::encode(expected),
+                hex::encode(address),
+            )));
+        }
+    }
+    tracing::info!(
+        signer = %format!("0x{}", hex::encode(address)),
+        source,
+        "backend signer ready"
+    );
+    Ok(signer)
+}
+
+/// Background loop started by the service binary. A transient RPC failure is
+/// retried; an invalid configuration (unreadable Vault path, rejected token,
+/// signer-address mismatch) is permanent, so the worker stops with an error
+/// instead of looping forever.
 pub async fn run(pool: PgPool, config: ChainConfig) {
     let confirmations = config.confirmations;
+    let audit_period =
+        (config.audit_interval_secs > 0).then(|| Duration::from_secs(config.audit_interval_secs));
+    let checkpoint_period = (config.checkpoint_interval_secs > 0)
+        .then(|| Duration::from_secs(config.checkpoint_interval_secs));
     let client = loop {
         match BesuClient::connect(&config).await {
             Ok(client) => break client,
+            Err(error @ (ChainError::Config(_) | ChainError::Signing(_))) => {
+                tracing::error!(%error, "chain worker stopped: fix the configuration and restart");
+                return;
+            }
             Err(error) => {
                 tracing::warn!(%error, "chain worker cannot connect; retrying");
                 tokio::time::sleep(CONNECT_RETRY).await;
@@ -776,6 +869,10 @@ pub async fn run(pool: PgPool, config: ChainConfig) {
 
     let mut ticker = tokio::time::interval(WORKER_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut next_audit = audit_period.map(|period| tokio::time::Instant::now() + period);
+    // Anchor the first checkpoint as soon as the worker starts; later passes
+    // run on the configured period (or never when it is `0`).
+    let mut next_checkpoint = checkpoint_period.map(|_| tokio::time::Instant::now());
     loop {
         ticker.tick().await;
         match run_once(&pool, &client, confirmations, WORKER_BATCH_LIMIT).await {
@@ -783,11 +880,58 @@ pub async fn run(pool: PgPool, config: ChainConfig) {
             Ok(processed) => tracing::info!(processed, "processed chain outbox rows"),
             Err(error) => tracing::error!(%error, "chain worker tick failed"),
         }
+
+        if next_audit.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+            match crate::audit::audit(&pool, &client).await {
+                Ok(report) if report.ok => tracing::debug!(
+                    checked_at_block = report.checked_at_block,
+                    reconciled = report.reconciled,
+                    chain_registrations = report.chain_registrations,
+                    "chain audit found no discrepancies"
+                ),
+                Ok(report) => {
+                    tracing::warn!(
+                        findings = report.findings.len(),
+                        checked_at_block = report.checked_at_block,
+                        "chain audit found discrepancies between the database and the notary"
+                    );
+                    for finding in &report.findings {
+                        tracing::warn!(
+                            kind = finding.kind,
+                            tx_id = ?finding.tx_id,
+                            epoch = ?finding.epoch,
+                            state = ?finding.state,
+                            chain_status = ?finding.chain_status,
+                            "chain audit finding"
+                        );
+                    }
+                }
+                Err(error) => tracing::warn!(%error, "chain audit failed"),
+            }
+            next_audit = audit_period.map(|period| tokio::time::Instant::now() + period);
+        }
+
+        if next_checkpoint.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+            match crate::checkpoint::run_once(&pool, &client).await {
+                Ok(0) => {}
+                Ok(count) => tracing::info!(count, "anchored audit checkpoint on-chain"),
+                Err(ChainError::Config(message)) | Err(ChainError::Signing(message)) => {
+                    tracing::error!(
+                        %message,
+                        "checkpoint worker stopped: fix the configuration and restart"
+                    );
+                    return;
+                }
+                Err(error) => tracing::warn!(%error, "checkpoint anchor failed"),
+            }
+            next_checkpoint = checkpoint_period.map(|period| tokio::time::Instant::now() + period);
+        }
     }
 }
 
 /// JSON-RPC client for Besu. It sends legacy EIP-155 transactions from the
-/// `BACKEND_SIGNER_PRIVATE_KEY` account to `registerTransaction(bytes32)`.
+/// configured backend signer account (inline key for development, Vault KV for
+/// deployments) to `registerTransaction(bytes32)`.
 pub struct BesuClient {
     uri: Uri,
     http: Client<HttpConnector, Full<Bytes>>,
@@ -811,8 +955,7 @@ impl BesuClient {
             ));
         }
 
-        let signer = SigningKey::from_slice(config.signer_key.as_ref())
-            .map_err(|error| ChainError::Signing(error.to_string()))?;
+        let signer = resolve_signer(config).await?;
         let address = address_of(&signer);
         let http = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
 
@@ -902,6 +1045,103 @@ impl BesuClient {
         quantity(&value, "eth_gasPrice")
     }
 
+    /// Signs and sends one legacy call from the backend signer. The cached
+    /// nonce is shared by registrations and checkpoint anchors, so two calls
+    /// from the same worker can never reuse a nonce.
+    async fn send_call(&self, data: &[u8]) -> Result<String, ChainError> {
+        let mut nonce_guard = self.nonce.lock().await;
+        let nonce = match *nonce_guard {
+            Some(nonce) => nonce,
+            None => self.transaction_count().await?,
+        };
+        let gas_price = self.gas_price().await?;
+
+        let signed = sign_legacy(
+            &self.signer,
+            LegacyTx {
+                nonce,
+                gas_price,
+                gas_limit: self.gas_limit,
+                to: self.notary,
+                value: 0,
+                data,
+                chain_id: self.chain_id,
+            },
+        )?;
+        let local_hash = format!("0x{}", hex::encode(keccak(&signed)));
+        let raw = format!("0x{}", hex::encode(&signed));
+
+        match self.rpc("eth_sendRawTransaction", json!([raw])).await {
+            Ok(value) => {
+                *nonce_guard = Some(nonce.saturating_add(1));
+                Ok(value.as_str().map(str::to_owned).unwrap_or(local_hash))
+            }
+            Err(ChainError::Rpc { message, .. }) if message.contains("already known") => {
+                *nonce_guard = Some(nonce.saturating_add(1));
+                Ok(local_hash)
+            }
+            Err(error) => {
+                *nonce_guard = None;
+                Err(error)
+            }
+        }
+    }
+
+    /// `eth_call` against the notary with `latest` as the block tag. Returns the
+    /// raw hex result (usually a single 32-byte word).
+    async fn call_view(&self, data: Vec<u8>) -> Result<String, ChainError> {
+        let value = self
+            .rpc(
+                "eth_call",
+                json!([
+                    {
+                        "to": format!("0x{}", hex::encode(self.notary)),
+                        "data": format!("0x{}", hex::encode(data)),
+                    },
+                    "latest"
+                ]),
+            )
+            .await?;
+        value
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| ChainError::Transport("eth_call returned no data".to_owned()))
+    }
+
+    async fn checkpoint_at_inner(&self, epoch: u64) -> Result<Option<String>, ChainError> {
+        let mut data = selector(b"checkpointAt(uint64)").to_vec();
+        data.extend_from_slice(&abi_uint(epoch as u128));
+
+        let raw = self.call_view(data).await?;
+        let raw = raw.strip_prefix("0x").unwrap_or(&raw);
+        if raw.is_empty() || raw.bytes().all(|byte| byte == b'0') {
+            return Ok(None);
+        }
+        if raw.len() != 64 || !raw.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(ChainError::Transport(
+                "checkpointAt returned a non-bytes32 value".to_owned(),
+            ));
+        }
+        Ok(Some(raw.to_ascii_lowercase()))
+    }
+
+    async fn last_anchored_epoch_inner(&self) -> Result<u64, ChainError> {
+        let raw = self
+            .call_view(selector(b"lastAnchoredEpoch()").to_vec())
+            .await?;
+        let raw = raw.strip_prefix("0x").unwrap_or(&raw);
+        if raw.len() != 64 || !raw.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(ChainError::Transport(
+                "lastAnchoredEpoch returned a non-uint64 value".to_owned(),
+            ));
+        }
+        let word = hex::decode(raw)
+            .map_err(|_| ChainError::Transport("lastAnchoredEpoch is not hex".to_owned()))?;
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&word[24..32]);
+        Ok(u64::from_be_bytes(bytes))
+    }
+
     async fn is_registered_inner(&self, tx_id: &str) -> Result<bool, ChainError> {
         let tx_bytes = tx_id_bytes(tx_id)?;
         let mut data = selector(b"isRegistered(bytes32)").to_vec();
@@ -925,6 +1165,70 @@ impl BesuClient {
         let raw = raw.strip_prefix("0x").unwrap_or(raw);
         Ok(u128::from_str_radix(raw, 16).unwrap_or(0) != 0)
     }
+
+    /// Reads every retained `TransactionRegistered` log for the notary.
+    ///
+    /// The notary emits one event per registration and stores no payload, so
+    /// the indexed `txId` topic is the whole record. A node that prunes logs
+    /// only returns the retained window; point the audit at a full node for a
+    /// complete history.
+    async fn registrations_inner(&self) -> Result<Vec<Registration>, ChainError> {
+        let value = self
+            .rpc(
+                "eth_getLogs",
+                json!([{
+                    "address": format!("0x{}", hex::encode(self.notary)),
+                    "fromBlock": "0x0",
+                    "toBlock": "latest",
+                    "topics": [transaction_registered_topic()],
+                }]),
+            )
+            .await?;
+        let logs = value
+            .as_array()
+            .ok_or_else(|| ChainError::Transport("eth_getLogs returned no array".to_owned()))?;
+
+        let mut registrations = Vec::with_capacity(logs.len());
+        for log in logs {
+            let raw_tx_id = log
+                .get("topics")
+                .and_then(Value::as_array)
+                .and_then(|topics| topics.get(1))
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ChainError::Transport("registration log has no txId topic".to_owned())
+                })?;
+            let tx_id = raw_tx_id
+                .strip_prefix("0x")
+                .unwrap_or(raw_tx_id)
+                .to_ascii_lowercase();
+            if tx_id.len() != 64 || !tx_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(ChainError::Transport(format!(
+                    "registration log txId `{raw_tx_id}` is not 32-byte hex"
+                )));
+            }
+
+            let block_number = quantity(
+                log.get("blockNumber")
+                    .ok_or_else(|| ChainError::Transport("log has no block number".to_owned()))?,
+                "log.blockNumber",
+            )?;
+            let block_number = u64::try_from(block_number).map_err(|_| {
+                ChainError::Transport("log block number does not fit u64".to_owned())
+            })?;
+            let transaction_hash = log
+                .get("transactionHash")
+                .and_then(Value::as_str)
+                .map(|hash| hash.to_ascii_lowercase());
+
+            registrations.push(Registration {
+                tx_id,
+                block_number,
+                transaction_hash,
+            });
+        }
+        Ok(registrations)
+    }
 }
 
 impl ChainClient for BesuClient {
@@ -937,39 +1241,12 @@ impl ChainClient for BesuClient {
         let mut data = selector(b"registerTransaction(bytes32)").to_vec();
         data.extend_from_slice(&tx_bytes);
 
-        let mut nonce_guard = self.nonce.lock().await;
-        let nonce = match *nonce_guard {
-            Some(nonce) => nonce,
-            None => self.transaction_count().await?,
-        };
-        let gas_price = self.gas_price().await?;
-
-        let signed = sign_legacy(
-            &self.signer,
-            LegacyTx {
-                nonce,
-                gas_price,
-                gas_limit: self.gas_limit,
-                to: self.notary,
-                value: 0,
-                data: &data,
-                chain_id: self.chain_id,
-            },
-        )?;
-        let local_hash = format!("0x{}", hex::encode(keccak(&signed)));
-        let raw = format!("0x{}", hex::encode(&signed));
-
-        match self.rpc("eth_sendRawTransaction", json!([raw])).await {
-            Ok(value) => {
-                *nonce_guard = Some(nonce.saturating_add(1));
-                let hash = value.as_str().map(str::to_owned).unwrap_or(local_hash);
-                Ok(SubmitOutcome::Submitted { hash })
-            }
+        match self.send_call(&data).await {
+            Ok(hash) => Ok(SubmitOutcome::Submitted { hash }),
             Err(ChainError::Rpc { message, .. })
                 if message.contains("AlreadyRegistered")
                     || message.contains("already registered") =>
             {
-                *nonce_guard = None;
                 if self.is_registered_inner(tx_id).await? {
                     Ok(SubmitOutcome::AlreadyRegistered)
                 } else {
@@ -980,15 +1257,54 @@ impl ChainClient for BesuClient {
                     })
                 }
             }
-            Err(ChainError::Rpc { message, .. }) if message.contains("already known") => {
-                *nonce_guard = Some(nonce.saturating_add(1));
-                Ok(SubmitOutcome::Submitted { hash: local_hash })
-            }
-            Err(error) => {
-                *nonce_guard = None;
-                Err(error)
-            }
+            Err(error) => Err(error),
         }
+    }
+
+    async fn anchor_checkpoint(
+        &self,
+        epoch: u64,
+        checkpoint_hash: &str,
+    ) -> Result<AnchorOutcome, ChainError> {
+        let hash = checkpoint_hash_bytes(checkpoint_hash)?;
+        let mut data = selector(b"anchorCheckpoint(uint64,bytes32)").to_vec();
+        data.extend_from_slice(&abi_uint(epoch as u128));
+        data.extend_from_slice(&hash);
+
+        match self.send_call(&data).await {
+            Ok(tx_hash) => Ok(AnchorOutcome::Submitted { hash: tx_hash }),
+            Err(ChainError::Rpc { message, .. })
+                if message.contains("CheckpointAlreadyAnchored")
+                    || message.contains("already anchored") =>
+            {
+                match self.checkpoint_at_inner(epoch).await? {
+                    Some(on_chain) if on_chain.eq_ignore_ascii_case(checkpoint_hash) => {
+                        Ok(AnchorOutcome::AlreadyAnchored)
+                    }
+                    Some(on_chain) => Err(ChainError::Rpc {
+                        method: "eth_sendRawTransaction".to_owned(),
+                        code: 0,
+                        message: format!(
+                            "epoch {epoch} is anchored to {on_chain}, not the expected checkpoint"
+                        ),
+                    }),
+                    None => Err(ChainError::Rpc {
+                        method: "eth_sendRawTransaction".to_owned(),
+                        code: 0,
+                        message: format!("epoch {epoch} is not anchored despite the revert"),
+                    }),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn checkpoint_at(&self, epoch: u64) -> Result<Option<String>, ChainError> {
+        self.checkpoint_at_inner(epoch).await
+    }
+
+    async fn last_anchored_epoch(&self) -> Result<u64, ChainError> {
+        self.last_anchored_epoch_inner().await
     }
 
     async fn receipt(&self, hash: &str) -> Result<Option<Receipt>, ChainError> {
@@ -1034,6 +1350,18 @@ impl ChainClient for BesuClient {
     async fn is_registered(&self, tx_id: &str) -> Result<bool, ChainError> {
         self.is_registered_inner(tx_id).await
     }
+
+    async fn registrations(&self) -> Result<Vec<Registration>, ChainError> {
+        self.registrations_inner().await
+    }
+}
+
+/// Keccak topic of `TransactionRegistered(bytes32 indexed,address indexed,uint256)`.
+fn transaction_registered_topic() -> String {
+    format!(
+        "0x{}",
+        hex::encode(keccak(b"TransactionRegistered(bytes32,address,uint256)"))
+    )
 }
 
 fn tx_id_bytes(tx_id: &str) -> Result<[u8; 32], ChainError> {
@@ -1046,6 +1374,29 @@ fn tx_id_bytes(tx_id: &str) -> Result<[u8; 32], ChainError> {
     hex::decode_to_slice(tx_id, &mut bytes)
         .map_err(|_| ChainError::Config(format!("tx_id `{tx_id}` is not hex")))?;
     Ok(bytes)
+}
+
+fn checkpoint_hash_bytes(checkpoint_hash: &str) -> Result<[u8; 32], ChainError> {
+    let raw = checkpoint_hash
+        .strip_prefix("0x")
+        .unwrap_or(checkpoint_hash);
+    if raw.len() != 64 || !raw.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(ChainError::Config(format!(
+            "checkpoint hash `{checkpoint_hash}` is not 32-byte hex"
+        )));
+    }
+    let mut bytes = [0u8; 32];
+    hex::decode_to_slice(raw, &mut bytes).map_err(|_| {
+        ChainError::Config(format!("checkpoint hash `{checkpoint_hash}` is not hex"))
+    })?;
+    Ok(bytes)
+}
+
+/// ABI-encodes an unsigned integer as one 32-byte word (left padded).
+fn abi_uint(value: u128) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out[16..].copy_from_slice(&value.to_be_bytes());
+    out
 }
 
 fn quantity(value: &Value, label: &str) -> Result<u128, ChainError> {
@@ -1254,5 +1605,38 @@ mod tests {
         assert_eq!(rlp_bytes(&[0x01]), vec![0x01]);
         assert_eq!(rlp_bytes(&[0x80]), vec![0x81, 0x80]);
         assert_eq!(rlp_bytes(&[0u8; 56])[..2], [0xb8, 0x38]);
+    }
+
+    fn inline_config(key: &SigningKey, expected_signer: Option<[u8; 20]>) -> ChainConfig {
+        let bytes = key.to_bytes();
+        ChainConfig {
+            rpc_url: "http://127.0.0.1:8545".to_owned(),
+            notary: [1u8; 20],
+            signer: SignerKeySource::Inline(zeroize::Zeroizing::new(
+                bytes.as_slice().try_into().expect("32-byte key"),
+            )),
+            expected_signer,
+            confirmations: 1,
+            gas_limit: 100_000,
+            audit_interval_secs: 300,
+            checkpoint_interval_secs: 900,
+        }
+    }
+
+    #[tokio::test]
+    async fn resolves_the_inline_signer_and_enforces_the_expected_address() {
+        let key = signer("59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d");
+        let address = address_of(&key);
+
+        let loaded = resolve_signer(&inline_config(&key, Some(address)))
+            .await
+            .expect("matching signer");
+        assert_eq!(address_of(&loaded), address);
+
+        let error = resolve_signer(&inline_config(&key, Some([9u8; 20])))
+            .await
+            .expect_err("mismatched signer");
+        assert!(matches!(error, ChainError::Config(_)), "{error}");
+        assert!(error.to_string().contains("BACKEND_SIGNER_ADDRESS"));
     }
 }

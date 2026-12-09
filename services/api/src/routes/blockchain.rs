@@ -18,7 +18,9 @@ use sqlx_core::row::Row;
 use uuid::Uuid;
 
 use crate::admin::AppAdmin;
+use crate::audit as chain_audit;
 use crate::auth::AuthenticatedUser;
+use crate::chain::BesuClient;
 use crate::envelope::ok;
 use crate::error::{ApiError, ErrorCode};
 use crate::state::AppState;
@@ -195,4 +197,99 @@ pub async fn retry(
         state: "BLOCKCHAIN_SUBMISSION".to_owned(),
         chain_status: "held".to_owned(),
     }))
+}
+
+#[derive(Debug, Serialize)]
+pub struct CheckpointSummary {
+    pub epoch: i64,
+    pub chain_id: i64,
+    pub from_block: i64,
+    pub to_block: i64,
+    pub tx_count: i64,
+    pub root: String,
+    pub checkpoint_hash: String,
+    pub previous_hash: Option<String>,
+    pub status: String,
+    pub anchor_tx_hash: Option<String>,
+    pub anchor_block_number: Option<i64>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CheckpointsResponse {
+    pub checkpoints: Vec<CheckpointSummary>,
+}
+
+/// `GET /blockchain/checkpoints` — app-admin only. Lists the newest on-chain
+/// audit checkpoints, newest first. Read-only database view; the integrity
+/// proof itself is `GET /blockchain/audit`.
+pub async fn checkpoints(
+    State(state): State<AppState>,
+    _admin: AppAdmin,
+) -> Result<Response, ApiError> {
+    let rows = sqlx_core::query::query(
+        "SELECT epoch, chain_id, from_block, to_block, tx_count, root, \
+                checkpoint_hash, previous_hash, status, anchor_tx_hash, \
+                anchor_block_number, created_at, updated_at \
+         FROM chain_checkpoints ORDER BY epoch DESC LIMIT 50",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|error| ApiError::from_db(error, "select chain checkpoints"))?;
+
+    let mut checkpoints = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let internal = || ApiError::internal("could not read a chain checkpoint");
+        checkpoints.push(CheckpointSummary {
+            epoch: row.try_get("epoch").map_err(|_| internal())?,
+            chain_id: row.try_get("chain_id").map_err(|_| internal())?,
+            from_block: row.try_get("from_block").map_err(|_| internal())?,
+            to_block: row.try_get("to_block").map_err(|_| internal())?,
+            tx_count: row.try_get("tx_count").map_err(|_| internal())?,
+            root: row.try_get("root").map_err(|_| internal())?,
+            checkpoint_hash: row.try_get("checkpoint_hash").map_err(|_| internal())?,
+            previous_hash: row.try_get("previous_hash").map_err(|_| internal())?,
+            status: row.try_get("status").map_err(|_| internal())?,
+            anchor_tx_hash: row.try_get("anchor_tx_hash").map_err(|_| internal())?,
+            anchor_block_number: row.try_get("anchor_block_number").map_err(|_| internal())?,
+            created_at: row.try_get("created_at").map_err(|_| internal())?,
+            updated_at: row.try_get("updated_at").map_err(|_| internal())?,
+        });
+    }
+
+    Ok(ok(CheckpointsResponse { checkpoints }))
+}
+
+/// `GET /blockchain/audit` — app-admin only. Diffs the durable records against
+/// the notary's retained `TransactionRegistered` logs and returns the findings.
+///
+/// This is the on-demand form of the timer that runs inside the chain worker;
+/// it connects to Besu for the request, so it is admin-only and never used by
+/// the payment path. Without a configured chain it is `BLOCKCHAIN_UNAVAILABLE`.
+pub async fn audit(State(state): State<AppState>, _admin: AppAdmin) -> Result<Response, ApiError> {
+    let chain = state.config.chain.clone().ok_or_else(|| {
+        ApiError::new(
+            ErrorCode::BlockchainUnavailable,
+            "chain audit requires BESU_RPC_URL, OFPAY_NOTARY_ADDRESS and \
+             BACKEND_SIGNER_PRIVATE_KEY",
+        )
+    })?;
+
+    let client = BesuClient::connect(&chain).await.map_err(|error| {
+        tracing::warn!(%error, "chain audit could not reach the notary");
+        ApiError::new(
+            ErrorCode::BlockchainUnavailable,
+            "chain audit could not reach the notary",
+        )
+    })?;
+
+    let report = chain_audit::audit(&state.pool, &client)
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "chain audit failed");
+            ApiError::new(ErrorCode::BlockchainUnavailable, "chain audit failed")
+        })?;
+
+    Ok(ok(report))
 }

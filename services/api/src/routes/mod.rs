@@ -33,6 +33,7 @@ pub fn router(state: AppState) -> Router {
         .route("/allowances", post(allowances::issue))
         .route("/allowances/active", get(allowances::active))
         .route("/wallets/me", get(wallets::me))
+        .route("/wallets/balance", get(wallets::balance))
         .route("/config/keys", get(keys::issuer_keys))
         .route("/transactions/sync", post(transactions::sync))
         .route("/transactions/verify", post(transactions::verify))
@@ -47,6 +48,8 @@ pub fn router(state: AppState) -> Router {
             "/blockchain/transaction/{tx_id}/retry",
             post(blockchain::retry),
         )
+        .route("/blockchain/audit", get(blockchain::audit))
+        .route("/blockchain/checkpoints", get(blockchain::checkpoints))
         .route("/reviews", get(reviews::list))
         .route("/reviews/{review_id}", get(reviews::detail))
         .route("/reviews/{review_id}/decisions", post(reviews::decide))
