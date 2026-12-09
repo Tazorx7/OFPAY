@@ -33,7 +33,8 @@ use sqlx_core::row::Row;
 use sqlx_postgres::{PgConnection, PgPool};
 use uuid::Uuid;
 
-use crate::config::ChainConfig;
+use crate::config::{ChainConfig, SignerKeySource};
+use crate::vault;
 
 /// How often the worker looks for due outbox rows.
 pub const WORKER_INTERVAL: Duration = Duration::from_secs(5);
@@ -800,8 +801,52 @@ async fn append_event(
     Ok(())
 }
 
-/// Background loop started by the service binary. If the endpoint is not
-/// reachable yet the worker retries the connection without stopping the API.
+/// Loads the backend signer key from its configured source.
+///
+/// `BACKEND_SIGNER_PRIVATE_KEY` is the local-development path; deployments read
+/// the key from Vault (see [`crate::vault`]). When `BACKEND_SIGNER_ADDRESS` is
+/// set, the derived address must match it so a wrong secret path or a rotated
+/// key cannot silently submit from an account the notary rejects.
+pub async fn resolve_signer(config: &ChainConfig) -> Result<SigningKey, ChainError> {
+    let (key, source) = match &config.signer {
+        SignerKeySource::Inline(key) => (key.clone(), "BACKEND_SIGNER_PRIVATE_KEY"),
+        SignerKeySource::Vault(vault_config) => {
+            let key = vault::load_signer(vault_config).await.map_err(|error| {
+                if error.is_terminal() {
+                    ChainError::Config(error.to_string())
+                } else {
+                    ChainError::Transport(error.to_string())
+                }
+            })?;
+            (key, "vault")
+        }
+    };
+
+    let signer = SigningKey::from_slice(key.as_ref())
+        .map_err(|error| ChainError::Signing(error.to_string()))?;
+    let address = address_of(&signer);
+    if let Some(expected) = config.expected_signer {
+        if expected != address {
+            return Err(ChainError::Config(format!(
+                "BACKEND_SIGNER_ADDRESS 0x{} does not match the key loaded from {source} \
+                 (0x{})",
+                hex::encode(expected),
+                hex::encode(address),
+            )));
+        }
+    }
+    tracing::info!(
+        signer = %format!("0x{}", hex::encode(address)),
+        source,
+        "backend signer ready"
+    );
+    Ok(signer)
+}
+
+/// Background loop started by the service binary. A transient RPC failure is
+/// retried; an invalid configuration (unreadable Vault path, rejected token,
+/// signer-address mismatch) is permanent, so the worker stops with an error
+/// instead of looping forever.
 pub async fn run(pool: PgPool, config: ChainConfig) {
     let confirmations = config.confirmations;
     let audit_period =
@@ -811,6 +856,10 @@ pub async fn run(pool: PgPool, config: ChainConfig) {
     let client = loop {
         match BesuClient::connect(&config).await {
             Ok(client) => break client,
+            Err(error @ (ChainError::Config(_) | ChainError::Signing(_))) => {
+                tracing::error!(%error, "chain worker stopped: fix the configuration and restart");
+                return;
+            }
             Err(error) => {
                 tracing::warn!(%error, "chain worker cannot connect; retrying");
                 tokio::time::sleep(CONNECT_RETRY).await;
@@ -881,7 +930,8 @@ pub async fn run(pool: PgPool, config: ChainConfig) {
 }
 
 /// JSON-RPC client for Besu. It sends legacy EIP-155 transactions from the
-/// `BACKEND_SIGNER_PRIVATE_KEY` account to `registerTransaction(bytes32)`.
+/// configured backend signer account (inline key for development, Vault KV for
+/// deployments) to `registerTransaction(bytes32)`.
 pub struct BesuClient {
     uri: Uri,
     http: Client<HttpConnector, Full<Bytes>>,
@@ -905,8 +955,7 @@ impl BesuClient {
             ));
         }
 
-        let signer = SigningKey::from_slice(config.signer_key.as_ref())
-            .map_err(|error| ChainError::Signing(error.to_string()))?;
+        let signer = resolve_signer(config).await?;
         let address = address_of(&signer);
         let http = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
 
@@ -1556,5 +1605,38 @@ mod tests {
         assert_eq!(rlp_bytes(&[0x01]), vec![0x01]);
         assert_eq!(rlp_bytes(&[0x80]), vec![0x81, 0x80]);
         assert_eq!(rlp_bytes(&[0u8; 56])[..2], [0xb8, 0x38]);
+    }
+
+    fn inline_config(key: &SigningKey, expected_signer: Option<[u8; 20]>) -> ChainConfig {
+        let bytes = key.to_bytes();
+        ChainConfig {
+            rpc_url: "http://127.0.0.1:8545".to_owned(),
+            notary: [1u8; 20],
+            signer: SignerKeySource::Inline(zeroize::Zeroizing::new(
+                bytes.as_slice().try_into().expect("32-byte key"),
+            )),
+            expected_signer,
+            confirmations: 1,
+            gas_limit: 100_000,
+            audit_interval_secs: 300,
+            checkpoint_interval_secs: 900,
+        }
+    }
+
+    #[tokio::test]
+    async fn resolves_the_inline_signer_and_enforces_the_expected_address() {
+        let key = signer("59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d");
+        let address = address_of(&key);
+
+        let loaded = resolve_signer(&inline_config(&key, Some(address)))
+            .await
+            .expect("matching signer");
+        assert_eq!(address_of(&loaded), address);
+
+        let error = resolve_signer(&inline_config(&key, Some([9u8; 20])))
+            .await
+            .expect_err("mismatched signer");
+        assert!(matches!(error, ChainError::Config(_)), "{error}");
+        assert!(error.to_string().contains("BACKEND_SIGNER_ADDRESS"));
     }
 }

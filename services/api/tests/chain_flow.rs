@@ -14,7 +14,7 @@ use http_body_util::BodyExt as _;
 use ofpay_api::chain::{
     AnchorOutcome, BesuClient, ChainClient, ChainError, Receipt, Registration, SubmitOutcome,
 };
-use ofpay_api::config::ChainConfig;
+use ofpay_api::config::{ChainConfig, SignerKeySource};
 use ofpay_api::{app, AppState, Config};
 use rand::RngCore;
 use serde_json::{json, Value};
@@ -1436,7 +1436,8 @@ async fn live_besu_submits_and_settles_a_payment() {
     let config = ChainConfig {
         rpc_url,
         notary,
-        signer_key: zeroize::Zeroizing::new(signer_key),
+        signer: SignerKeySource::Inline(zeroize::Zeroizing::new(signer_key)),
+        expected_signer: None,
         confirmations: 1,
         gas_limit: 100_000,
         audit_interval_secs: 300,
