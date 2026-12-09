@@ -508,6 +508,72 @@ fn verify_proof(
     })
 }
 
+#[derive(Debug, Serialize)]
+pub struct DeviceKeyResponse {
+    pub key_id: String,
+    pub device_id: Uuid,
+    /// Standard base64 of the 32-byte Ed25519 public key.
+    pub public_key_b64: String,
+    pub status: String,
+    pub valid_from: String,
+    pub valid_to: Option<String>,
+}
+
+/// `GET /devices/keys/{key_id}` — a device's registered public key.
+///
+/// Offline verification needs the sender's 32-byte device key, which a payment
+/// QR does not carry (it only has the 8-byte `key_id`). A recipient can fetch it
+/// once while online and cache it. Device public keys are not secret; the
+/// session requirement only limits anonymous scraping.
+pub async fn device_key(
+    State(state): State<AppState>,
+    _user: AuthenticatedUser,
+    Path(key_id_hex): Path<String>,
+) -> Result<Response, ApiError> {
+    let key_id = decode_hex_exact::<8>(&key_id_hex, KEY_ID_FIELD)?;
+
+    let row = sqlx_core::query::query(
+        "SELECT key_id, device_id, public_key, status, valid_from, valid_to \
+         FROM device_public_keys WHERE key_id = $1",
+    )
+    .bind(key_id.as_slice())
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|error| ApiError::from_db(error, "select device key"))?;
+
+    let Some(row) = row else {
+        return Err(ApiError::new(ErrorCode::NotFound, "no such device key"));
+    };
+
+    let stored_key_id: Vec<u8> = row
+        .try_get("key_id")
+        .map_err(|_| ApiError::internal("could not read the device key"))?;
+    let device_id: Uuid = row
+        .try_get("device_id")
+        .map_err(|_| ApiError::internal("could not read the device key"))?;
+    let public_key: Vec<u8> = row
+        .try_get("public_key")
+        .map_err(|_| ApiError::internal("could not read the device key"))?;
+    let status: String = row
+        .try_get("status")
+        .map_err(|_| ApiError::internal("could not read the device key"))?;
+    let valid_from: DateTime<Utc> = row
+        .try_get("valid_from")
+        .map_err(|_| ApiError::internal("could not read the device key"))?;
+    let valid_to: Option<DateTime<Utc>> = row
+        .try_get("valid_to")
+        .map_err(|_| ApiError::internal("could not read the device key"))?;
+
+    Ok(ok(DeviceKeyResponse {
+        key_id: hex::encode(stored_key_id),
+        device_id,
+        public_key_b64: STANDARD.encode(public_key),
+        status,
+        valid_from: format_time(valid_from),
+        valid_to: valid_to.map(format_time),
+    }))
+}
+
 pub(super) fn parse_device_id(raw: &str) -> Result<Uuid, ApiError> {
     let id =
         Uuid::parse_str(raw.trim()).map_err(|_| malformed(DEVICE_ID_FIELD, "expected a UUID"))?;

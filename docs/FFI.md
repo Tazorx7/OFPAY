@@ -90,6 +90,11 @@ Every string-returning function uses one of exactly two shapes:
 | `ofpay_tx_id_from_payment_json(json)` | stable | JSON | `{tx_id}` |
 | `ofpay_encode_qr(json)` | stable | JSON | `{qr_hex}` |
 | `ofpay_check_tx_id(json)` | stable | JSON | `{valid: true}` |
+| `ofpay_key_id(json)` | stable (ABI 2 addition) | JSON | `{key_id_hex}` |
+| `ofpay_challenge_signing_bytes(json)` | stable (ABI 2 addition) | JSON | `{signing_bytes_hex}` |
+| `ofpay_wallet_id_signing_bytes(json)` | stable (ABI 2 addition) | JSON | `{signing_bytes_hex}` |
+| `ofpay_encode_wallet_id_qr(json)` | stable (ABI 2 addition) | JSON | `{qr_hex}` |
+| `ofpay_decode_wallet_id_qr(qr_hex)` | stable (ABI 2 addition) | hex string | wallet-card fields |
 
 ### 5.1 `ofpay_decode_qr(qr_hex)` — stable
 
@@ -243,6 +248,69 @@ shown for reference only — Dart sends the long names.
 Caps (allowance 10,000 pesewas, wallet 500,000, 5-minute contest window) are enforced
 by the API/database layer, not by this structural ABI.
 
+### 5.6 Device identity and wallet cards (ABI 2 additions)
+
+These are additive symbols: existing callers are unaffected and `ofpay_abi_version()`
+stays `2`. They exist so Dart can enrol a device and publish a wallet card without
+hashing, building canonical CBOR, or duplicating domain separation.
+
+**`ofpay_key_id(json)`** → `{ "key_id_hex": "…" }` — the 8-byte `key_id` for a 32-byte
+Ed25519 public key. This is exactly what the API stores and re-checks on enrolment.
+
+```json
+{ "public_key": "<hex 32 B>" }
+```
+
+**`ofpay_challenge_signing_bytes(json)`** → `{ "signing_bytes_hex": "…" }` — the
+`ofpay/challenge/v1` bytes the device signs to prove possession during enrolment and
+rotation. Equals `challenge.canonical_hex` in the golden vectors. The server rebuilds
+the same `Challenge` and verifies the signature with `public_key`.
+
+```json
+{
+  "schema_version": 1,
+  "user_id":    "<hex 16 B>",
+  "device_id":  "<hex 16 B>",
+  "public_key": "<hex 32 B>",
+  "challenge":  "<hex 32 B>"
+}
+```
+
+**`ofpay_wallet_id_signing_bytes(json)`** → `{ "signing_bytes_hex": "…" }` — the
+`ofpay/wallet-id/v1` bytes the recipient device signs for its wallet card. Equals
+`wallet_id.canonical_hex` in the golden vectors.
+
+```json
+{
+  "schema_version": 1,
+  "wallet_id":  "<hex 16 B>",
+  "device_id":  "<hex 16 B>",
+  "key_id":     "<hex 8 B>",
+  "expires_at": 1700000300
+}
+```
+
+**`ofpay_encode_wallet_id_qr(json)`** takes the same fields plus the 64-byte
+`signature_hex` and returns `{ "qr_hex": "…" }`. The bytes are an `OFPAYW1` header
+followed by canonical CBOR `[wallet_signing_bytes, signature]`. `OFPAYW1` is distinct
+from the payment `OFPAY1` header so a scanner cannot confuse the two.
+
+**`ofpay_decode_wallet_id_qr(qr_hex)`** → wallet-card fields (preview only):
+
+```json
+{
+  "wallet_id_hex": "c3c3…",
+  "device_id_hex": "d4d4…",
+  "key_id_hex": "6c8f8607dbe87077",
+  "expires_at": 1700000300
+}
+```
+
+It rejects a non-`OFPAYW1` header, non-canonical bytes and an unsupported
+`schema_version` with `PAYLOAD_MALFORMED` / `SCHEMA_UNSUPPORTED`. A sender that has the
+recipient's device key should verify the signature with `verify_wallet_id_qr` (engine)
+or the API's device-key lookup (below) before trusting the card offline.
+
 ## 6. Error codes
 
 The FFI reuses `EngineError::api_code()` and adds `PAYLOAD_MALFORMED` for parse,
@@ -292,6 +360,10 @@ only ever signs payment bytes.
   `payment_qr.hex`, `tx_id` matches, `check_tx_id` accepts/rejects, null inputs rejected.
 - `crates/payment-engine-ffi/tests/hardening_ffi.rs` — oversized/non-UTF-8/empty
   input, envelope shape, and a stable `EngineError → code` map.
+- `crates/payment-engine-ffi/tests/identity_ffi.rs` — `ofpay_key_id`,
+  `ofpay_challenge_signing_bytes` and the wallet-card symbols against the golden
+  vectors, plus encode/decode round-trip, signature verification and input-length
+  rejection.
 
 ```bash
 cargo test -p payment-engine -p payment-engine-ffi
@@ -308,7 +380,9 @@ and a schema bump creates `v2/`.
 The ABI is additive where possible. Breaking changes (renamed fields, changed envelope,
 different signing bytes) bump `OFPAY_FFI_ABI`. ABI v2 added `ofpay_abi_version()` so Dart
 can call it once at load and refuse an incompatible library, and added the
-creation/preflight surface described in §5.4. The current version is `2`.
+creation/preflight surface described in §5.4. ABI 2 also gained the additive device
+identity and wallet-card symbols in §5.6 (existing symbols and the version number are
+unchanged). The current version is `2`.
 
 ## 10. Merged engine changes
 

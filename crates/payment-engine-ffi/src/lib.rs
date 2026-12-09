@@ -15,10 +15,18 @@
 //! - `ofpay_payment_signing_bytes(json) -> {signing_bytes_hex}` — bytes to sign.
 //! - `ofpay_allowance_signing_bytes(json) -> {signing_bytes_hex}` — bytes to sign.
 //! - `ofpay_allowance_hash(json) -> {allowance_hash_hex}` — 32-byte allowance hash.
+//! - `ofpay_key_id(json) -> {key_id_hex}` — 8-byte key id from a public key.
+//! - `ofpay_challenge_signing_bytes(json) -> {signing_bytes_hex}` — enrolment proof bytes.
 //! - `ofpay_encode_qr(json) -> {qr_hex}` — assemble an `OFPAY1` QR.
 //! - `ofpay_decode_qr(hex) -> {...}` — inspect an `OFPAY1` QR.
 //! - `ofpay_verify_qr(json) -> {...}` — offline signature/structure verification.
 //! - `ofpay_check_tx_id(json) -> {valid:true}` — backend-style tx_id preflight.
+//! - `ofpay_wallet_id_signing_bytes(json) -> {signing_bytes_hex}` — wallet-card bytes.
+//! - `ofpay_encode_wallet_id_qr(json) -> {qr_hex}` — assemble an `OFPAYW1` QR.
+//! - `ofpay_decode_wallet_id_qr(hex) -> {...}` — inspect an `OFPAYW1` QR.
+//!
+//! Additions are backward compatible within ABI 2: existing symbols keep their
+//! meaning and `ofpay_abi_version()` stays `2`.
 
 use payment_engine::{self as engine, EngineError};
 use serde::{Deserialize, Serialize};
@@ -295,6 +303,19 @@ fn hex64(s: &str) -> Result<[u8; 64], *mut c_char> {
         .map_err(|_| err("PAYLOAD_MALFORMED", "expected 64-byte hex"))
 }
 
+/// Decodes a hex field and rejects anything whose length is not exactly
+/// `expected` bytes, naming the field in the error.
+fn hex_exact(s: &str, expected: usize, field: &'static str) -> Result<Vec<u8>, *mut c_char> {
+    let bytes = hex_vec(s)?;
+    if bytes.len() != expected {
+        return Err(err(
+            "PAYLOAD_MALFORMED",
+            format!("{field} must be {expected} bytes"),
+        ));
+    }
+    Ok(bytes)
+}
+
 fn parse_json<T: for<'de> Deserialize<'de>>(ptr: *const c_char) -> Result<T, *mut c_char> {
     let s = read_cstr(ptr)?;
     serde_json::from_str(s).map_err(|e| err("PAYLOAD_MALFORMED", e.to_string()))
@@ -552,4 +573,184 @@ pub extern "C" fn ofpay_check_tx_id(input_json: *const c_char) -> *mut c_char {
         Ok(()) => ok(CheckTxIdOut { valid: true }),
         Err(e) => engine_err(e),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Device identity and wallet cards (ABI 2 additions).
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct KeyIdInput {
+    public_key: String,
+}
+
+#[derive(Serialize)]
+struct KeyIdOut {
+    key_id_hex: String,
+}
+
+/// 8-byte key id derived from a 32-byte Ed25519 public key. This is the exact
+/// value the server stores and checks on device enrolment, computed by the
+/// engine so Dart never hashes.
+#[no_mangle]
+pub extern "C" fn ofpay_key_id(input_json: *const c_char) -> *mut c_char {
+    let input: KeyIdInput = match parse_json(input_json) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let public_key = match hex32(&input.public_key) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    ok(KeyIdOut {
+        key_id_hex: hex::encode(engine::key_id(&public_key)),
+    })
+}
+
+#[derive(Deserialize)]
+struct ChallengeDto {
+    #[serde(default = "schema_version_default")]
+    schema_version: u16,
+    user_id: String,
+    device_id: String,
+    public_key: String,
+    challenge: String,
+}
+
+impl ChallengeDto {
+    fn into_challenge(self) -> Result<engine::Challenge, *mut c_char> {
+        Ok(engine::Challenge {
+            schema_version: self.schema_version,
+            user_id: hex_exact(&self.user_id, 16, "user_id")?,
+            device_id: hex_exact(&self.device_id, 16, "device_id")?,
+            public_key: hex_exact(&self.public_key, 32, "public_key")?,
+            challenge: hex_exact(&self.challenge, 32, "challenge")?,
+        })
+    }
+}
+
+/// The exact `ofpay/challenge/v1` bytes a device signs to prove possession
+/// during enrolment or key rotation. The server rebuilds the same `Challenge`
+/// and verifies against `public_key`.
+#[no_mangle]
+pub extern "C" fn ofpay_challenge_signing_bytes(input_json: *const c_char) -> *mut c_char {
+    let dto: ChallengeDto = match parse_json(input_json) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let challenge = match dto.into_challenge() {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    match engine::signing_bytes(&challenge) {
+        Ok(bytes) => ok(SigningBytesOut {
+            signing_bytes_hex: hex::encode(bytes),
+        }),
+        Err(e) => engine_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct WalletIdDto {
+    #[serde(default = "schema_version_default")]
+    schema_version: u16,
+    wallet_id: String,
+    device_id: String,
+    key_id: String,
+    expires_at: i64,
+}
+
+impl WalletIdDto {
+    fn into_wallet(self) -> Result<engine::WalletIdQr, *mut c_char> {
+        Ok(engine::WalletIdQr {
+            schema_version: self.schema_version,
+            wallet_id: hex_exact(&self.wallet_id, 16, "wallet_id")?,
+            device_id: hex_exact(&self.device_id, 16, "device_id")?,
+            key_id: hex_exact(&self.key_id, 8, "key_id")?,
+            expires_at: self.expires_at,
+        })
+    }
+}
+
+/// The exact `ofpay/wallet-id/v1` bytes the recipient device signs to publish a
+/// wallet card.
+#[no_mangle]
+pub extern "C" fn ofpay_wallet_id_signing_bytes(input_json: *const c_char) -> *mut c_char {
+    let dto: WalletIdDto = match parse_json(input_json) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let wallet = match dto.into_wallet() {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    match engine::signing_bytes(&wallet) {
+        Ok(bytes) => ok(SigningBytesOut {
+            signing_bytes_hex: hex::encode(bytes),
+        }),
+        Err(e) => engine_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct EncodeWalletIdInput {
+    #[serde(flatten)]
+    wallet: WalletIdDto,
+    signature_hex: String,
+}
+
+/// Assembles an `OFPAYW1` wallet-identification QR from the card fields and the
+/// recipient device's 64-byte signature.
+#[no_mangle]
+pub extern "C" fn ofpay_encode_wallet_id_qr(input_json: *const c_char) -> *mut c_char {
+    let input: EncodeWalletIdInput = match parse_json(input_json) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let wallet = match input.wallet.into_wallet() {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let signature = match hex64(&input.signature_hex) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    match engine::encode_wallet_id_qr(&wallet, &signature) {
+        Ok(bytes) => ok(EncodeQrOut {
+            qr_hex: hex::encode(bytes),
+        }),
+        Err(e) => engine_err(e),
+    }
+}
+
+#[derive(Serialize)]
+struct DecodeWalletIdOut {
+    wallet_id_hex: String,
+    device_id_hex: String,
+    key_id_hex: String,
+    expires_at: i64,
+}
+
+/// Inspects an `OFPAYW1` wallet card. This is a preview only; a sender that has
+/// the recipient's device key should verify the signature separately.
+#[no_mangle]
+pub extern "C" fn ofpay_decode_wallet_id_qr(qr_hex: *const c_char) -> *mut c_char {
+    let s = match read_cstr(qr_hex) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let bytes = match hex::decode(s) {
+        Ok(b) => b,
+        Err(e) => return err("PAYLOAD_MALFORMED", e.to_string()),
+    };
+    let payload = match engine::decode_wallet_id_qr(&bytes) {
+        Ok(v) => v,
+        Err(e) => return engine_err(e),
+    };
+    ok(DecodeWalletIdOut {
+        wallet_id_hex: hex::encode(&payload.wallet.wallet_id),
+        device_id_hex: hex::encode(&payload.wallet.device_id),
+        key_id_hex: hex::encode(&payload.wallet.key_id),
+        expires_at: payload.wallet.expires_at,
+    })
 }
