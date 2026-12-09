@@ -11,8 +11,8 @@ recipient verifies it offline. The chain is a notary, not a validator.
 | Cryptographic engine (`crates/payment-engine`) | Implemented: canonical CBOR, domain separation, Ed25519, `tx_id`, offline verify, golden vectors |
 | Engine C ABI (`crates/payment-engine-ffi`) | Implemented: JSON-over-C decode/verify plus ABI v2 creation/preflight (signing bytes, allowance hash, encode QR, tx_id) |
 | Mobile app (`apps/mobile`) | Flutter UI in progress; Dart FFI wiring and on-device keys pending (work package: [`docs/MOBILE_INTEGRATION.md`](docs/MOBILE_INTEGRATION.md)) |
-| API (`services/api`) | Implemented: envelope + `x-request-id`, `/healthz`, `/auth/*`, device enrolment/rotation/revocation, allowance issuance/discovery, allowance reserve release, `POST /transactions/sync` (held outbox + frozen reviews + `Idempotency-Key`), verify/history reads, `GET /blockchain/transaction/{id}`, reconciliation history, chain-exhausted admin retry, `/reviews` and decisions, `/admins`, `GET /wallets/me`, `GET /config/keys`, chain worker + confirmation settlement, hourly idempotency-record cleanup |
-| Database (`database/`) | `0001_core_auth` … `0008_chain_records` |
+| API (`services/api`) | Implemented: envelope + `x-request-id`, `/healthz`, `/auth/*`, device enrolment/rotation/revocation, allowance issuance/discovery, allowance reserve release, `POST /transactions/sync` (held outbox + frozen reviews + `Idempotency-Key`), verify/history reads, `GET /blockchain/transaction/{id}`, reconciliation history, chain-exhausted admin retry, `/reviews` and decisions, `/admins`, `GET /wallets/me`, `GET /config/keys`, chain worker + confirmation settlement, DB↔chain audit, periodic on-chain checkpoints, Vault-backed signer (inline key for local development), hourly idempotency-record cleanup |
+| Database (`database/`) | `0001_core_auth` … `0009_chain_checkpoints` |
 | Blockchain notary (`blockchain/contracts`) | Implemented: Solidity notary, Foundry tests, deploy script and local QBFT guide (`blockchain/README.md`) |
 
 `main` and `master` are protected: PR + code-owner review, strict required `ci-gate`.
@@ -24,8 +24,8 @@ Feature work targets `master`; `main` moves only via a promotion PR (see `docs/B
 apps/mobile/              Flutter app
 crates/payment-engine/    canonical bytes, crypto, validation, vector generator
 crates/payment-engine-ffi/ JSON-over-C ABI consumed by Dart
-services/api/             Rust/Axum HTTP service (auth + devices + allowances + sync/verify/history + admins + wallet + keys so far)
-database/                 PostgreSQL migrations (core auth + devices + allowances + idempotency + admins + transactions so far)
+services/api/             Rust/Axum HTTP service (auth + devices + allowances + sync/verify/history + reviews + chain worker + audit/checkpoints)
+database/                 PostgreSQL migrations (0001 core auth … 0009 chain checkpoints)
 blockchain/               Solidity notary + Foundry tests (local QBFT network generated, ignored)
 tests/vectors/v1/         frozen golden vectors
 docs/                     contracts and governance
@@ -73,6 +73,7 @@ flutter test
 - [`docs/PRD.md`](docs/PRD.md) — product requirements and locked decisions (§§20–21)
 - [`docs/architecture.md`](docs/architecture.md) — components, data model, flows, state machine
 - [`docs/FFI.md`](docs/FFI.md) — engine C ABI: envelopes, functions, JSON fields, flows
+- [`docs/MOBILE_INTEGRATION.md`](docs/MOBILE_INTEGRATION.md) — mobile work package: FFI binding, gaps, API shapes, acceptance
 - [`docs/API.md`](docs/API.md) — HTTP contract (envelope, errors, endpoints)
 - [`docs/BRANCHING.md`](docs/BRANCHING.md) — branching, review and promotion rules
 - [`docs/threat-model.md`](docs/threat-model.md) — threats and mitigations

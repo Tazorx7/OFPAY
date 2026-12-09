@@ -1,7 +1,7 @@
 # Mobile integration guide (workstream A)
 
-**Status:** work package for `apps/mobile`, derived from `master` at `86eae02`
-(engine/FFI + `payment-engine-ffi` ABI v2, Axum API + chain worker). It describes
+**Status:** work package for `apps/mobile`, adopted on `master` (commit `39b6965`;
+engine/FFI + `payment-engine-ffi` ABI v2, Axum API + chain worker). It describes
 what exists today, what the Flutter client must do, and which pieces are blocked
 on a small engine/API change. Anything marked **proposed** is **not implemented
 yet** and must be agreed before mobile writes code against it.
