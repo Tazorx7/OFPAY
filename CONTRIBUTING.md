@@ -2,18 +2,23 @@
 
 Thank you for helping build OFPAY — a cryptographically secured offline peer-to-peer payment prototype using a permissioned blockchain. Please read [`docs/PRD.md`](docs/PRD.md) before proposing changes. The PRD defines the scope, architecture and transaction lifecycle that all contributions must respect.
 
-## Current phase: engine implemented, API foundation in progress
+## Current phase: backend and chain implemented, mobile in progress
 
-The Rust workstream was unblocked. The cryptographic engine (`crates/payment-engine`),
-its C ABI (`crates/payment-engine-ffi`), golden vectors, CI and the Solidity notary
-(`blockchain/contracts`) are on `master` (the notary initially landed on `main` and is
-synced here). The Axum service in `services/api/` has its foundation — envelope and
-request ids, register/login, wallet read, issuer keys, `/healthz` — with the remaining
-endpoints and the chain worker still to come. The Flutter app under `apps/mobile/` is in
-progress.
+The cryptographic engine (`crates/payment-engine`), its C ABI
+(`crates/payment-engine-ffi`), golden vectors, CI, the Solidity notary
+(`blockchain/contracts`), and the Axum service in `services/api/` are implemented on
+`master`; `main` receives the same work through promotion PRs. The API covers the full
+P1 backend close-out: auth, device enrolment/rotation/revocation, allowances and reserve
+release, sync/verify/history, reviews and decisions, app admins, the held outbox and
+chain worker, confirmation settlement, reconciliation history, the DB↔chain audit and
+periodic on-chain checkpoints. The backend signer key is read from HashiCorp Vault in
+deployments (`BACKEND_SIGNER_PRIVATE_KEY` is local development only).
 
-- The remaining API endpoints, most database tables and the chain worker are **not yet
-  implemented**; their contracts live in `docs/API.md` and `docs/architecture.md`.
+The Flutter app under `apps/mobile/` is the active gap: the screens are UI-only and still
+render mock QR payloads. [`docs/MOBILE_INTEGRATION.md`](docs/MOBILE_INTEGRATION.md) is the
+work package — FFI binding, the cross-team ABI/API additions that must land first,
+ordered work packages and acceptance criteria.
+
 - API tests need Postgres: export `DATABASE_URL` (CI starts one for the `rust` job).
 - DevOps owns infrastructure and CI (`.github/workflows/ci.yml`, `scripts/ci-local.sh`).
 - Feature PRs are welcome in the areas above, but respect the component boundaries: only

@@ -357,7 +357,7 @@ The mobile devices handle offline payment exchange and local verification. The b
 This distinction is essential to the correctness of the architecture.
 
 20. Agreed Implementation Decisions (P0)
-The following decisions refine the proposals above and are binding for implementation. Full details are in docs/API.md, docs/architecture.md and docs/threat-model.md. These decisions are confirmed; the initial three application admins and final caps are named in §21. **Status: the Rust workstream is unblocked; the engine, FFI layer, golden vectors, CI and notary contract are implemented, and the API foundation in `services/api/` covers auth, wallet read and issuer keys.**
+The following decisions refine the proposals above and are binding for implementation. Full details are in docs/API.md, docs/architecture.md and docs/threat-model.md. These decisions are confirmed; the initial three application admins and final caps are named in §21. **Status: the Rust workstream is unblocked; the engine, FFI layer, golden vectors, CI and notary contract are implemented, and `services/api/` implements the full P1 backend close-out (auth, devices, allowances, sync/verify/history, reviews, admins, held outbox, chain worker, DB↔chain audit, on-chain checkpoints and the Vault-backed signer).**
 
 ID Decision
 P0-01 API: {data,error,meta} envelope; 422 terminal / 409 conflict / 200 duplicate; sync returns one 200 with per-item results; per-item DB transactions; idempotency via request key, batch_id and tx_id.
@@ -384,7 +384,7 @@ P1-03 Keys: user-initiated rotation with new-key challenge proof plus admin revo
 P1-04 Vectors: full canonical encoding/signature/hash set for allowance, payment, wallet-ID QR and enrolment challenge plus negative cases (tampering, wrong domain, unknown version, expiry, replayed counter) and a QR-size fixture; engine-generated files checked into tests/vectors/v1/; dedicated test-only keys and RFC 8032 primitives; required CI check (`ci-gate`, live in `.github/workflows/ci.yml`); v1 immutable with a new directory per schema bump.
 P1-05 Chain: contract stores tx_id only (bytes32); event is TransactionRegistered(txId indexed, submitter, timestamp); duplicate registration reverts AlreadyRegistered and the backend maps a matching-hash revert to success; allowlisted backend signer only; no pause or emergency admin function in MVP. Implemented as OfpayTransactionNotary in blockchain/contracts (immutable backendSigner, isRegistered view, Foundry tests and local Besu guide).
 
-Open items: none blocking the design contract. CI is live in `.github/workflows/ci.yml`, and `ci-gate` is required on `main` and `master`. The engine, FFI layer and golden vectors are implemented; the Axum API, database and chain worker are implemented and cover the P1 backend close-out (idempotency retention, sync replay, bounded rotation overlap, admin chain retry and reconciliation history).
+Open items: none blocking the design contract. CI is live in `.github/workflows/ci.yml`, and `ci-gate` is required on `main` and `master`. The engine, FFI layer and golden vectors are implemented; the Axum API, database and chain worker are implemented and cover the P1 backend close-out (idempotency retention, sync replay, bounded rotation overlap, admin chain retry and reconciliation history). The worker also runs the DB↔chain audit and periodic checkpoint anchoring, and reads the backend signer key from Vault in deployments (`BACKEND_SIGNER_PRIVATE_KEY` is local development only).
 
 
 ⸻

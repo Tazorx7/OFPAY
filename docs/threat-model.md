@@ -1,6 +1,6 @@
 # OFPAY threat model (agreed P0 and P1 decisions)
 
-**Status:** agreed P0 and P1 decisions (see `PRD.md` §§20–21). The engine, its C ABI, the Solidity notary, the full Axum API, the chain worker, the DB↔chain integrity audit and periodic on-chain audit checkpoints are implemented; this document makes PRD §9's limitations explicit rather than hiding them.
+**Status:** agreed P0 and P1 decisions (see `PRD.md` §§20–21). The engine, its C ABI, the Solidity notary, the full Axum API, the chain worker, the Vault-backed backend signer, the DB↔chain integrity audit and periodic on-chain checkpoints are implemented; this document makes PRD §9's limitations explicit rather than hiding them.
 
 ## 1. Principle and trust boundaries
 
