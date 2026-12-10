@@ -3,7 +3,7 @@
 Status: **Done.** Rust/API surface, Dart wiring and the device signer's Ed25519
 primitive are all in place (see `docs/FFI.md` §5.5–§5.7, §7 and `docs/API.md` §3.1).
 Everything below is `[x]`; nothing in this document is open. Verified with the real
-toolchain (Flutter stable 3.14.2 / Dart 3.14.2):
+toolchain (Flutter 3.50.2 stable / Dart 3.14.2):
 
 ```
 dart format --output=none --set-exit-if-changed .   # clean
@@ -212,7 +212,7 @@ ids the payment could not be verified offline.
 - Item F (the Rust verification symbol) is done — see §F.
 - One new pub dependency: `cryptography: ^2.9.0` (pure Dart, no platform code) for the
   Ed25519 primitive in §B. It is the only dependency added; `pubspec.lock` also moved
-  `test_api` / `vector_math` / two transitive entries because Flutter stable 3.14.2 pins
+  `test_api` / `vector_math` / two transitive entries because Flutter stable 3.50.2 pins
   them — `flutter pub get` does this upgrade on any machine, so the lock must travel with
   the change.
 - Formatting: `dart format .` at Flutter stable also re-wrapped two files that were
