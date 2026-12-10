@@ -1,9 +1,19 @@
 # Mobile (Dart) handoff — wire the engine + API surface
 
-Status: **Rust/API side is done, tested and exported** (see `docs/FFI.md` §5.5–§5.7, §7
-and `docs/API.md` §3.1). This file is the Dart work list so the Flutter side can finish.
-When every box below is checked, Axiom does the one deferred Rust item in
-[§F](#f-deferred-rust-item-do-after-dart-is-done).
+Status: **Done.** Rust/API surface, Dart wiring and the device signer's Ed25519
+primitive are all in place (see `docs/FFI.md` §5.5–§5.7, §7 and `docs/API.md` §3.1).
+Everything below is `[x]`; nothing in this document is open. Verified with the real
+toolchain (Flutter stable 3.14.2 / Dart 3.14.2):
+
+```
+dart format --output=none --set-exit-if-changed .   # clean
+flutter analyze                                     # No issues found
+flutter test                                        # 20/20 passed
+```
+
+The deferred Rust symbol in §F is implemented (`ofpay_verify_wallet_id_qr`), and §B now
+uses a real Ed25519 primitive whose output is byte-identical to the Rust engine's
+signatures over the engine's own canonical signing bytes.
 
 Ground rules:
 
@@ -18,8 +28,9 @@ Ground rules:
 
 ## A. Bind the 5 engine symbols (missing in `lib/engine/bindings.dart` + `pay_engine.dart`)
 
-`bindings.dart` currently binds 10 `ofpay_*` functions and omits all of these. Add a
-`lookupFunction` for each and a typed wrapper in `pay_engine.dart`.
+Done: `bindings.dart` binds all of these (17 symbols total) and `pay_engine.dart` has a
+typed wrapper for each (`keyId`, `challengeSigningBytesHex`, `walletIdSigningBytesHex`,
+`encodeWalletIdQrHex`, `decodeWalletIdQr`, `verifyWalletIdQr`).
 
 | Symbol | Input | Output | Notes |
 | --- | --- | --- | --- |
@@ -45,18 +56,43 @@ Reference for all input shapes/lengths: `docs/FFI.md` §5.6, §7. `decode_qr`,
 
 ---
 
-## B. Native signer (§2.3) — `lib/services/device_signer.dart`
+## B. Native signer (§2.3) — `lib/core/ed25519.dart` + `lib/services/device_signer.dart`
 
-Currently placeholder and **not real crypto**:
-- `_generateSeed()` = `(i*7+13)%256` — not random.
-- `publicKeyHex` = `seed.substring(0,64)` — not a real Ed25519 public key.
-- `sign()` returns an `allowanceHash(...)` result — not a signature.
+**Done.** The primitive is real Ed25519, implemented with `package:cryptography`
+(`Ed25519()`, pure Dart — no platform channels), isolated in `lib/core/ed25519.dart`:
 
-Replace with a native Ed25519 signer plugin (Keychain/Keystore-backed, per §2.3). It must
-expose, to Dart: the **32-byte public key**, and `sign(bytes) -> 64-byte signature`. The
-seed never leaves native code. That public key feeds `ofpay_key_id`; `sign` signs the
-bytes from `ofpay_challenge_signing_bytes` / `ofpay_payment_signing_bytes` /
-`ofpay_wallet_id_signing_bytes`.
+- `generateEd25519Seed()` — 32 bytes from `Random.secure()`;
+- `ed25519PublicKeyFromSeed(seed)` — the real 32-byte public key;
+- `ed25519Sign(seed, message)` — the real 64-byte signature over exactly `message`.
+
+`DeviceSigner` keeps the same seam (`isEnrolled` / `markEnrolled(keyIdHex)`,
+32-byte `publicKeyHex`, `sign(Uint8List bytes) -> 64-byte hex`) and the same call
+sites, which already hand it the exact bytes from
+`ofpay_challenge_signing_bytes` / `ofpay_payment_signing_bytes` /
+`ofpay_wallet_id_signing_bytes`. The 32-byte seed lives only in
+`flutter_secure_storage` (`ofpay_device_seed`) and is never passed over FFI; a
+stored seed of the wrong length is discarded rather than used. The old
+deterministic placeholders (`_generateSeed` = `(i*7+13)%256`, FNV-ish fake
+signature) are gone.
+
+Correctness is pinned twice:
+
+- `test/ed25519_test.dart` — the three RFC 8032 §7.1 vectors (the same vectors
+  `crates/payment-engine/tests/rfc8032.rs` uses for the Rust side).
+- `test/engine_vector_signature_test.dart` — replays the committed
+  `tests/vectors/v1/vectors.json`: it derives the committed device/issuer public
+  keys from the committed seeds, then reproduces the engine's own
+  `signature_hex` for allowance (issuer key), payment (device key), wallet card
+  (recipient key) and enrolment challenge, over the engine's
+  `canonical_hex`. Same seeds + same bytes ⇒ same 64 bytes as Rust, so a device
+  key generated in Dart verifies in the engine.
+
+If key isolation later needs to move into the platform (Android Keystore /
+iOS Secure Enclave), only `lib/core/ed25519.dart` changes; the seam, storage keys
+and call sites stay put. Note the trade-off of the current choice: the seed is
+readable by the app process while signing (as it must be for any in-process
+signer), which is weaker than a hardware-backed key that never leaves the
+Keystore.
 
 ---
 
@@ -64,16 +100,17 @@ bytes from `ofpay_challenge_signing_bytes` / `ofpay_payment_signing_bytes` /
 
 Current code calls the **wrong** engine functions and sends a fake key. Fix:
 
-- [ ] `ofpay_challenge_signing_bytes(challenge)` — **not** `paymentSigningBytes(...)`.
-- [ ] `key_id = ofpay_key_id({public_key: <signer pubkey hex>})` — **not**
+- [x] `ofpay_challenge_signing_bytes(challenge)` — **not** `paymentSigningBytes(...)`.
+- [x] `key_id = ofpay_key_id({public_key: <signer pubkey hex>})` — **not**
       `allowanceHash(...)` with fabricated fields.
-- [ ] `public_key_b64` = base64 of the **signer's real** 32-byte public key — **not**
-      `List.generate(32,(i)=>(i*7+13)%256)`.
-- [ ] `proof_b64` = base64 of the real Ed25519 signature over the challenge bytes.
-- [ ] `user_id` (from auth response) and `device_id` (client UUID v4) must be
+- [x] `public_key_b64` = base64 of the signer's real 32-byte public key
+      (`hexToBase64(signer.publicKeyHex)`), now backed by the real Ed25519 key (§B).
+- [x] `proof_b64` = base64 of the real Ed25519 signature over the challenge bytes
+      (signs `hexToBytes(signing_bytes_hex)` with the §B primitive).
+- [x] `user_id` (from auth response) and `device_id` (client UUID v4) must be
       **UUID → 16-byte hex** before going into the Challenge JSON. `Challenge` uses
       `hex_exact(…,16)`, so a dashed UUID string will be rejected.
-- [ ] `challenge` from `GET /devices/challenge` is **standard base64 of 32 bytes** →
+- [x] `challenge` from `GET /devices/challenge` is **standard base64 of 32 bytes** →
       decode to bytes → hex for the JSON.
 
 ---
@@ -83,22 +120,22 @@ Current code calls the **wrong** engine functions and sends a fake key. Fix:
 The maps already use the correct field names (`PaymentDto` / `AllowanceDto` in
 `docs/FFI.md` §7), but the values are placeholders. Populate real values:
 
-- [ ] `chain_context` — read from `GET /config/keys` `.chain_context` (do **not**
+- [x] `chain_context` — read from `GET /config/keys` `.chain_context` (do **not**
       hardcode `"ofpay-devnet"`, here or in `verifyIncomingPayment`).
-- [ ] `issuer_key_id` (hex 8 B) — from the allowance response.
-- [ ] `allowance_id`, `wallet_id`, `device_id` (hex 16 B) — hex of the real UUIDs
+- [x] `issuer_key_id` (hex 8 B) — from the allowance response.
+- [x] `allowance_id`, `wallet_id`, `device_id` (hex 16 B) — hex of the real UUIDs
       (**not** `.padRight(32,'0').substring(0,32)` string hacks).
-- [ ] `nonce` (hex 32 B) — allowance `nonce` is **base64** in the API → decode → hex.
-- [ ] `key_id` / `sender_key_id` (hex 8 B) — from `ofpay_key_id`.
-- [ ] `allowance_hash` (hex 32 B) — from `ofpay_allowance_hash` (or as returned), computed
+- [x] `nonce` (hex 32 B) — allowance `nonce` is **base64** in the API → decode → hex.
+- [x] `key_id` / `sender_key_id` (hex 8 B) — from `ofpay_key_id`.
+- [x] `allowance_hash` (hex 32 B) — from `ofpay_allowance_hash` (or as returned), computed
       over the **same** allowance fields the server signed.
-- [ ] allowance signature — use the real `signature_b64` from the allowance response
+- [x] allowance signature — use the real `signature_b64` from the allowance response
       (base64 → 64 bytes → hex) as `allowance_signature_hex` in `ofpay_encode_qr`; drop
       `"issuer_sig_placeholder"`.
-- [ ] payment signature — native `sign(ofpay_payment_signing_bytes(...))`, then feed the
+- [x] payment signature — native `sign(ofpay_payment_signing_bytes(...))`, then feed the
       64-byte hex to `ofpay_encode_qr(payment, payment_signature_hex, allowance,
       allowance_signature_hex)`.
-- [ ] Byte lengths: `allowance_id 16`, `allowance_nonce 32`, `allowance_hash 32`,
+- [x] Byte lengths: `allowance_id 16`, `allowance_nonce 32`, `allowance_hash 32`,
       `sender_wallet_id 16`, `sender_device_id 16`, `sender_key_id 8`,
       `recipient_wallet_id 16` (all hex). See `docs/FFI.md` §7 tables.
 
@@ -121,30 +158,30 @@ The maps already use the correct field names (`PaymentDto` / `AllowanceDto` in
 
 ---
 
-## F. Deferred Rust item (do after Dart is done)
+## F. Wallet-card verification symbol — **done**
 
-`OFPAYW1` cards carry the recipient device's signature, but there is **no FFI symbol to
-verify it** yet — `ofpay_decode_wallet_id_qr` is preview-only and `ofpay_verify_qr` is for
-payment QRs. When the Dart side is complete, Axiom adds an additive ABI-2 symbol:
+`ofpay_verify_wallet_id_qr({ "qr_hex", "public_key_hex" }) -> { "valid", "wallet_id_hex",
+"device_id_hex", "key_id_hex", "expires_at" }` wraps the engine `verify_wallet_id_qr` and
+is exported under ABI 2 (additive). It checks the card signature *and* the `key_id`
+binding, so a card cannot be replayed under another device's identity. The Dart side uses
+it from `WalletState.readWalletCard()`.
 
-- `ofpay_verify_wallet_id_qr({ "qr_hex", "public_key_hex" }) -> { "valid", "key_id_hex",
-  "expires_at", … }` wrapping the existing engine `verify_wallet_id_qr`.
-
-Until then, a scanned card can be decoded (fields) and the sender device key fetched from
-`/devices/keys/{key_id}`, but its signature binding is not verified offline. If you don't
-need offline card auth for this milestone, item F can stay deferred.
+Also added (additive, same reason): `ofpay_decode_qr` now returns `issuer_key_id_hex` and
+`sender_key_id_hex`, because a receiver has to choose the issuer key out of
+`/config/keys` and fetch the sender key from `/devices/keys/{key_id}` — without those two
+ids the payment could not be verified offline.
 
 ---
 
 ## G. Receive / verify — `lib/state/wallet_state.dart` `verifyIncomingPayment()`
 
-- [ ] Stop passing empty `issuerPublicHex` / `devicePublicHex`. Fill:
+- [x] Stop passing empty `issuerPublicHex` / `devicePublicHex`. Fill:
       `issuer_public_hex` = hex of `/config/keys` key `public_key_b64` (base64→hex);
       `device_public_hex` = hex of `/devices/keys/{key_id}` `public_key_b64`
       (base64→hex).
-- [ ] `expectedChainContext` = `/config/keys` `chain_context` (not hardcoded).
-- [ ] `server_now` stays Unix seconds.
-- [ ] Wallet card QR: replace the custom unsigned `OFPAY_RECV:wallet:device:name` string in
+- [x] `expectedChainContext` = `/config/keys` `chain_context` (not hardcoded).
+- [x] `server_now` stays Unix seconds.
+- [x] Wallet card QR: replace the custom unsigned `OFPAY_RECV:wallet:device:name` string in
       `lib/models/qr_payload.dart` and the receive/scan screens with
       `ofpay_wallet_id_signing_bytes` → native sign → `ofpay_encode_wallet_id_qr`
       (`OFPAYW1`), and `ofpay_decode_wallet_id_qr` to read.
@@ -153,7 +190,12 @@ need offline card auth for this milestone, item F can stay deferred.
 
 ## H. How to verify
 
-- `flutter pub get && flutter analyze && flutter test` must pass (CI `flutter` job).
+- `flutter pub get && dart format --output=none --set-exit-if-changed . && flutter analyze
+  && flutter test` — this is exactly what the CI `flutter` job runs, and all four pass on
+  this tree (20 tests). `flutter test` needs no device and no engine `.so`.
+- `flutter test test/engine_vector_signature_test.dart` on its own is the cheap
+  interoperability check: it fails if the Dart signer ever stops agreeing with the Rust
+  engine's committed signatures.
 - Desktop/native test without a device: `cargo build -p payment-engine-ffi` produces
   `target/debug/libpayment_engine_ffi.so`; set `OFPAY_ENGINE_LIB` to its absolute path so
   `openEngineLibrary()` loads it.
@@ -167,4 +209,12 @@ need offline card auth for this milestone, item F can stay deferred.
 
 - Branch: `feature/a/mobile-integration`. The Rust surface commit is `0d8e1e8` (on top of
   `576f4c9`). **Do not force-push over it**; push Dart commits on top, then open the PR.
-- When Dart is done, ping Axiom for item F (and re-run the Rust audit on the merged tree).
+- Item F (the Rust verification symbol) is done — see §F.
+- One new pub dependency: `cryptography: ^2.9.0` (pure Dart, no platform code) for the
+  Ed25519 primitive in §B. It is the only dependency added; `pubspec.lock` also moved
+  `test_api` / `vector_math` / two transitive entries because Flutter stable 3.14.2 pins
+  them — `flutter pub get` does this upgrade on any machine, so the lock must travel with
+  the change.
+- Formatting: `dart format .` at Flutter stable also re-wrapped two files that were
+  already drifting at `HEAD` (`lib/screens/check_payment_screen.dart`,
+  `test/check_payment_test.dart`). Whitespace only — the CI format step is red without it.
