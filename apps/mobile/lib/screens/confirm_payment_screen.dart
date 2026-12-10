@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+
 import '../core/currency.dart';
 import '../core/theme.dart';
 import '../models/qr_payload.dart';
@@ -52,11 +53,23 @@ class _ConfirmPaymentScreenState extends State<ConfirmPaymentScreen> {
     if (!mounted) return;
 
     // Normal success flow
-    final payload = await widget.walletState.createPaymentPayload(
-      recipientWallet: widget.recipient.walletId,
-      recipientName: widget.recipient.recipientName,
-      amount: widget.amount,
-    );
+    final PaymentQrPayload payload;
+    try {
+      payload = await widget.walletState.createPaymentPayload(
+        recipientWallet: widget.recipient.walletId,
+        recipientName: widget.recipient.recipientName,
+        amount: widget.amount,
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isSigning = false;
+        _authError = e is StateError
+            ? e.message
+            : 'Could not sign this payment. Check the recipient code.';
+      });
+      return;
+    }
 
     widget.walletState.recordOutgoingPayment(
       payload,
@@ -96,10 +109,7 @@ class _ConfirmPaymentScreenState extends State<ConfirmPaymentScreen> {
             const Spacer(),
             Text(
               widget.walletState.isOnline ? 'Online' : 'No network',
-              style: const TextStyle(
-                color: OfpayColors.muted,
-                fontSize: 11,
-              ),
+              style: const TextStyle(color: OfpayColors.muted, fontSize: 11),
             ),
           ],
         ),
@@ -122,16 +132,15 @@ class _ConfirmPaymentScreenState extends State<ConfirmPaymentScreen> {
 
               // Paying card
               OfpayCard(
-                padding:
-                    const EdgeInsets.symmetric(vertical: 18, horizontal: 16),
+                padding: const EdgeInsets.symmetric(
+                  vertical: 18,
+                  horizontal: 16,
+                ),
                 child: Column(
                   children: [
                     const Text(
                       "You're paying",
-                      style: TextStyle(
-                        fontSize: 11,
-                        color: OfpayColors.muted,
-                      ),
+                      style: TextStyle(fontSize: 11, color: OfpayColors.muted),
                     ),
                     const SizedBox(height: 4),
                     Text(
@@ -185,10 +194,7 @@ class _ConfirmPaymentScreenState extends State<ConfirmPaymentScreen> {
                       ),
                     ),
                     const Divider(height: 14),
-                    const OfpayCardRow(
-                      label: 'Fee',
-                      value: 'GH₵ 0.00',
-                    ),
+                    const OfpayCardRow(label: 'Fee', value: 'GH₵ 0.00'),
                     const Divider(height: 14),
                     OfpayCardRow(
                       label: 'Left to spend offline',

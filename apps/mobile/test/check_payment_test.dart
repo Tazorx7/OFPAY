@@ -25,8 +25,7 @@ void main() {
         signature: 'ed25519_sig_valid',
       );
 
-      final result =
-          await walletState.verifyIncomingPayment(payload.encode());
+      final result = await walletState.verifyIncomingPayment(payload.encode());
       expect(result, isTrue);
     });
 
@@ -44,8 +43,7 @@ void main() {
         signature: 'invalid_tampered_signature',
       );
 
-      final result =
-          await walletState.verifyIncomingPayment(payload.encode());
+      final result = await walletState.verifyIncomingPayment(payload.encode());
       expect(result, isFalse);
     });
 
@@ -63,8 +61,7 @@ void main() {
         signature: 'ed25519_sig_valid',
       );
 
-      final result =
-          await walletState.verifyIncomingPayment(payload.encode());
+      final result = await walletState.verifyIncomingPayment(payload.encode());
       expect(result, isFalse);
     });
 
@@ -82,8 +79,7 @@ void main() {
         signature: 'ed25519_sig_valid',
       );
 
-      final result =
-          await walletState.verifyIncomingPayment(payload.encode());
+      final result = await walletState.verifyIncomingPayment(payload.encode());
       expect(result, isFalse);
     });
   });

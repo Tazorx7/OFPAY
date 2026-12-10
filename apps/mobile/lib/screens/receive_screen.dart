@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:qr_flutter/qr_flutter.dart';
+
 import '../core/theme.dart';
 import '../models/qr_payload.dart';
 import '../state/wallet_state.dart';
@@ -30,11 +31,14 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final payload = RecipientQrPayload(
-      walletId: widget.walletState.walletId ?? '',
-      deviceId: widget.walletState.deviceId,
-      recipientName: widget.walletState.userName,
-    );
+    // The wallet card is the signed `OFPAYW1` payload built after enrolment;
+    // the unsigned fallback only covers the pre-enrolment/demo state.
+    final payload = widget.walletState.walletCard ??
+        RecipientQrPayload(
+          walletId: widget.walletState.walletId ?? '',
+          deviceId: widget.walletState.deviceId,
+          recipientName: widget.walletState.userName,
+        );
     final isNormal = _state == _ReceiveState.normal;
 
     return Scaffold(
@@ -51,10 +55,7 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
             const Spacer(),
             Text(
               widget.walletState.isOnline ? 'Online' : 'No network',
-              style: const TextStyle(
-                color: OfpayColors.muted,
-                fontSize: 11,
-              ),
+              style: const TextStyle(color: OfpayColors.muted, fontSize: 11),
             ),
           ],
         ),
@@ -76,17 +77,16 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
               const SizedBox(height: 2),
               const Text(
                 'Ask the sender to scan this code.',
-                style: TextStyle(
-                  fontSize: 11,
-                  color: OfpayColors.muted,
-                ),
+                style: TextStyle(fontSize: 11, color: OfpayColors.muted),
               ),
               const SizedBox(height: 16),
 
               // QR Code Card
               OfpayCard(
-                padding:
-                    const EdgeInsets.symmetric(vertical: 20, horizontal: 16),
+                padding: const EdgeInsets.symmetric(
+                  vertical: 20,
+                  horizontal: 16,
+                ),
                 child: Column(
                   children: [
                     Center(
@@ -166,8 +166,10 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
                     const Expanded(
                       child: Text(
                         'Simulate camera access denied',
-                        style:
-                            TextStyle(fontSize: 11, color: OfpayColors.muted),
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: OfpayColors.muted,
+                        ),
                       ),
                     ),
                   ],
@@ -184,8 +186,10 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
                     const Expanded(
                       child: Text(
                         'Simulate unreadable code',
-                        style:
-                            TextStyle(fontSize: 11, color: OfpayColors.muted),
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: OfpayColors.muted,
+                        ),
                       ),
                     ),
                   ],

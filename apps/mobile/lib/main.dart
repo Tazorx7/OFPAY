@@ -74,7 +74,7 @@ class _OfpayAppState extends State<OfpayApp> {
     }
 
     _deviceSigner = engine != null
-        ? DeviceSigner(storage: const FlutterSecureStorage(), engine: engine)
+        ? DeviceSigner(storage: const FlutterSecureStorage())
         : null;
     _engine = engine;
     _database = database;

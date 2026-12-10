@@ -28,16 +28,10 @@ class LoginRequest {
   final String phoneE164;
   final String password;
 
-  LoginRequest({
-    required this.phoneE164,
-    required this.password,
-  });
+  LoginRequest({required this.phoneE164, required this.password});
 
   Map<String, dynamic> toJson() {
-    return {
-      'phone_e164': phoneE164,
-      'password': password,
-    };
+    return {'phone_e164': phoneE164, 'password': password};
   }
 }
 
@@ -69,16 +63,10 @@ class AllowanceRequest {
   final String deviceId;
   final int amountMinor;
 
-  AllowanceRequest({
-    required this.deviceId,
-    required this.amountMinor,
-  });
+  AllowanceRequest({required this.deviceId, required this.amountMinor});
 
   Map<String, dynamic> toJson() {
-    return {
-      'device_id': deviceId,
-      'amount_minor': amountMinor,
-    };
+    return {'device_id': deviceId, 'amount_minor': amountMinor};
   }
 }
 
@@ -86,16 +74,10 @@ class TransactionSyncItem {
   final String txId;
   final String qrB64;
 
-  TransactionSyncItem({
-    required this.txId,
-    required this.qrB64,
-  });
+  TransactionSyncItem({required this.txId, required this.qrB64});
 
   Map<String, dynamic> toJson() {
-    return {
-      'tx_id': txId,
-      'qr_b64': qrB64,
-    };
+    return {'tx_id': txId, 'qr_b64': qrB64};
   }
 }
 
@@ -103,10 +85,7 @@ class TransactionSyncRequest {
   final String batchId;
   final List<TransactionSyncItem> items;
 
-  TransactionSyncRequest({
-    required this.batchId,
-    required this.items,
-  });
+  TransactionSyncRequest({required this.batchId, required this.items});
 
   Map<String, dynamic> toJson() {
     return {
@@ -120,16 +99,10 @@ class TransactionVerifyRequest {
   final String txId;
   final String qrB64;
 
-  TransactionVerifyRequest({
-    required this.txId,
-    required this.qrB64,
-  });
+  TransactionVerifyRequest({required this.txId, required this.qrB64});
 
   Map<String, dynamic> toJson() {
-    return {
-      'tx_id': txId,
-      'qr_b64': qrB64,
-    };
+    return {'tx_id': txId, 'qr_b64': qrB64};
   }
 }
 
@@ -235,27 +208,56 @@ class AllowanceResponse {
   int get availableMinor => maxAmountMinor; // remaining not tracked by API list
 }
 
+/// A live offline allowance as returned by `POST /allowances` and
+/// `GET /allowances/active` (both use the same shape).
+///
+/// The bytes here are exactly what the issuer signed: they must be kept
+/// verbatim so `ofpay_allowance_hash` over the same fields reproduces the
+/// `allowance_hash` the server will recompute.
 class ActiveAllowance {
   final String allowanceId;
+
+  /// Standard base64 of the 32-byte nonce.
+  final String nonce;
   final int maxAmountMinor;
+  final String mode;
+  final int notBefore;
   final int expiresAt;
+
+  /// Standard base64 of the issuer signature over the allowance bytes.
+  final String signatureB64;
+
+  /// Lower-case hex of the issuer's 8-byte `key_id`.
   final String issuerKeyId;
 
   ActiveAllowance({
     required this.allowanceId,
+    required this.nonce,
     required this.maxAmountMinor,
+    required this.mode,
+    required this.notBefore,
     required this.expiresAt,
+    required this.signatureB64,
     required this.issuerKeyId,
   });
 
   factory ActiveAllowance.fromJson(Map<String, dynamic> json) {
     return ActiveAllowance(
       allowanceId: json['allowance_id'] as String,
+      nonce: json['nonce'] as String,
       maxAmountMinor: json['max_amount_minor'] as int,
+      mode: json['mode'] as String,
+      notBefore: json['not_before'] as int,
       expiresAt: json['expires_at'] as int,
+      signatureB64: json['signature_b64'] as String,
       issuerKeyId: json['issuer_key_id'] as String,
     );
   }
+
+  DateTime get expiryDateTime =>
+      DateTime.fromMillisecondsSinceEpoch(expiresAt * 1000);
+
+  bool get isExpired => DateTime.now().isAfter(expiryDateTime);
 }
 
 class DeviceResponse {
@@ -278,14 +280,49 @@ class DeviceResponse {
   }
 }
 
+/// `GET /devices/keys/{key_id}` — a device public key the caller may not have
+/// met yet. Cached so a payment can be verified while offline.
+class DeviceKeyResponse {
+  final String keyId;
+  final String deviceId;
+
+  /// Standard base64 of the 32-byte Ed25519 public key.
+  final String publicKeyB64;
+  final String status;
+  final DateTime? validFrom;
+  final DateTime? validTo;
+
+  DeviceKeyResponse({
+    required this.keyId,
+    required this.deviceId,
+    required this.publicKeyB64,
+    required this.status,
+    this.validFrom,
+    this.validTo,
+  });
+
+  factory DeviceKeyResponse.fromJson(Map<String, dynamic> json) {
+    return DeviceKeyResponse(
+      keyId: json['key_id'] as String,
+      deviceId: json['device_id'] as String,
+      publicKeyB64: json['public_key_b64'] as String,
+      status: json['status'] as String,
+      validFrom: _parseRfc3339(json['valid_from']),
+      validTo: _parseRfc3339(json['valid_to']),
+    );
+  }
+}
+
+DateTime? _parseRfc3339(Object? value) {
+  if (value is! String || value.isEmpty) return null;
+  return DateTime.tryParse(value);
+}
+
 class ChallengeResponse {
   final String challenge;
   final DateTime expiresAt;
 
-  ChallengeResponse({
-    required this.challenge,
-    required this.expiresAt,
-  });
+  ChallengeResponse({required this.challenge, required this.expiresAt});
 
   factory ChallengeResponse.fromJson(Map<String, dynamic> json) {
     return ChallengeResponse(
@@ -295,20 +332,55 @@ class ChallengeResponse {
   }
 }
 
-class ConfigKeysResponse {
-  final List<String> keys;
-  final List<String> keyIds;
+/// One issuer signing key from `GET /config/keys`.
+class IssuerKey {
+  /// Lower-case hex of the 8-byte `key_id`.
+  final String keyId;
 
-  ConfigKeysResponse({
-    required this.keys,
-    required this.keyIds,
+  /// Standard base64 of the 32-byte Ed25519 public key.
+  final String publicKeyB64;
+  final String algorithm;
+
+  IssuerKey({
+    required this.keyId,
+    required this.publicKeyB64,
+    required this.algorithm,
   });
+
+  factory IssuerKey.fromJson(Map<String, dynamic> json) {
+    return IssuerKey(
+      keyId: json['key_id'] as String,
+      publicKeyB64: json['public_key_b64'] as String,
+      algorithm: json['algorithm'] as String? ?? 'ed25519',
+    );
+  }
+}
+
+/// `GET /config/keys` — the issuer keys plus the chain context every signed
+/// payment must carry. Neither value may be hardcoded in the app.
+class ConfigKeysResponse {
+  final List<IssuerKey> keys;
+
+  /// e.g. `ofpay-devnet`; bound into `ofpay_verify_qr`'s expectation.
+  final String chainContext;
+
+  ConfigKeysResponse({required this.keys, required this.chainContext});
 
   factory ConfigKeysResponse.fromJson(Map<String, dynamic> json) {
     return ConfigKeysResponse(
-      keys: List<String>.from(json['keys'] as List),
-      keyIds: List<String>.from(json['key_ids'] as List),
+      keys: (json['keys'] as List)
+          .map((k) => IssuerKey.fromJson(k as Map<String, dynamic>))
+          .toList(),
+      chainContext: json['chain_context'] as String,
     );
+  }
+
+  /// The issuer key with [keyId], or null when it is not currently published.
+  IssuerKey? keyById(String keyId) {
+    for (final key in keys) {
+      if (key.keyId == keyId) return key;
+    }
+    return null;
   }
 }
 
@@ -342,10 +414,7 @@ class SyncResponse {
   final String batchId;
   final List<SyncItemResult> items;
 
-  SyncResponse({
-    required this.batchId,
-    required this.items,
-  });
+  SyncResponse({required this.batchId, required this.items});
 
   factory SyncResponse.fromJson(Map<String, dynamic> json) {
     return SyncResponse(
@@ -362,11 +431,7 @@ class VerifyResponse {
   final String? txId;
   final String? code;
 
-  VerifyResponse({
-    required this.valid,
-    this.txId,
-    this.code,
-  });
+  VerifyResponse({required this.valid, this.txId, this.code});
 
   factory VerifyResponse.fromJson(Map<String, dynamic> json) {
     return VerifyResponse(
@@ -432,10 +497,7 @@ class TransactionsHistoryResponse {
   final List<TransactionSummary> transactions;
   final String? nextCursor;
 
-  TransactionsHistoryResponse({
-    required this.transactions,
-    this.nextCursor,
-  });
+  TransactionsHistoryResponse({required this.transactions, this.nextCursor});
 
   factory TransactionsHistoryResponse.fromJson(Map<String, dynamic> json) {
     return TransactionsHistoryResponse(

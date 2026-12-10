@@ -42,9 +42,7 @@ class WalletService {
   }
 
   /// Get the caller's active, unexpired allowances.
-  Future<List<ActiveAllowance>> getActiveAllowances({
-    String? deviceId,
-  }) async {
+  Future<List<ActiveAllowance>> getActiveAllowances({String? deviceId}) async {
     final path = deviceId != null
         ? '/allowances/active?device_id=$deviceId'
         : '/allowances/active';
@@ -64,10 +62,7 @@ class WalletService {
   }) async {
     final batchId = _uuid.v4();
     final syncItems = items
-        .map((i) => TransactionSyncItem(
-              txId: i['tx_id']!,
-              qrB64: i['qr_b64']!,
-            ))
+        .map((i) => TransactionSyncItem(txId: i['tx_id']!, qrB64: i['qr_b64']!))
         .toList();
 
     return client.post<SyncResponse>(
@@ -130,18 +125,14 @@ class WalletService {
     );
   }
 
-  /// Get issuer public keys (used for QR verification).
-  Future<List<String>> getIssuerKeys() async {
-    // The API returns GET /config/keys with { "keys": [...], "key_ids": [...] }
-    // but our client's get<T> parses the "data" field. We need to handle
-    // the case where the data field IS the keys object.
-    return client.get<List<String>>(
+  /// Get the issuer signing keys and the server's chain context.
+  ///
+  /// `data = { "keys": [ { "key_id", "public_key_b64", "algorithm" } ],
+  /// "chain_context": "ofpay-devnet" }`.
+  Future<ConfigKeysResponse> getConfigKeys() async {
+    return client.get<ConfigKeysResponse>(
       '/config/keys',
-      (json) {
-        // The data field contains { "keys": [...], "key_ids": [...] }
-        final keys = (json['keys'] as List).cast<String>();
-        return keys;
-      },
+      (json) => ConfigKeysResponse.fromJson(json),
     );
   }
 }

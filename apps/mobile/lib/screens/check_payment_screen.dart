@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+
 import '../core/theme.dart';
 import '../models/qr_payload.dart';
 import '../state/wallet_state.dart';
@@ -37,8 +38,9 @@ class _CheckPaymentScreenState extends State<CheckPaymentScreen> {
 
   Future<void> _loadVerification() async {
     try {
-      final valid = await widget.walletState
-          .verifyIncomingPayment(widget.payload.encode());
+      final valid = await widget.walletState.verifyIncomingPayment(
+        widget.payload.encode(),
+      );
       if (mounted) {
         setState(() {
           _isValid = valid;
@@ -58,7 +60,9 @@ class _CheckPaymentScreenState extends State<CheckPaymentScreen> {
   void _handleAccept() {
     if (_isValid == true) {
       widget.walletState.acceptIncomingPayment(
-          widget.payload.encode(), widget.payload);
+        widget.payload.encode(),
+        widget.payload,
+      );
       widget.onAccepted();
     }
   }
@@ -82,10 +86,7 @@ class _CheckPaymentScreenState extends State<CheckPaymentScreen> {
             const Spacer(),
             Text(
               widget.walletState.isOnline ? 'Online' : 'No network',
-              style: const TextStyle(
-                color: OfpayColors.muted,
-                fontSize: 11,
-              ),
+              style: const TextStyle(color: OfpayColors.muted, fontSize: 11),
             ),
           ],
         ),
@@ -107,18 +108,12 @@ class _CheckPaymentScreenState extends State<CheckPaymentScreen> {
               const SizedBox(height: 2),
               Text(
                 '${payload.amount.formatGhs()} from ${payload.senderName}',
-                style: const TextStyle(
-                  fontSize: 11,
-                  color: OfpayColors.muted,
-                ),
+                style: const TextStyle(fontSize: 11, color: OfpayColors.muted),
               ),
               const SizedBox(height: 14),
 
               // Loading state
-              if (_isLoading)
-                const Center(
-                  child: CircularProgressIndicator(),
-                ),
+              if (_isLoading) const Center(child: CircularProgressIndicator()),
 
               // Error state
               if (_error != null && !_isLoading) ...[

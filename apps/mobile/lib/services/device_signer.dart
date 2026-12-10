@@ -1,31 +1,43 @@
 // lib/services/device_signer.dart
-import 'dart:convert';
+
 import 'dart:typed_data';
 
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:uuid/uuid.dart';
 
-import '../engine/pay_engine.dart';
+import '../core/ed25519.dart';
+import '../core/encoding.dart';
 
-/// Device identity: Ed25519 key generation, secure storage, and signing.
+/// Device identity: secure storage for the device id/key material plus the
+/// signing seam used by enrolment, payments and wallet cards.
 ///
-/// The private key/seed never leaves native storage. Dart only ever sees the
-/// public key and signatures produced by the device signer.
+/// The 32-byte Ed25519 seed lives only in secure storage and is never passed
+/// over the FFI boundary; callers only ever see the 32-byte public key and
+/// 64-byte signatures. The primitive itself lives in `core/ed25519.dart`.
+///
+/// Call sites are already correct: they hand over the exact bytes produced by
+/// `ofpay_challenge_signing_bytes` / `ofpay_payment_signing_bytes` /
+/// `ofpay_wallet_id_signing_bytes` and get a 64-byte signature back.
 class DeviceSigner {
-  DeviceSigner({
-    required this.storage,
-    required this.engine,
-  });
+  DeviceSigner({required this.storage});
 
   final FlutterSecureStorage storage;
-  final PayEngine engine;
 
   static const _deviceIdKey = 'ofpay_device_id';
   static const _publicKeyKey = 'ofpay_device_public_key';
+  static const _keyIdKey = 'ofpay_device_key_id';
   static const _seedKey = 'ofpay_device_seed';
 
-  /// Whether a device key has been enrolled.
-  Future<bool> get isEnrolled => storage.containsKey(key: _deviceIdKey);
+  /// Whether this device has been enrolled with the backend.
+  Future<bool> get isEnrolled => storage.containsKey(key: _keyIdKey);
+
+  /// The 8-byte `key_id` hex recorded at enrolment, if any.
+  Future<String?> get enrolledKeyId => storage.read(key: _keyIdKey);
+
+  /// Records a successful enrolment.
+  Future<void> markEnrolled(String keyIdHex) async {
+    await storage.write(key: _keyIdKey, value: keyIdHex);
+  }
 
   /// The stable device id (UUID v4).
   Future<String> get deviceId async {
@@ -40,47 +52,40 @@ class DeviceSigner {
   Future<String> get publicKeyHex async {
     final existing = await storage.read(key: _publicKeyKey);
     if (existing != null && existing.isNotEmpty) return existing;
-
-    final seed = _generateSeed();
-    await storage.write(key: _seedKey, value: seed);
-
-    // Derive a deterministic public key from the seed for now.
-    // Once §2.1 (ofpay_key_id) is implemented in the engine, replace this
-    // with engine.keyIdHex(publicKeyHex).
-    final publicKey = seed.substring(0, 64);
-    await storage.write(key: _publicKeyKey, value: publicKey);
-    return publicKey;
+    final seed = await _seed();
+    final derived = bytesToHex(await ed25519PublicKeyFromSeed(seed));
+    await storage.write(key: _publicKeyKey, value: derived);
+    return derived;
   }
 
-  /// Sign arbitrary bytes with the device key. Returns 64-byte signature (hex).
+  /// Sign arbitrary bytes with the device key. Returns a 64-byte signature
+  /// (hex), which is what `ofpay_*_signature_hex` fields expect.
   Future<String> sign(Uint8List bytes) async {
-    final seedHex = await storage.read(key: _seedKey);
-    if (seedHex == null) throw StateError('Device not enrolled');
-
-    // Deterministic placeholder signature until the native signer plugin
-    // (§2.3) provides a real sign function.
-    final sigInput = {
-      'schema_version': 1,
-      'message': base64.encode(bytes),
-      'seed': seedHex,
-    };
-    final result = engine.allowanceHash(sigInput);
-    return result['allowance_hash_hex']?.toString() ?? '00' * 32;
+    final seed = await _seed();
+    return bytesToHex(await ed25519Sign(seed: seed, message: bytes));
   }
 
-  /// Delete the device key (rotation/revocation cleanup).
+  /// Delete the device key material (rotation/revocation cleanup).
   Future<void> delete() async {
     await storage.delete(key: _deviceIdKey);
     await storage.delete(key: _publicKeyKey);
+    await storage.delete(key: _keyIdKey);
     await storage.delete(key: _seedKey);
   }
 
-  String _generateSeed() {
-    final bytes = List<int>.generate(32, (i) => (i * 7 + 13) % 256);
-    return _hexEncode(bytes);
-  }
-
-  String _hexEncode(List<int> bytes) {
-    return bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+  /// The device seed (32 bytes), created on first use.
+  Future<Uint8List> _seed() async {
+    final existing = await storage.read(key: _seedKey);
+    if (existing != null && existing.isNotEmpty) {
+      final seed = hexToBytes(existing);
+      if (seed.length == ed25519SeedBytes) return seed;
+      // Stored material of the wrong length cannot be a valid Ed25519 seed;
+      // treat it as missing rather than signing with something derived from it.
+      await storage.delete(key: _seedKey);
+      await storage.delete(key: _publicKeyKey);
+    }
+    final seed = generateEd25519Seed();
+    await storage.write(key: _seedKey, value: bytesToHex(seed));
+    return seed;
   }
 }

@@ -33,4 +33,16 @@ class DeviceService {
       (json) => DeviceResponse.fromJson(json),
     );
   }
+
+  /// Fetch another device's public key by `key_id`.
+  ///
+  /// This is how a receiver obtains a sender's key it has never met, so it can
+  /// verify the payment offline afterwards. Throws [ApiException] with status
+  /// 404 when the key is unknown.
+  Future<DeviceKeyResponse> getDeviceKey(String keyId) async {
+    return client.get<DeviceKeyResponse>(
+      '/devices/keys/$keyId',
+      (json) => DeviceKeyResponse.fromJson(json),
+    );
+  }
 }

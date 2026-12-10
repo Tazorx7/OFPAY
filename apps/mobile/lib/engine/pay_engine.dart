@@ -68,8 +68,7 @@ final class PayEngine {
 
   // ---- decode / verify -----------------------------------------------------
 
-  Map<String, dynamic> decodeQr(String qrHex) =>
-      _plainJson(_b.decodeQr, qrHex);
+  Map<String, dynamic> decodeQr(String qrHex) => _plainJson(_b.decodeQr, qrHex);
 
   Map<String, dynamic> verifyQr({
     required String qrHex,
@@ -85,6 +84,71 @@ final class PayEngine {
         'server_now': serverNow,
         'expected_chain_context': expectedChainContext,
       });
+
+  // ---- device identity / wallet card (ABI 2 additions) ----------------------
+
+  /// 8-byte `key_id` hex of an Ed25519 public key (the id the API stores).
+  String keyId(String publicKeyHex) =>
+      _json(_b.keyId, {'public_key': publicKeyHex})['key_id_hex'] as String;
+
+  /// `ofpay/challenge/v1` bytes to sign for device enrolment or rotation.
+  String challengeSigningBytesHex(Map<String, Object?> challenge) =>
+      _json(_b.challengeSigningBytes, challenge)['signing_bytes_hex'] as String;
+
+  /// `ofpay/wallet-id/v1` bytes the recipient signs for its wallet card.
+  String walletIdSigningBytesHex(Map<String, Object?> walletId) =>
+      _json(_b.walletIdSigningBytes, walletId)['signing_bytes_hex'] as String;
+
+  /// Encodes a signed `OFPAYW1` wallet card and returns its hex.
+  String encodeWalletIdQrHex({
+    required Map<String, Object?> walletId,
+    required String signatureHex,
+  }) =>
+      _json(_b.encodeWalletIdQr, {
+        ...walletId,
+        'signature_hex': signatureHex,
+      })['qr_hex'] as String;
+
+  /// Decodes an `OFPAYW1` wallet card without verifying it (preview only).
+  Map<String, dynamic> decodeWalletIdQr(String qrHex) =>
+      _plainJson(_b.decodeWalletIdQr, qrHex);
+
+  /// Verifies an `OFPAYW1` wallet card against the recipient device key.
+  ///
+  /// Returns the decoded card fields (`wallet_id_hex`, `device_id_hex`,
+  /// `key_id_hex`, `expires_at`, `valid`) or throws [PayEngineException].
+  Map<String, dynamic> verifyWalletIdQr({
+    required String qrHex,
+    required String publicKeyHex,
+  }) =>
+      _json(_b.verifyWalletIdQr, {
+        'qr_hex': qrHex,
+        'public_key_hex': publicKeyHex,
+      });
+
+  // ---- hex conveniences ----------------------------------------------------
+
+  String paymentSigningBytesHex(Map<String, Object?> payment) =>
+      paymentSigningBytes(payment)['signing_bytes_hex'] as String;
+
+  String allowanceHashHex(Map<String, Object?> allowance) =>
+      allowanceHash(allowance)['allowance_hash_hex'] as String;
+
+  String txIdHex(Map<String, Object?> payment) =>
+      txIdFromPayment(payment)['tx_id'] as String;
+
+  String encodeQrHex({
+    required Map<String, Object?> payment,
+    required String paymentSignatureHex,
+    required Map<String, Object?> allowance,
+    required String allowanceSignatureHex,
+  }) =>
+      encodeQr(
+        payment: payment,
+        paymentSignatureHex: paymentSignatureHex,
+        allowance: allowance,
+        allowanceSignatureHex: allowanceSignatureHex,
+      )['qr_hex'] as String;
 
   // ---- plumbing ------------------------------------------------------------
 

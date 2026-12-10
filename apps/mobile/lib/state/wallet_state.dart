@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 
 import '../core/api_client.dart';
 import '../core/currency.dart';
+import '../core/encoding.dart';
 import '../engine/pay_engine.dart';
 import '../models/allowance.dart';
 import '../models/api_models.dart';
@@ -29,7 +30,6 @@ class WalletState extends ChangeNotifier {
   final OfpayDatabase? database;
 
   bool get _useApi => authService != null && walletService != null;
-  bool get _useEngine => engine != null;
 
   // --- Identity -----------------------------------------------------------
   String? _userId;
@@ -70,6 +70,32 @@ class WalletState extends ChangeNotifier {
   OfflineAllowance get allowance => _allowance;
 
   bool get isExpired => _allowance.isExpired;
+
+  // --- Server config (issuer keys + chain context) ------------------------
+  List<IssuerKey> _issuerKeys = const [];
+  String _chainContext = '';
+
+  /// The issuer keys currently published by `GET /config/keys`.
+  List<IssuerKey> get issuerKeys => List.unmodifiable(_issuerKeys);
+
+  /// The chain context every signed payment must carry, as reported by the
+  /// server. Empty until the first successful `/config/keys` fetch.
+  String get chainContext => _chainContext;
+
+  // --- Wallet card (OFPAYW1) ----------------------------------------------
+  RecipientQrPayload? _walletCard;
+  String? _walletCardError;
+
+  /// The signed wallet card this device publishes, or null until it can be
+  /// built (no engine / not enrolled / no wallet id).
+  RecipientQrPayload? get walletCard => _walletCard;
+  String? get walletCardError => _walletCardError;
+
+  // --- Cached verification keys -------------------------------------------
+  /// `key_id` (hex) -> 32-byte Ed25519 public key (hex), so a payment can be
+  /// verified while offline after the key was fetched once.
+  final Map<String, String> _deviceKeyHex = {};
+  final Map<String, String> _issuerKeyHex = {};
 
   // --- Transactions -------------------------------------------------------
   final List<Transaction> _transactions = [];
@@ -203,71 +229,60 @@ class WalletState extends ChangeNotifier {
       _error = 'Device services not configured';
       return;
     }
+    final engine = this.engine;
+    if (engine == null) {
+      _error = 'Payment engine unavailable';
+      return;
+    }
     _setLoading(true);
     _error = null;
     try {
+      final userId = _userId;
+      if (userId == null) throw StateError('Not signed in');
+
       final devId = await deviceSigner!.deviceId;
-      final pubKey = await deviceSigner!.publicKeyHex;
       _deviceId = devId;
 
-      // 1. Get challenge
+      // The key pair stays in native/secure storage: Dart only ever sees the
+      // 32-byte public key and signatures.
+      final publicKeyHex = await deviceSigner!.publicKeyHex;
+      final keyIdHex = engine.keyId(publicKeyHex);
+
+      // 1. One-time challenge (standard base64 of a 32-byte nonce).
       final challenge = await deviceService!.getChallenge();
 
-      // 2. Build challenge JSON for engine signing bytes
-      final challengeJson = {
+      // 2. The `ofpay/challenge/v1` bytes. Ids travel as raw 16 bytes, so a
+      //    dashed UUID must be stripped before it reaches the engine.
+      final challengeJson = <String, Object?>{
         'schema_version': 1,
-        'user_id': _userId ?? '',
-        'device_id': devId,
-        'public_key': pubKey,
-        'challenge': challenge.challenge,
+        'user_id': uuidToHex16(userId),
+        'device_id': uuidToHex16(devId),
+        'public_key': publicKeyHex,
+        'challenge': base64ToHex(challenge.challenge),
       };
+      final signingHex = engine.challengeSigningBytesHex(challengeJson);
 
-      // 3. Get signing bytes from engine (sync call)
-      final signingBytes =
-          engine?.paymentSigningBytes(challengeJson) ??
-              {'signing_bytes_hex': ''};
-      final signingHex = signingBytes['signing_bytes_hex'] as String? ?? '';
+      // 3. Sign exactly those bytes — never the hex spelling of them.
+      final proofHex = await deviceSigner!.sign(hexToBytes(signingHex));
 
-      // 4. Sign with device key
-      final proof = await deviceSigner!.sign(utf8.encode(signingHex));
-
-      // 5. Compute key_id via engine (sync call)
-      final keyIdResult = engine?.allowanceHash({
-            'schema_version': 1,
-            'issuer_key_id': '00000000',
-            'allowance_id': pubKey.substring(0, 32),
-            'nonce': pubKey.substring(32, 64),
-            'wallet_id': pubKey.substring(0, 32),
-            'device_id': pubKey.substring(0, 32),
-            'key_id': pubKey.substring(56, 72),
-            'max_amount_minor': 0,
-            'currency': 'GHS',
-            'not_before': 0,
-            'expires_at': 0,
-            'mode': 'single_use',
-          }) ??
-          {};
-      final keyId = keyIdResult['allowance_hash_hex'] as String? ??
-          pubKey.substring(56, 72);
-
-      // 6. Register device
+      // 4. Register the key with its proof of possession.
       await deviceService!.registerDevice(
         deviceId: devId,
-        keyId: keyId,
-        publicKeyB64: base64Encode(
-          List<int>.generate(32, (i) => (i * 7 + 13) % 256),
-        ),
-        proofB64: base64Encode(utf8.encode(proof)),
+        keyId: keyIdHex,
+        publicKeyB64: hexToBase64(publicKeyHex),
+        proofB64: hexToBase64(proofHex),
       );
 
-      // 7. Persist device
+      // 5. Remember the key and persist the device row.
+      await deviceSigner!.markEnrolled(keyIdHex);
+      _deviceKeyHex[keyIdHex] = publicKeyHex;
       await database?.upsertDevice(
         deviceId: devId,
         keyAlias: 'device_key_1',
-        keyId: keyId,
+        keyId: keyIdHex,
         counter: 0,
       );
-
+      await _buildWalletCard();
       notifyListeners();
     } on ApiException catch (e) {
       _error = e.message;
@@ -280,6 +295,87 @@ class WalletState extends ChangeNotifier {
     }
   }
 
+  /// Builds (and signs) this device's `OFPAYW1` wallet card so peers can scan
+  /// the wallet instead of typing an id.
+  Future<void> _buildWalletCard() async {
+    final engine = this.engine;
+    final signer = deviceSigner;
+    final walletId = _walletId;
+    if (engine == null ||
+        signer == null ||
+        walletId == null ||
+        _deviceId.isEmpty) {
+      return;
+    }
+    try {
+      final publicKeyHex = await signer.publicKeyHex;
+      final keyIdHex = engine.keyId(publicKeyHex);
+      final expiresAt =
+          DateTime.now().add(const Duration(days: 7)).millisecondsSinceEpoch ~/
+              1000;
+      final cardJson = <String, Object?>{
+        'schema_version': 1,
+        'wallet_id': uuidToHex16(walletId),
+        'device_id': uuidToHex16(_deviceId),
+        'key_id': keyIdHex,
+        'expires_at': expiresAt,
+      };
+      final signingHex = engine.walletIdSigningBytesHex(cardJson);
+      final signatureHex = await signer.sign(hexToBytes(signingHex));
+      final qrHex = engine.encodeWalletIdQrHex(
+        walletId: cardJson,
+        signatureHex: signatureHex,
+      );
+      _walletCard = RecipientQrPayload(
+        walletId: walletId,
+        deviceId: _deviceId,
+        recipientName: _userName,
+        keyIdHex: keyIdHex,
+        expiresAt: expiresAt,
+        qrHex: qrHex,
+      );
+      _walletCardError = null;
+      _deviceKeyHex[keyIdHex] = publicKeyHex;
+    } catch (e) {
+      _walletCardError = e.toString();
+    }
+  }
+
+  /// Decodes and verifies a scanned `OFPAYW1` wallet card.
+  ///
+  /// The recipient's device key is fetched from `GET /devices/keys/{key_id}`
+  /// and cached, so scanning the same wallet offline later still works.
+  /// Returns null when the card is malformed or its signature does not bind to
+  /// the published device key.
+  Future<RecipientQrPayload?> readWalletCard(String raw) async {
+    final engine = this.engine;
+    if (engine == null) return RecipientQrPayload.decode(raw);
+    try {
+      final fields = engine.decodeWalletIdQr(raw);
+      final keyIdHex = fields['key_id_hex'] as String;
+      final publicKeyHex = await _devicePublicKeyHex(keyIdHex);
+      if (publicKeyHex == null) {
+        _error = 'Unknown recipient device key';
+        return null;
+      }
+      final verified = engine.verifyWalletIdQr(
+        qrHex: raw,
+        publicKeyHex: publicKeyHex,
+      );
+      if (verified['valid'] != true) return null;
+      return RecipientQrPayload.fromCard(
+        walletIdHex: verified['wallet_id_hex'] as String,
+        deviceIdHex: verified['device_id_hex'] as String,
+        keyIdHex: verified['key_id_hex'] as String,
+        expiresAt: verified['expires_at'] as int,
+        qrHex: raw,
+      );
+    } catch (e) {
+      _error = e.toString();
+      return null;
+    }
+  }
+
   // -----------------------------------------------------------------------
   // Wallet data (API)
   // -----------------------------------------------------------------------
@@ -289,11 +385,79 @@ class WalletState extends ChangeNotifier {
     try {
       final wallet = await walletService!.getWallet();
       _walletBalance = Pesewas(wallet.availableMinor);
+      await _loadConfig();
+      await _ensureDeviceReady();
       _loadAllowances();
       _loadTransactions();
     } catch (e) {
       _error = e.toString();
     }
+  }
+
+  /// Fetches the issuer keys and chain context. Both are server-owned: the app
+  /// must never hardcode `chain_context`.
+  Future<void> _loadConfig() async {
+    if (!_useApi) return;
+    try {
+      final config = await walletService!.getConfigKeys();
+      _issuerKeys = config.keys;
+      _chainContext = config.chainContext;
+      for (final key in config.keys) {
+        _issuerKeyHex[key.keyId] = base64ToHex(key.publicKeyB64);
+      }
+    } catch (_) {
+      // Leave the cache empty; verification reports a clear error instead.
+    }
+  }
+
+  /// Enrols the device the first time and keeps the wallet card fresh.
+  Future<void> _ensureDeviceReady() async {
+    if (!_useApi || deviceSigner == null || deviceService == null) return;
+    try {
+      _deviceId = await deviceSigner!.deviceId;
+      if (await deviceSigner!.isEnrolled) {
+        await _buildWalletCard();
+      } else {
+        await enrolDevice();
+      }
+    } catch (_) {
+      // Enrolment failures surface through `_error`; the online app still works.
+    }
+  }
+
+  /// `key_id` hex of this device's signing key (`''` without an engine).
+  Future<String> _senderKeyIdHex() async {
+    final engine = this.engine;
+    final signer = deviceSigner;
+    if (engine == null || signer == null) return '';
+    return engine.keyId(await signer.publicKeyHex);
+  }
+
+  /// 32-byte public key (hex) for [keyIdHex], from cache or `/devices/keys`.
+  Future<String?> _devicePublicKeyHex(String keyIdHex) async {
+    final cached = _deviceKeyHex[keyIdHex];
+    if (cached != null) return cached;
+    if (deviceService == null) return null;
+    try {
+      final key = await deviceService!.getDeviceKey(keyIdHex);
+      final hex = base64ToHex(key.publicKeyB64);
+      _deviceKeyHex[keyIdHex] = hex;
+      return hex;
+    } on ApiException catch (e) {
+      _error = e.message;
+      return null;
+    } on NetworkException catch (e) {
+      _error = e.message;
+      return null;
+    }
+  }
+
+  /// 32-byte issuer key (hex) for [keyIdHex], from cache or `/config/keys`.
+  Future<String?> _issuerPublicKeyHex(String keyIdHex) async {
+    final cached = _issuerKeyHex[keyIdHex];
+    if (cached != null) return cached;
+    await _loadConfig();
+    return _issuerKeyHex[keyIdHex];
   }
 
   Future<void> _loadAllowances() async {
@@ -308,8 +472,13 @@ class WalletState extends ChangeNotifier {
           id: a.allowanceId,
           maxAmount: Pesewas(a.maxAmountMinor),
           spentAmount: Pesewas.zero,
-          expiry: DateTime.fromMillisecondsSinceEpoch(a.expiresAt * 1000),
+          expiry: a.expiryDateTime,
           deviceId: _deviceId,
+          nonceB64: a.nonce,
+          signatureB64: a.signatureB64,
+          issuerKeyId: a.issuerKeyId,
+          notBefore: a.notBefore,
+          mode: a.mode,
         );
         await database?.upsertAllowance(_allowance);
       }
@@ -324,9 +493,7 @@ class WalletState extends ChangeNotifier {
       final history = await walletService!.getTransactions(limit: 20);
       _transactions
         ..clear()
-        ..addAll(
-          history.transactions.map((t) => _transactionFromSummary(t)),
-        );
+        ..addAll(history.transactions.map((t) => _transactionFromSummary(t)));
     } catch (e) {
       _error = e.toString();
     }
@@ -363,10 +530,13 @@ class WalletState extends ChangeNotifier {
         spentAmount: Pesewas.zero,
         expiry: response.expiryDateTime,
         deviceId: _deviceId,
+        nonceB64: response.nonce,
+        signatureB64: response.signatureB64,
+        issuerKeyId: response.issuerKeyId,
+        notBefore: response.notBefore,
+        mode: response.mode,
       );
-      _walletBalance = Pesewas(
-        _walletBalance.amount - response.maxAmountMinor,
-      );
+      _walletBalance = Pesewas(_walletBalance.amount - response.maxAmountMinor);
       await database?.upsertAllowance(_allowance);
       notifyListeners();
     } on ApiException catch (e) {
@@ -384,106 +554,177 @@ class WalletState extends ChangeNotifier {
   // Payment flow (WP-5, WP-6, WP-9)
   // -----------------------------------------------------------------------
 
-  /// Create a signed payment payload and QR using the engine.
+  /// Create a signed payment QR with the engine.
+  ///
+  /// Every input comes from either the issuer-signed allowance (nonce, ids,
+  /// bounds) or the server (`chain_context`); the signature is produced by the
+  /// device signer over the engine's signing bytes. Dart never builds canonical
+  /// CBOR and never hashes.
   Future<PaymentQrPayload> createPaymentPayload({
     required String recipientWallet,
     required String recipientName,
     required Pesewas amount,
   }) async {
     if (_deviceId.isEmpty) throw StateError('No device registered');
-    if (_walletId == null) throw StateError('No wallet');
+    final walletId = _walletId;
+    if (walletId == null) throw StateError('No wallet');
+
+    final engine = this.engine;
+    final signer = deviceSigner;
+    if (engine == null || signer == null || !_allowance.isSigned) {
+      return _createUnsignedPayload(
+        recipientWallet: recipientWallet,
+        amount: amount,
+      );
+    }
+
+    final String recipientHex;
+    try {
+      recipientHex = uuidToHex16(recipientWallet);
+    } on FormatException {
+      throw StateError('Recipient wallet id is not a valid OFPAY wallet');
+    }
+
+    if (_chainContext.isEmpty) await _loadConfig();
+    if (_chainContext.isEmpty) {
+      throw StateError(
+        'Chain context unavailable; connect to the network once',
+      );
+    }
 
     final counter = await database?.incrementCounter() ?? 1;
     final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final senderKeyId = await _senderKeyIdHex();
 
-    // Reconstruct allowance for binding
-    final allowanceJson = {
+    // The allowance exactly as the issuer signed it.
+    final allowanceJson = _allowance.toEngineJson(
+      walletIdHex: uuidToHex16(walletId),
+      deviceIdHex: uuidToHex16(_deviceId),
+      keyIdHex: senderKeyId,
+    );
+    final allowanceHash = engine.allowanceHashHex(allowanceJson);
+
+    final paymentJson = <String, Object?>{
       'schema_version': 1,
-      'issuer_key_id': '',
-      'allowance_id': _allowance.id,
-      'nonce': '',
-      'wallet_id': _walletId!,
-      'device_id': _deviceId,
-      'key_id': '',
-      'max_amount_minor': _allowance.maxAmount.amount,
-      'currency': 'GHS',
-      'not_before': now - 60,
-      'expires_at': _allowance.expiry.millisecondsSinceEpoch ~/ 1000,
-      'mode': 'multi_spend',
-    };
-
-    final allowanceHashResult =
-        engine?.allowanceHash(allowanceJson) ?? {};
-    final allowanceHash =
-        allowanceHashResult['allowance_hash_hex'] as String? ?? '';
-
-    final paymentJson = {
-      'schema_version': 1,
-      'allowance_id': _allowance.id.padRight(32, '0').substring(0, 32),
-      'allowance_nonce': '',
+      'allowance_id': uuidToHex16(_allowance.id),
+      'allowance_nonce': base64ToHex(_allowance.nonceB64),
       'allowance_hash': allowanceHash,
-      'sender_wallet_id': _walletId!.padRight(32, '0').substring(0, 32),
-      'sender_device_id': _deviceId.padRight(32, '0').substring(0, 32),
-      'sender_key_id': '',
-      'recipient_wallet_id': recipientWallet.padRight(32, '0').substring(0, 32),
+      'sender_wallet_id': uuidToHex16(walletId),
+      'sender_device_id': uuidToHex16(_deviceId),
+      'sender_key_id': senderKeyId,
+      'recipient_wallet_id': recipientHex,
       'amount_minor': amount.amount,
       'currency': 'GHS',
       'counter': counter,
       'created_at_device': now,
       'expires_at': now + 3600,
-      'chain_context': 'ofpay-devnet',
+      'chain_context': _chainContext,
     };
 
-    final signingBytes =
-        engine?.paymentSigningBytes(paymentJson) ?? {};
-    final signingHex = signingBytes['signing_bytes_hex'] as String? ?? '';
-
-    final signature = await deviceSigner?.sign(utf8.encode(signingHex)) ??
-        'ed25519_sig_placeholder';
-
-    final qrResult = engine?.encodeQr(
+    final signingHex = engine.paymentSigningBytesHex(paymentJson);
+    final signatureHex = await signer.sign(hexToBytes(signingHex));
+    final qrHex = engine.encodeQrHex(
       payment: paymentJson,
-      paymentSignatureHex: signature,
+      paymentSignatureHex: signatureHex,
       allowance: allowanceJson,
-      allowanceSignatureHex: 'issuer_sig_placeholder',
-    ) ?? {};
-    final qrHex = qrResult['qr_hex'] as String? ?? '';
-
-    final txId = 'tx_${DateTime.now().millisecondsSinceEpoch.toRadixString(16)}';
+      allowanceSignatureHex: base64ToHex(_allowance.signatureB64),
+    );
+    final txId = engine.txIdHex(paymentJson);
 
     final payload = PaymentQrPayload(
       transactionId: txId,
-      senderWallet: _walletId!,
+      senderWallet: walletId,
       senderDevice: _deviceId,
       senderName: _userName,
       recipientWallet: recipientWallet,
       amount: amount,
       allowanceId: _allowance.id,
       counter: counter,
-      timestamp: DateTime.now(),
-      signature: signature,
+      timestamp: DateTime.fromMillisecondsSinceEpoch(now * 1000),
+      signature: signatureHex,
+      qrHex: qrHex,
     );
 
-    // Persist outgoing payment
+    // Persist the outgoing payment (the API wants base64 of the QR bytes).
     await database?.insertOutgoing(
       txId: txId,
-      qrB64: base64Encode(utf8.encode(qrHex)),
+      qrB64: _qrB64(payload),
       paymentJson: jsonEncode(paymentJson),
     );
 
     return payload;
   }
 
-  /// Verify an incoming payment QR via the engine (offline).
+  /// Demo fallback when there is no engine or no signed allowance yet.
+  Future<PaymentQrPayload> _createUnsignedPayload({
+    required String recipientWallet,
+    required Pesewas amount,
+  }) async {
+    final counter = await database?.incrementCounter() ?? 1;
+    final now = DateTime.now();
+    return PaymentQrPayload(
+      transactionId: 'tx_${now.millisecondsSinceEpoch.toRadixString(16)}',
+      senderWallet: _walletId ?? '',
+      senderDevice: _deviceId,
+      senderName: _userName,
+      recipientWallet: recipientWallet,
+      amount: amount,
+      allowanceId: _allowance.id,
+      counter: counter,
+      timestamp: now,
+      signature: '',
+    );
+  }
+
+  /// Base64 of raw QR content: hex bytes for a signed QR, UTF-8 for the
+  /// legacy demo string.
+  String _qrB64Raw(String raw) =>
+      raw.startsWith('OFPAY_PAY:') || raw.startsWith('OFPAY_RECV:')
+          ? base64Encode(utf8.encode(raw))
+          : base64Encode(hexToBytes(raw));
+
+  /// Base64 of the QR bytes, as `POST /transactions/sync` expects.
+  String _qrB64(PaymentQrPayload payload) => payload.qrHex.isNotEmpty
+      ? base64Encode(hexToBytes(payload.qrHex))
+      : base64Encode(utf8.encode(payload.encode()));
+
+  /// Verify an incoming payment QR offline with the engine.
+  ///
+  /// The issuer key is selected from the cached `/config/keys` set by the
+  /// `key_id` inside the signed allowance, and the sender key is fetched once
+  /// from `/devices/keys/{key_id}` and cached, so repeat payments verify with
+  /// no network.
   Future<bool> verifyIncomingPayment(String qrHex) async {
-    if (_useEngine) {
+    final engine = this.engine;
+    if (engine != null) {
       try {
-        final result = engine!.verifyQr(
+        final preview = engine.decodeQr(qrHex);
+        final issuerKeyId = preview['issuer_key_id_hex'] as String;
+        final senderKeyId = preview['sender_key_id_hex'] as String;
+
+        if (_chainContext.isEmpty) await _loadConfig();
+        if (_chainContext.isEmpty) {
+          _error = 'Chain context unavailable; connect to the network once';
+          return false;
+        }
+
+        final issuerHex = await _issuerPublicKeyHex(issuerKeyId);
+        if (issuerHex == null) {
+          _error = 'Unknown issuer key $issuerKeyId';
+          return false;
+        }
+        final deviceHex = await _devicePublicKeyHex(senderKeyId);
+        if (deviceHex == null) {
+          _error = 'Unknown sender device key $senderKeyId';
+          return false;
+        }
+
+        final result = engine.verifyQr(
           qrHex: qrHex,
-          issuerPublicHex: '',
-          devicePublicHex: '',
+          issuerPublicHex: issuerHex,
+          devicePublicHex: deviceHex,
           serverNow: DateTime.now().millisecondsSinceEpoch ~/ 1000,
-          expectedChainContext: 'ofpay-devnet',
+          expectedChainContext: _chainContext,
         );
         return result['tx_id'] != null;
       } catch (e) {
@@ -548,10 +789,7 @@ class WalletState extends ChangeNotifier {
       try {
         await walletService!.syncTransactions(
           items: [
-            {
-              'tx_id': payload.transactionId,
-              'qr_b64': payload.encode(),
-            },
+            {'tx_id': payload.transactionId, 'qr_b64': _qrB64(payload)},
           ],
         );
         await database?.updateOutgoingState(
@@ -579,10 +817,7 @@ class WalletState extends ChangeNotifier {
       try {
         await walletService!.syncTransactions(
           items: [
-            {
-              'tx_id': payload.transactionId,
-              'qr_b64': payload.encode(),
-            },
+            {'tx_id': payload.transactionId, 'qr_b64': _qrB64(payload)},
           ],
         );
       } catch (e) {
@@ -617,7 +852,7 @@ class WalletState extends ChangeNotifier {
     );
     await database?.insertIncoming(
       txId: payload.transactionId,
-      qrB64: qrHex,
+      qrB64: _qrB64Raw(qrHex),
       amountMinor: payload.amount.amount,
       senderWalletId: payload.senderWallet,
       senderDeviceId: payload.senderDevice,
