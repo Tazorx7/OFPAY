@@ -12,10 +12,15 @@ class PayScreen extends StatefulWidget {
   final void Function(Pesewas amount, RecipientQrPayload recipient) onContinue;
   final VoidCallback onCancel;
 
+  /// Opens the camera scanner and returns the verified wallet card, or null
+  /// on cancel.
+  final Future<RecipientQrPayload?> Function() onScan;
+
   const PayScreen({
     super.key,
     required this.walletState,
     required this.onContinue,
+    required this.onScan,
     required this.onCancel,
   });
 
@@ -30,18 +35,16 @@ class _PayScreenState extends State<PayScreen> {
   RecipientQrPayload? _scannedRecipient;
   String? _errorMessage;
 
-  @override
-  void initState() {
-    super.initState();
-    // Default simulated scanned recipient as shown in LaTeX spec
-    _scannedRecipient = const RecipientQrPayload(
-      walletId: 'w_ama_c91e',
-      deviceId: 'ama_7f3ac91e4b82',
-      recipientName: 'Ama Asante',
-    );
-  }
-
   Pesewas get _enteredAmount => Pesewas.parse(_amountController.text);
+
+  Future<void> _scanRecipient() async {
+    final recipient = await widget.onScan();
+    if (recipient == null || !mounted) return;
+    setState(() {
+      _scannedRecipient = recipient;
+      _errorMessage = null;
+    });
+  }
 
   void _validateAndContinue() {
     setState(() => _errorMessage = null);
@@ -172,17 +175,7 @@ class _PayScreenState extends State<PayScreen> {
 
               // Scanner / Scanned Recipient Card
               InkWell(
-                onTap: () {
-                  // Simulate toggling or scanning
-                  setState(() {
-                    _scannedRecipient = const RecipientQrPayload(
-                      walletId: 'w_ama_c91e',
-                      deviceId: 'ama_7f3ac91e4b82',
-                      recipientName: 'Ama Asante',
-                    );
-                    _errorMessage = null;
-                  });
-                },
+                onTap: _scanRecipient,
                 borderRadius: BorderRadius.circular(OfpayRadius.card),
                 child: OfpayCard(
                   padding:

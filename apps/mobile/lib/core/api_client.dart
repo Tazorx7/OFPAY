@@ -64,6 +64,12 @@ class ApiClient {
 
   String? _authToken;
 
+  /// Called with `meta.server_time` from every response, success or error.
+  ///
+  /// The app wires this to `WalletState.recordServerTime` so the server clock
+  /// is persisted for offline verification (A4).
+  void Function(DateTime serverTime)? onServerTime;
+
   ApiClient({
     http.Client? client,
     String? baseUrl,
@@ -183,8 +189,16 @@ class ApiClient {
       );
     }
 
-    // meta (request_id, server_time) is available for clients that want to
-    // sync their clock with the server; parsed but not yet used by the UI.
+    // `meta.server_time` is present on success, error and idempotent replay
+    // responses; record it before branching so failures advance the clock too.
+    final meta = json['meta'];
+    if (meta is Map<String, dynamic>) {
+      final raw = meta['server_time'];
+      if (raw is String) {
+        final serverTime = DateTime.tryParse(raw);
+        if (serverTime != null) onServerTime?.call(serverTime);
+      }
+    }
 
     // Error envelope
     if (json.containsKey('error')) {

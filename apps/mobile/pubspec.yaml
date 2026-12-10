@@ -11,7 +11,9 @@ dependencies:
   flutter:
     sdk: flutter
   intl: ^0.20.3
+  qr: ^3.0.3
   qr_flutter: ^4.1.0
+  mobile_scanner: ^7.5.0
   http: ^1.2.0
   shared_preferences: ^2.2.2
   uuid: ^4.4.0

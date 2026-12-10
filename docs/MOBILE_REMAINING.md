@@ -20,8 +20,8 @@ unclaimed row in a PR or issue first (`CONTRIBUTING.md`: claim only after group 
 | --- | --- |
 | Engine, FFI (ABI 2), API, DB, notary | Done, tested (`cargo test --workspace`, `forge test`) |
 | App wiring | Done: 10 screens, 17 FFI symbols, Ed25519 device key, enrolment/rotation, allowance, payment + `OFPAY1` QR, `OFPAYW1` wallet card, offline verify, SQLite, sync |
-| App on a phone | **Not yet**: the native library is not packaged, scanning is simulated, and two correctness defects below |
-| Tests | 20 Dart tests (RFC 8032 + engine vectors + widget), full Rust suite; no FFI-backed Dart test, no per-state widget tests |
+| App on a phone | **Not yet**: the native library is not packaged (A1/D0). Byte-mode QR rendering, camera scanning and the A4 server clock are implemented; on-device acceptance (E3) remains |
+| Tests | 25 Dart tests (RFC 8032 + engine vectors + server clock + widget), full Rust suite; no FFI-backed Dart test, no per-state widget tests |
 
 Two defects were found while reviewing the wiring. They are P1 because both are cheap and
 both are visible in a demo.
