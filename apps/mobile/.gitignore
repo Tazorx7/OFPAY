@@ -40,3 +40,6 @@ app.*.map.json
 /android/app/debug
 /android/app/profile
 /android/app/release
+
+# Machine-specific SDK paths, written by the Flutter tool on every run
+/android/local.properties
