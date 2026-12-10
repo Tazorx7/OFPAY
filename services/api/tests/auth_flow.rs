@@ -164,6 +164,69 @@ async fn register_creates_user_wallet_and_usable_session() {
 }
 
 #[tokio::test]
+async fn balance_reports_the_wallet_snapshot_with_as_of() {
+    let pool = pool().await;
+    let app = test_app(pool.clone());
+    let (status, _, body) = call(
+        &app,
+        "POST",
+        "/auth/register",
+        None,
+        Some(json!({
+            "phone_e164": phone(),
+            "password": "correct horse battery",
+            "display_name": "Kofi"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let token = body["data"]["token"].as_str().expect("token").to_owned();
+    let wallet_id: uuid::Uuid = body["data"]["wallet_id"]
+        .as_str()
+        .expect("wallet_id")
+        .parse()
+        .expect("uuid");
+
+    // Move money into reserve directly so the snapshot differs from the seed.
+    sqlx_core::query::query(
+        "UPDATE wallets SET available_minor = $2, reserved_minor = $3, version = version + 1 \
+         WHERE id = $1",
+    )
+    .bind(wallet_id)
+    .bind(499_766_i64)
+    .bind(234_i64)
+    .execute(&pool)
+    .await
+    .expect("update wallet");
+
+    let (status, _, balance) = call(&app, "GET", "/wallets/balance", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{balance}");
+    assert_eq!(balance["data"]["available_minor"], 499_766);
+    assert_eq!(balance["data"]["reserved_minor"], 234);
+    assert!(
+        balance["data"]["as_of"]
+            .as_str()
+            .expect("as_of")
+            .ends_with('Z'),
+        "as_of must be a UTC RFC 3339 instant: {balance}"
+    );
+
+    // The snapshot agrees with /wallets/me.
+    let (_, _, me) = call(&app, "GET", "/wallets/me", Some(&token), None).await;
+    assert_eq!(
+        balance["data"]["available_minor"],
+        me["data"]["available_minor"]
+    );
+    assert_eq!(
+        balance["data"]["reserved_minor"],
+        me["data"]["reserved_minor"]
+    );
+
+    let (status, _, _) = call(&app, "GET", "/wallets/balance", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
 async fn duplicate_phone_is_a_conflict() {
     let app = test_app(pool().await);
     let phone = phone();

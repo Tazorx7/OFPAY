@@ -7,6 +7,8 @@ Every symbol below is exported and covered by tests.
 The engine is the **only** owner of canonical CBOR, domain separation, hashing and
 Ed25519. Dart/Flutter calls this ABI and never builds or hashes signed bytes itself.
 The sibling rule and component boundaries are in [`architecture.md`](architecture.md).
+The Dart-side build, loader and binding recipe is in
+[`MOBILE_INTEGRATION.md`](MOBILE_INTEGRATION.md) §3.
 
 ## 1. Build and load
 

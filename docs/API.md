@@ -1,6 +1,6 @@
 # OFPAY API contract
 
-**Status:** agreed P0 and P1 decisions (see `PRD.md` §§20–21). This document replaces the tentative proposals in PRD §11 where they differ. The engine and its C ABI are implemented (`crates/payment-engine`, `crates/payment-engine-ffi`, see [`FFI.md`](FFI.md)); the Axum service implements authentication, wallet read, issuer-key discovery, device enrolment/rotation/revocation, allowance issuance/discovery, transaction sync/verify/read, chain status and settlement, reconciliation history, admin chain retry, reviews and app-admin management (§3, §6).
+**Status:** agreed P0 and P1 decisions (see `PRD.md` §§20–21). This document replaces the tentative proposals in PRD §11 where they differ. The engine and its C ABI are implemented (`crates/payment-engine`, `crates/payment-engine-ffi`, see [`FFI.md`](FFI.md)); the Axum service implements authentication, wallet read, issuer-key discovery, device enrolment/rotation/revocation, allowance issuance/discovery, transaction sync/verify/read, chain status and settlement, reconciliation history, admin chain retry, the DB↔chain audit, periodic on-chain checkpoints, reviews and app-admin management (§3, §6).
 
 ## 1. Conventions
 
@@ -44,7 +44,7 @@ Clients branch on `error.code`, never on `message`. Idempotent replays return th
 | `PAYLOAD_TOO_LARGE` | 413 | terminal | Sync batch exceeds `OFPAY_MAX_SYNC_BATCH` |
 | `NOT_FOUND` | 404 | terminal | Unknown endpoint or resource |
 | `METHOD_NOT_ALLOWED` | 405 | terminal | Known path, unsupported method |
-| `BLOCKCHAIN_UNAVAILABLE` | 503 | transient — chain query only | Outbox retries; sync still succeeds |
+| `BLOCKCHAIN_UNAVAILABLE` | 503 | transient — chain query only | Outbox retries; sync still succeeds; `GET /blockchain/audit` needs a reachable node |
 | `RATE_LIMITED`, `INTERNAL` | 429 / 500 | transient | Retry with backoff |
 
 `POST /transactions/verify` reports reasons using the same codes with `data.valid = false`.
@@ -72,6 +72,8 @@ Clients branch on `error.code`, never on `message`. Idempotent replays return th
 | GET | `/transactions/{id}/reconciliation` | token | Append-only reconciliation event history |
 | GET | `/blockchain/transaction/{id}` | token | Chain status (`{id}` = canonical `tx_id`) |
 | POST | `/blockchain/transaction/{id}/retry` | app admin | Re-arm a `CHAIN_RETRY_EXHAUSTED` transaction |
+| GET | `/blockchain/audit` | app admin | Diff durable records against on-chain registrations |
+| GET | `/blockchain/checkpoints` | app admin | List anchored audit checkpoints, newest first |
 | GET | `/reviews` | app admin | Open or resolved reviews (`?state=&limit=`) |
 | GET | `/reviews/{id}` | app admin | One review with both frozen claims and votes |
 | POST | `/reviews/{id}/decisions` | app admin | 2-of-3 decision on a `REVIEW_REQUIRED` case |
@@ -272,6 +274,69 @@ untouched, so settlement still happens exactly once on confirmation. Any other
 state is `CONFLICT` (409); an unknown `tx_id` is `404`. Response:
 `{ "tx_id": "…", "state": "BLOCKCHAIN_SUBMISSION", "chain_status": "held" }`.
 
+`GET /blockchain/audit` is app-admin only and answers the other direction:
+"does the notary still agree with the database?" It reads every retained
+`TransactionRegistered` log from the notary (`eth_getLogs`) and diffs it against
+`transactions`/`blockchain_records`. The same check runs on a timer inside the
+chain worker (`OFPAY_CHAIN_AUDIT_INTERVAL_SECS`, default 300; `0` disables the
+timer) and logs each finding.
+
+```json
+GET /blockchain/audit
+→ { "ok": false, "chain_id": 1337, "checked_at_block": 42,
+    "transactions": 10, "reconciled": 8, "confirmed_records": 8,
+    "chain_registrations": 7, "checkpoints": 3,
+    "last_checkpoint_epoch": 3, "findings": [
+      { "kind": "confirmed_not_on_chain", "tx_id": "…",
+        "state": "RECONCILED", "chain_status": "confirmed",
+        "db_block_number": 42, "db_tx_hash": "0x…" },
+      { "kind": "checkpoint_not_on_chain", "epoch": 2,
+        "detail": "the notary has no checkpoint for this epoch" } ] }
+```
+
+`ok` is true only when `findings` is empty. Transaction findings carry `tx_id`;
+checkpoint findings carry `epoch` (and a human `detail`). Finding kinds are
+`reconciled_without_confirmed_record`, `confirmed_record_not_reconciled`,
+`confirmed_not_on_chain`, `block_mismatch`, `hash_mismatch`,
+`chain_registration_unknown`, `chain_registration_unsettled`,
+`checkpoint_hash_mismatch`, `checkpoint_not_on_chain`,
+`checkpoint_entry_unsettled` and `checkpoint_chain_broken`. A
+`BLOCKCHAIN_SUBMISSION` transaction whose registration is already on chain is
+in flight, not a finding; it settles on a later worker tick. The endpoint
+connects to Besu on the request, so it is admin-only and absent a configured
+chain it returns `BLOCKCHAIN_UNAVAILABLE` (503). A node that prunes logs only
+returns its retained window; point the audit at a full node for the full
+history.
+
+**Audit checkpoints.** Every `OFPAY_CHAIN_CHECKPOINT_INTERVAL_SECS` (default
+900; `0` disables anchoring) the chain worker commits the current reconciled
+`tx_id` set to a root, hashes a domain-separated canonical `Checkpoint`
+payload (`ofpay/checkpoint/v1`) and calls `anchorCheckpoint(epoch, hash)` on the
+notary. A checkpoint is only created when the root changes, and each anchor
+links to the previous one through `previous_hash`, forming a hash chain. One
+anchor is in flight at a time; a submit is recovered from `checkpointAt` if the
+process dies between the node accepting it and the database update. Epochs are
+strictly increasing and each is written once on-chain.
+
+The audit recomputes the root and hash from the stored `registrations`, checks
+that `checkpointAt(epoch)` returns the same hash, verifies the chain link, and
+requires every committed `tx_id` to still be `RECONCILED` with a `confirmed`
+record. A database owner who rewrites a settled transaction therefore no longer
+matches the immutable anchor, even if they also edit `blockchain_records`.
+
+`GET /blockchain/checkpoints` is app-admin only and lists the newest 50 rows
+from `chain_checkpoints` (read-only database view; it does not call Besu):
+
+```json
+GET /blockchain/checkpoints
+→ { "checkpoints": [
+      { "epoch": 3, "chain_id": 1337, "from_block": 0, "to_block": 42,
+        "tx_count": 8, "root": "…", "checkpoint_hash": "…",
+        "previous_hash": "…", "status": "anchored",
+        "anchor_tx_hash": "0x…", "anchor_block_number": 42,
+        "created_at": "…Z", "updated_at": "…Z" } ] }
+```
+
 Reconciliation history is exposed per transaction:
 
 ```json
@@ -403,17 +468,23 @@ Locked values (P1 confirmations; see PRD §21):
 | `GET /transactions` | Implemented — participant-scoped newest-first history, state filter and cursor pagination |
 | `GET /transactions/{id}` | Implemented — participant-scoped detail (`404` otherwise) |
 | `GET /blockchain/transaction/{id}` | Implemented — participant-scoped outbox/chain status from stored state |
+| `POST /blockchain/transaction/{id}/retry` | Implemented — app-admin re-arm of a `CHAIN_RETRY_EXHAUSTED` row; reserve untouched |
+| `GET /blockchain/audit` | Implemented — app-admin DB↔chain diff, on demand and on a worker timer |
+| `GET /blockchain/checkpoints` | Implemented — app-admin list of anchored audit checkpoints (newest 50) |
+| `GET /transactions/{id}/reconciliation` | Implemented — participant-scoped append-only event history |
 | `GET /reviews`, `GET /reviews/{id}` | Implemented — admin-only review list/detail with both frozen claims and votes |
 | `POST /reviews/{id}/decisions` | Implemented — one immutable vote per admin, 2-of-3 resolution, recusal, atomic execution |
 | `GET/POST/DELETE /admins` | Implemented — active-admin list, idempotent add/reactivate, last-admin protection, audit events |
 | `GET /wallets/me` | Implemented — `wallet_id`, `available_minor`, `reserved_minor`, `version` |
+| `GET /wallets/balance` | Implemented — `available_minor`, `reserved_minor`, `as_of` (server UTC snapshot) |
 | `GET /config/keys` | Implemented — `key_id` computed by `payment-engine::key_id`, plus `chain_context` |
 | `GET /healthz` | Implemented — pings Postgres (liveness) |
-| Remaining endpoints in §3 | Not yet implemented |
 
-- **Schema:** `0001_core_auth.sql` creates `users`, `wallets` and `sessions`; `0002_devices.sql` creates `devices`, `device_public_keys` and `device_challenges`; `0003_allowances.sql` creates `offline_allowances`; `0004_idempotency.sql` creates `idempotency_keys`; `0005_admins.sql` creates `admins` and `admin_events`; `0006_transactions.sql` creates `transactions`, `blockchain_outbox` and `reconciliation_events`; `0007_reviews.sql` creates `reviews`, `review_claims` and `review_votes` and replaces the blanket counter constraints with live-state partial unique indexes; `0008_chain_records.sql` creates `blockchain_records` (nullable `blockchain_tx_hash`, because an `AlreadyRegistered` duplicate settles without a new hash). Migrations run at service start (sqlx) and are also applied by the CI `migrations` job.
-- **Configuration:** `DATABASE_URL` is required. Optional: `OFPAY_BIND` (default `127.0.0.1:8080`), `OFPAY_ALLOWANCE_CAP_MINOR` (10,000), `OFPAY_WALLET_SEED_MINOR` (500,000), `OFPAY_CONTEST_WINDOW_SECS` (300), `OFPAY_SESSION_TTL_SECS` (86,400), `OFPAY_CHALLENGE_TTL_SECS` (300), `OFPAY_ALLOWANCE_TTL_SECS` (1,800), `OFPAY_ISSUER_SEED` (base64 32-byte Ed25519 seed; derived public key is also served by `GET /config/keys`), `OFPAY_ISSUER_KEYS` (comma-separated base64 Ed25519 public keys), `OFPAY_CHAIN_CONTEXT` (`ofpay-devnet`; every signed payment must match it), `OFPAY_MAX_SYNC_BATCH` (100), and `OFPAY_INITIAL_ADMINS` (comma-separated UUIDs, E.164 phones, or `user_id=…;login=…` entries). The cap and seeded wallet are enforced by `POST /allowances`; without `OFPAY_ISSUER_SEED` issuance returns `INTERNAL`.
+All endpoints listed in §3 are implemented.
 
-  The chain worker is **disabled unless all three** of `BESU_RPC_URL` (http(s) JSON-RPC endpoint), `OFPAY_NOTARY_ADDRESS` (20-byte hex notary address) and `BACKEND_SIGNER_PRIVATE_KEY` (32-byte hex signer key) are set; a partial set is a startup error. Optional chain settings: `OFPAY_CHAIN_CONFIRMATIONS` (1; QBFT gives immediate finality) and `OFPAY_CHAIN_GAS_LIMIT` (100,000). The worker polls the outbox every 5 s, polls receipts every 5 s, reclaims a locked row after 120 s, and processes 20 rows per tick.
+- **Schema:** `0001_core_auth.sql` creates `users`, `wallets` and `sessions`; `0002_devices.sql` creates `devices`, `device_public_keys` and `device_challenges`; `0003_allowances.sql` creates `offline_allowances`; `0004_idempotency.sql` creates `idempotency_keys`; `0005_admins.sql` creates `admins` and `admin_events`; `0006_transactions.sql` creates `transactions`, `blockchain_outbox` and `reconciliation_events`; `0007_reviews.sql` creates `reviews`, `review_claims` and `review_votes` and replaces the blanket counter constraints with live-state partial unique indexes; `0008_chain_records.sql` creates `blockchain_records` (nullable `blockchain_tx_hash`, because an `AlreadyRegistered` duplicate settles without a new hash); `0009_chain_checkpoints.sql` creates `chain_checkpoints` (monotonic epoch PK, committed `registrations` snapshot, `checkpoint_hash`/`previous_hash` hash chain, status `pending|submitted|anchored|failed|superseded`). Migrations run at service start (sqlx) and are also applied by the CI `migrations` job.
+- **Configuration:** `DATABASE_URL` is required. Optional: `OFPAY_BIND` (default `127.0.0.1:8080`), `OFPAY_ALLOWANCE_CAP_MINOR` (10,000), `OFPAY_WALLET_SEED_MINOR` (500,000), `OFPAY_CONTEST_WINDOW_SECS` (300), `OFPAY_SESSION_TTL_SECS` (86,400), `OFPAY_CHALLENGE_TTL_SECS` (300), `OFPAY_ALLOWANCE_TTL_SECS` (1,800), `OFPAY_ISSUER_SEED` (base64 32-byte Ed25519 seed; derived public key is also served by `GET /config/keys`), `OFPAY_ISSUER_KEYS` (comma-separated base64 Ed25519 public keys), `OFPAY_CHAIN_CONTEXT` (`ofpay-devnet`; every signed payment must match it), `OFPAY_MAX_SYNC_BATCH` (100), and `OFPAY_INITIAL_ADMINS` (comma-separated UUIDs, E.164 phones, or `user_id=…;login=…` entries). The chain worker starts only when `BESU_RPC_URL` and `OFPAY_NOTARY_ADDRESS` are set together with exactly one signer source (inline `BACKEND_SIGNER_PRIVATE_KEY` or Vault); `OFPAY_CHAIN_CONFIRMATIONS` (1), `OFPAY_CHAIN_GAS_LIMIT` (100,000), `OFPAY_CHAIN_AUDIT_INTERVAL_SECS` (300; `0` disables the timer, the endpoint still runs on demand) and `OFPAY_CHAIN_CHECKPOINT_INTERVAL_SECS` (900; `0` disables on-chain checkpoint anchoring) tune it. The cap and seeded wallet are enforced by `POST /allowances`; without `OFPAY_ISSUER_SEED` issuance returns `INTERNAL`.
+
+  The chain worker is **disabled unless** `BESU_RPC_URL` (http(s) JSON-RPC endpoint) and `OFPAY_NOTARY_ADDRESS` (20-byte hex notary address) are set together with **exactly one** signer source: `BACKEND_SIGNER_PRIVATE_KEY` (32-byte hex, local development) or Vault. A partial set is a startup error, and setting both signer sources is rejected. Vault settings: `OFPAY_VAULT_ADDR` (http endpoint — reach Vault over loopback or through a Vault Agent that terminates TLS), authentication by `OFPAY_VAULT_TOKEN`, `OFPAY_VAULT_TOKEN_FILE` (agent/secret mount), or `OFPAY_VAULT_ROLE_ID` + `OFPAY_VAULT_SECRET_ID` (AppRole login), and `OFPAY_VAULT_SIGNER_PATH` (default `secret/data/ofpay/backend-signer`; KV v1 and v2 responses are both accepted) plus `OFPAY_VAULT_SIGNER_FIELD` (default `private_key`). `BACKEND_SIGNER_ADDRESS` (20-byte hex) is optional; when set, the loaded key must derive that address or the worker refuses to start. Optional chain settings: `OFPAY_CHAIN_CONFIRMATIONS` (1; QBFT gives immediate finality) and `OFPAY_CHAIN_GAS_LIMIT` (100,000). The worker polls the outbox every 5 s, polls receipts every 5 s, reclaims a locked row after 120 s, and processes 20 rows per tick. A transient RPC/Vault failure is retried every 30 s; rejected credentials, a wrong secret path, a malformed key or an address mismatch are permanent and stop the worker with an error instead of looping.
 - **Framework errors:** unknown path → `NOT_FOUND`, wrong method → `METHOD_NOT_ALLOWED`, malformed or missing JSON → `PAYLOAD_MALFORMED`.
-- **Tests:** unit tests cover config parsing, error-code mapping, envelope, password/token handling, challenge proof binding and idempotency-key validation; `auth_flow.rs` drives register/login/wallet, `devices_flow.rs` covers the device lifecycle and the allowance-bounded rotation overlap, `allowances_flow.rs` covers issuance/caps/replay and reserve release, `admin_flow.rs` covers bootstrap/list/add/remove/last-admin and device revocation, `sync_flow.rs` covers accepted/held, duplicate replay, sync `Idempotency-Key` replay/body-conflict, counter conflict, expiry, bad signatures, unknown recipients, foreign/revoked devices, exhaustion, the batch cap, read-only verify and participant-scoped history/detail pagination, `reviews_flow.rs` covers conflict persistence, all three decisions, vote/recusal rules, chain-bound refusal, listing and cross-allowance counter conflicts, and `chain_flow.rs` drives submission, confirmation-depth gating, settlement, `AlreadyRegistered` handling, retry/exhaustion, open-review blocking, the admin chain retry and the participant-scoped chain-status and reconciliation-history endpoints through a mock `ChainClient`.
+- **Tests:** unit tests cover config parsing (including the Vault signer source, token/AppRole exclusivity and the expected-address check), the Vault KV client (token and AppRole auth, KV v1/v2 layouts, terminal vs retryable failures), error-code mapping, envelope, password/token handling, challenge proof binding and idempotency-key validation; `auth_flow.rs` drives register/login/wallet, `devices_flow.rs` covers the device lifecycle and the allowance-bounded rotation overlap, `allowances_flow.rs` covers issuance/caps/replay and reserve release, `admin_flow.rs` covers bootstrap/list/add/remove/last-admin and device revocation, `sync_flow.rs` covers accepted/held, duplicate replay, sync `Idempotency-Key` replay/body-conflict, counter conflict, expiry, bad signatures, unknown recipients, foreign/revoked devices, exhaustion, the batch cap, read-only verify and participant-scoped history/detail pagination, `reviews_flow.rs` covers conflict persistence, all three decisions, vote/recusal rules, chain-bound refusal, listing and cross-allowance counter conflicts, and `chain_flow.rs` drives submission, confirmation-depth gating, settlement, `AlreadyRegistered` handling, retry/exhaustion, open-review blocking, the admin chain retry, the participant-scoped chain-status and reconciliation-history endpoints, the DB↔chain audit (clean pass, missing registration, unknown registration, admin-only access) and on-chain checkpoints (anchor once, new epoch on root change, failed-anchor retry, crash recovery, tamper and unsettled-entry detection, admin-only listing) through a mock `ChainClient`; `vault_live.rs` (ignored) reads the signer key from a real Vault.
