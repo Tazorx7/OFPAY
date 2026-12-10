@@ -25,11 +25,13 @@ Wired to the engine, the API and a real Ed25519 device key:
 
 **Remaining before a device demo** (tracked in `docs/MOBILE_INTEGRATION.md` WP-1/WP-6/WP-10):
 
-1. Native packaging: no `tool/build_android.sh` / `build_ios.sh` and no `jniLibs` /
-   xcframework are checked in, and CI does not cross-compile, so a device build has no
-   `libpayment_engine_ffi.so` to load (`openEngineLibrary()` reads
-   `OFPAY_ENGINE_LIB`, then falls back to the bundled library name). Without it the app
-   keeps working but cannot sign real payments.
+1. Native packaging (Android only for this milestone): no `tool/build_android.sh` and no
+   `jniLibs` are checked in, and CI does not cross-compile, so a device build has no
+   `libpayment_engine_ffi.so` to load (`openEngineLibrary()` reads `OFPAY_ENGINE_LIB`,
+   then falls back to the bundled library name). Without it the app keeps working but
+   cannot sign real payments. iOS is out of scope for this milestone; the crate already
+   builds a `staticlib` and the loader keeps its `Platform.isIOS` branch, so it can be
+   picked up later without rework.
 2. A camera scanner: `qr_flutter` only renders, so scanning is still simulated in the
    UI; wire a byte-mode scanner into `pay_screen.dart` / `check_payment_screen.dart`.
 3. The two-device airplane-mode acceptance run (WP-10).

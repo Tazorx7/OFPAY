@@ -253,6 +253,11 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 
 This is a one-line engine change with no ABI impact. **Owner:** C/DevOps. **Size:** XS.
 
+**Status:** the `staticlib` crate type is already in the tree, and the Dart loader keeps its
+`Platform.isIOS` branch (`DynamicLibrary.process()`), so nothing has to be undone. iOS
+*packaging* (xcframework, `tool/build_ios.sh`, Runner link step) is **deferred**: this
+milestone ships Android only.
+
 ### 2.6 Recommended config addition
 
 `ofpay_verify_qr` needs `expected_chain_context` (default `ofpay-devnet`). It is
