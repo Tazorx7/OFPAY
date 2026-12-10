@@ -37,10 +37,12 @@ ignores it. Practical effect: rolling the device clock back makes an expired QR 
 ### 1.2 The payment QR is rendered as hex text — A, contract decided by C
 
 `payment_ready_screen.dart:75` and `receive_screen.dart:93` do `QrImageView(data:
-payload.qrHex)` at 160 px. That renders the *hex spelling* of the `OFPAY1` bytes (≈2× the
-size), so a real payment lands around QR version 20+ at ~1.7 px/module — unreliable to scan.
-It is compatible with the FFI (which takes hex strings), so this is a density/robustness
-bug, not a format bug. It is also why the hardcoded demo recipient has no `qrHex` at all.
+payload.encode())` at 160 px, and `encode()` returns `qrHex` whenever the payload was built
+by the engine (`models/qr_payload.dart`). That renders the *hex spelling* of the `OFPAY1`
+bytes (≈2× the size), so a real payment lands around QR version 20+ at ~1.7 px/module —
+unreliable to scan. It is compatible with the FFI (which takes hex strings), so this is a
+density/robustness bug, not a format bug. It is also why the hardcoded demo recipient has no
+`qrHex` at all: `encode()` falls back to the unsigned `OFPAY_RECV:` / `OFPAY_PAY:` string.
 
 Open decision for C (item C5): does the QR carry **raw bytes** (compact; needs
 `Barcode.rawBytes` scanning and a byte-mode painter) or **hex text** (works with today's
@@ -160,3 +162,20 @@ workstream. `.github/` and `/infrastructure/` are only approvable by `@Neequaye2
 | 2 | Does the native CI job become a required `ci-gate` check (D9)? | Owner |
 | 3 | PR #50: close in favour of this branch, or rebase after it merges | Owner |
 | 4 | Demo devices: who owns two Android phones for E3 | Owner |
+
+### C5 evidence (checked in the tree, not assumed)
+
+- `docs/FFI.md` §5 and §3.6 already define `qr_hex` as the hex spelling of the **raw `OFPAY1`
+  bytes**, and `MOBILE_INTEGRATION.md` §3.6 already forbids `String.fromCharCodes(bytes)`
+  (bytes ≥ `0x80` corrupt). The contract therefore already says *bytes*; hex is only the wire
+  format of the FFI. Choosing hex-text-in-the-QR would mean amending §3.6 instead.
+- Byte-mode rendering is available in the pinned tree: `qr_flutter 4.1.0` resolves to
+  `qr 3.0.3`, which exports `QrCode.fromUint8List({required Uint8List data, required int
+  errorCorrectLevel})` (`~/.pub-cache/hosted/pub.dev/qr-3.0.3/lib/src/qr_code.dart:43`). A5
+  needs `qr` as a direct dependency plus a small `CustomPainter`; no new package.
+- Scanning already has to be byte-mode regardless: `Barcode.rawValue` is a `String` decode and
+  corrupts the same bytes, so A2 uses `Barcode.rawBytes` either way.
+
+Recommendation (C's call): **raw bytes**, ABI unchanged, `FFI.md` gains one clarifying
+sentence under `qr_hex` rather than a contract change. Fallback if C prefers hex text: the
+render must go to 240–280 px and the scanner must preserve case and whitespace exactly.
