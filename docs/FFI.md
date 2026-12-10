@@ -90,7 +90,7 @@ Every string-returning function uses one of exactly two shapes:
 | `ofpay_allowance_signing_bytes(json)` | stable | JSON | `{signing_bytes_hex}` |
 | `ofpay_allowance_hash(json)` | stable | JSON | `{allowance_hash_hex}` |
 | `ofpay_tx_id_from_payment_json(json)` | stable | JSON | `{tx_id}` |
-| `ofpay_encode_qr(json)` | stable | JSON | `{qr_hex}` |
+| `ofpay_encode_qr(json)` | stable | JSON | `{qr_hex}` (hex of the raw QR bytes) |
 | `ofpay_check_tx_id(json)` | stable | JSON | `{valid: true}` |
 | `ofpay_key_id(json)` | stable (ABI 2 addition) | JSON | `{key_id_hex}` |
 | `ofpay_challenge_signing_bytes(json)` | stable (ABI 2 addition) | JSON | `{signing_bytes_hex}` |
@@ -210,6 +210,14 @@ Matching id → `{ "valid": true }`; mismatch → `TX_ID_MISMATCH`.
 
 Returns `{ "qr_hex": "4f4650415931…" }`. Re-encoding the committed vector reproduces the
 exact `payment_qr.hex` bytes, so this path is byte-identical to the reference encoder.
+
+**Carrier decision (C5): the QR carries the raw bytes, not the hex spelling.**
+`qr_hex` is the *transport* encoding across the FFI; `hexDecode(qr_hex)` — starting with the
+ASCII header `OFPAY1` — is what belongs on screen. Render it in QR **byte mode** and scan with
+a raw-bytes API. Never `String.fromCharCodes(bytes)` on the render side and never
+`String(data:encoding:)`→re-`utf8.encode` on the scan side: both corrupt bytes ≥ `0x80`.
+Scanned bytes must equal `hexDecode(qr_hex)` exactly. `OFPAYW1` wallet cards behave the same
+way through `ofpay_encode_wallet_id_qr`. This is a rendering rule, not an ABI change.
 
 **`ofpay_abi_version()`** returns `2` and takes no arguments. Call it once at load and
 refuse to run against a mismatch.

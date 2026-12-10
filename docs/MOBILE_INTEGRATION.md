@@ -574,12 +574,15 @@ Rules that prevent crashes/leaks:
 
 `ofpay_encode_qr` returns `qr_hex` for **raw `OFPAY1` bytes**. `qr_flutter`'s
 `QrImageView(data: …)` encodes a Dart `String` as UTF-8; passing
-`String.fromCharCodes(bytes)` corrupts bytes ≥ 0x80. Use a byte-mode QR encoder
-(the `qr` package exposes a `Uint8List` constructor in current versions; verify
-against your pinned version) or generate the module matrix yourself.
+`String.fromCharCodes(bytes)` corrupts bytes ≥ 0x80.
 
-Acceptance: scan the rendered code with the scanning plugin, compare the scanned
-bytes to `hexDecode(qr_hex)` — they must be equal for 200 random payloads and for
+**Decided (C5, `FFI.md` §5 `ofpay_encode_qr`): the QR carries the raw bytes.** Render
+`hexDecode(qr_hex)` in QR byte mode — a `Uint8List` input, never the hex string. The pinned
+`qr 3.0.3` (via `qr_flutter 4.1.0`) exposes `QrCode.fromUint8List(data:, errorCorrectLevel:)`,
+so this needs `qr` as a direct dependency and a small `CustomPainter`, not a new package.
+
+Acceptance: scan the rendered code with the scanning plugin, compare the scanned bytes to
+`hexDecode(qr_hex)` — they must be equal for 200 random payloads and for
 `tests/vectors/v1/vectors.json` → `payment_qr.hex`.
 
 Likewise, the scanner must expose **raw bytes** (or parse byte mode). Do not

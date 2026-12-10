@@ -34,7 +34,7 @@ both are visible in a demo.
 `API.md` §1 already states it is "the phone's only trusted clock source" — the client simply
 ignores it. Practical effect: rolling the device clock back makes an expired QR verify.
 
-### 1.2 The payment QR is rendered as hex text — A, contract decided by C
+### 1.2 The payment QR is rendered as hex text — A, contract now decided (C5)
 
 `payment_ready_screen.dart:75` and `receive_screen.dart:93` do `QrImageView(data:
 payload.encode())` at 160 px, and `encode()` returns `qrHex` whenever the payload was built
@@ -44,10 +44,11 @@ unreliable to scan. It is compatible with the FFI (which takes hex strings), so 
 density/robustness bug, not a format bug. It is also why the hardcoded demo recipient has no
 `qrHex` at all: `encode()` falls back to the unsigned `OFPAY_RECV:` / `OFPAY_PAY:` string.
 
-Open decision for C (item C5): does the QR carry **raw bytes** (compact; needs
-`Barcode.rawBytes` scanning and a byte-mode painter) or **hex text** (works with today's
-calls; needs a bigger render and a scanner that preserves case/whitespace)? Both are
-acceptable; C owns the wording of `qr_hex`, A implements whichever is chosen.
+**C5 decided: the QR carries the raw bytes.** `qr_hex` is only the FFI transport spelling;
+`hexDecode(qr_hex)` is what goes on screen, rendered in QR byte mode (`QrCode.fromUint8List`
+from the pinned `qr 3.0.3`) and scanned with `Barcode.rawBytes`. No ABI change. The wording
+now lives in `FFI.md` §5 `ofpay_encode_qr` and `MOBILE_INTEGRATION.md` §3.6, so A implements
+a written contract rather than a choice.
 
 ---
 
@@ -58,9 +59,9 @@ acceptable; C owns the wording of `qr_hex`, A implements whichever is chosen.
 | ID | Deliverable | Acceptance | Days | Depends on |
 | --- | --- | --- | ---: | --- |
 | A1 | `apps/mobile/tool/build_android.sh`: `cargo ndk -t arm64-v8a -t armeabi-v7a -o android/app/src/main/jniLibs build --release -p payment-engine-ffi`; document in `apps/mobile/README.md` | APK contains `libpayment_engine_ffi.so` for both ABIs; on device `ofpay_abi_version() == 2` and payments are signed (no unsigned fallback) | 0.75 | D0 |
-| A2 | Scanner: `mobile_scanner`, `Barcode.rawBytes` (never `rawValue` — bytes ≥ `0x80` corrupt, `MOBILE_INTEGRATION.md` §3.6), CAMERA permission, non-OFPAY error state; delete the demo payloads (`pay_screen.dart:37`, `main.dart:237`) | Scan a real `OFPAYW1` card → wallet id/name come from the engine; scan `OFPAY1` → `LOCALLY_VERIFIED`; junk input fails cleanly | 1.5 | C5, A5 |
+| A2 | Scanner: `mobile_scanner`, `Barcode.rawBytes` (never `rawValue` — bytes ≥ `0x80` corrupt, `MOBILE_INTEGRATION.md` §3.6), CAMERA permission, non-OFPAY error state; delete the demo payloads (`pay_screen.dart:37`, `main.dart:237`) | Scan a real `OFPAYW1` card → wallet id/name come from the engine; scan `OFPAY1` → `LOCALLY_VERIFIED`; junk input fails cleanly | 1.5 | A5 |
 | A4 | Server-clock discipline: persist `meta.server_time` + monotonic reference in the SQLite `meta` table (`database.dart` already has `readMeta`/`writeMeta`), derive `effectiveServerNow`, refuse offline verify when the offset is unknown/stale, and use it for `created_at_device`/`expires_at`/`server_now` | Unit test: a card expired relative to server time is rejected with the device clock rolled back; no UI change | 0.75 | — |
-| A5 | Byte-mode QR rendering (`qr` package `QrCode.fromData(QrByte(bytes))` + painter, or 240–280 px if hex wins) and an explicit EC level | A payment QR scans reliably from ~30 cm on a mid-range phone; screen shows only engine-produced bytes | 0.5 | C5 |
+| A5 | Byte-mode QR rendering: `hexDecode(qrHex)` → `QrCode.fromUint8List(data:, errorCorrectLevel:)` (pinned `qr 3.0.3`) + a `CustomPainter`, explicit EC level; no hex string to `QrImageView` | A payment QR scans reliably from ~30 cm on a mid-range phone; scanned bytes equal `hexDecode(qr_hex)` for the committed vector | 0.5 | C5 ✔ |
 | A8 | Auto-sync: connectivity listener, retry with jittered backoff, refresh on app resume, poll `BLOCKCHAIN_SUBMISSION → RECONCILED`; reuse the existing `Idempotency-Key` path | Kill/restore connectivity mid-queue: nothing is lost or double-admitted; status reaches `RECONCILED` without a manual tap | 1.0 | B-support |
 
 ### B — Backend and database · ~1 d — **@Tazorx7**
@@ -75,7 +76,7 @@ acceptable; C owns the wording of `qr_hex`, A implements whichever is chosen.
 
 | ID | Deliverable | Acceptance | Days |
 | --- | --- | --- | ---: |
-| C5 | Decide and document the QR carrier: raw bytes or hex text; state it next to `qr_hex` in `FFI.md` and in `MOBILE_INTEGRATION.md` §3.6. No ABI change either way | A5/A2 can implement without guessing; docs match behaviour | 0.25 |
+| C5 ✔ | QR carrier = **raw bytes**, documented in `FFI.md` §5 (`ofpay_encode_qr`) and `MOBILE_INTEGRATION.md` §3.6. No ABI change | A5/A2 implement a written contract; docs match behaviour | 0.25 (done) |
 | C6 | Make the host build hermetic for CI (no network, reproducible) and confirm `cargo ndk` works with `crate-type = ["cdylib", "staticlib", "rlib"]` | D9 can build both the host `.so` and the Android ABIs from a clean checkout | 0.5 |
 | C-review | Review A4 (clock inputs to the engine) and A5 (QR bytes) for crypto correctness | Approving review on both PRs | — |
 
@@ -110,7 +111,8 @@ Approve the milestone PRs (`.github/` and `infrastructure/` need `@Neequaye279` 
 `@Tazorx7`), close or rebase PR #50, record the iOS scope decision, decide whether D9 becomes
 a required check, sign off the demo.
 
-**Total:** ≈18 person-days, ≈13 elapsed with the tracks below. The gap is handoff overhead.
+**Total:** ≈18 person-days as scoped, ≈17.75 left now that C5 has landed, ≈13 elapsed with the
+tracks below. The gap between the two numbers is handoff overhead.
 
 ---
 
@@ -119,13 +121,13 @@ a required check, sign off the demo.
 ```text
 D0 toolchain ──► A1 build script ──► D9 CI native job ──┐
                                                         ├──► E3 acceptance ──► E12
-C5 QR contract ──► A5 render ──► A2 scanner ────────────┤
+C5 ✔ (bytes) ──► A5 render ──► A2 scanner ──────────────┤
 B-seed + D-notary + D11 ────────────────────────────────┘
 A4 clock ──────────────────────────────► (E3 verifies the hole is shut)
 ```
 
-1. **Week 1 (unblocks everything):** D0, C5, C6, B-seed, B4. A starts A2/A4/A5 immediately
-   (pure Dart); A1 waits on D0.
+1. **Week 1 (unblocks everything):** D0, C6, B-seed, B4 — and A4/A5, which no longer wait on
+   anything (C5 is decided). A2 follows A5. A1 waits on D0.
 2. **Week 2:** D9 → first real APK → E3 first pass and fix cycle; A8 after B-support.
 3. **Week 3:** D11/D-notary polish, E12/E13, demo sign-off.
 
@@ -158,24 +160,21 @@ workstream. `.github/` and `/infrastructure/` are only approvable by `@Neequaye2
 
 | # | Decision | Owner |
 | --- | --- | --- |
-| 1 | QR carrier: raw bytes vs hex text (C5) — blocks A5 and A2 | C |
+| ~~1~~ | ~~QR carrier (C5)~~ — **decided: raw bytes**, landed in `FFI.md` §5 / `MOBILE_INTEGRATION.md` §3.6 | C ✔ |
 | 2 | Does the native CI job become a required `ci-gate` check (D9)? | Owner |
 | 3 | PR #50: close in favour of this branch, or rebase after it merges | Owner |
 | 4 | Demo devices: who owns two Android phones for E3 | Owner |
 
 ### C5 evidence (checked in the tree, not assumed)
 
-- `docs/FFI.md` §5 and §3.6 already define `qr_hex` as the hex spelling of the **raw `OFPAY1`
-  bytes**, and `MOBILE_INTEGRATION.md` §3.6 already forbids `String.fromCharCodes(bytes)`
-  (bytes ≥ `0x80` corrupt). The contract therefore already says *bytes*; hex is only the wire
-  format of the FFI. Choosing hex-text-in-the-QR would mean amending §3.6 instead.
+- `docs/FFI.md` §5 and `MOBILE_INTEGRATION.md` §3.6 already defined `qr_hex` as the hex
+  spelling of the **raw `OFPAY1` bytes**, and §3.6 already forbids
+  `String.fromCharCodes(bytes)` (bytes ≥ `0x80` corrupt). The contract already said *bytes*;
+  hex is only the wire format of the FFI. Choosing hex-text-in-the-QR would have meant
+  amending §3.6 instead.
 - Byte-mode rendering is available in the pinned tree: `qr_flutter 4.1.0` resolves to
   `qr 3.0.3`, which exports `QrCode.fromUint8List({required Uint8List data, required int
   errorCorrectLevel})` (`~/.pub-cache/hosted/pub.dev/qr-3.0.3/lib/src/qr_code.dart:43`). A5
   needs `qr` as a direct dependency plus a small `CustomPainter`; no new package.
-- Scanning already has to be byte-mode regardless: `Barcode.rawValue` is a `String` decode and
+- Scanning has to be byte-mode regardless: `Barcode.rawValue` is a `String` decode and
   corrupts the same bytes, so A2 uses `Barcode.rawBytes` either way.
-
-Recommendation (C's call): **raw bytes**, ABI unchanged, `FFI.md` gains one clarifying
-sentence under `qr_hex` rather than a contract change. Fallback if C prefers hex text: the
-render must go to 240–280 px and the scanner must preserve case and whitespace exactly.
