@@ -134,6 +134,50 @@ fn wallet_id_qr_round_trips_and_verifies() {
 }
 
 #[test]
+fn wallet_id_card_verifies_and_rejects_a_wrong_key() {
+    let s = engine::vectors::sample_without_qr();
+    let recipient_public = engine::public_key_from_seed(&engine::vectors::RECIPIENT_SEED);
+    let mut input = wallet_input(&s.wallet_id);
+    input["signature_hex"] = json!(hex::encode(s.wallet_id_signature));
+    let encoded = call(
+        payment_engine_ffi::ofpay_encode_wallet_id_qr,
+        &input.to_string(),
+    );
+    assert_eq!(encoded["ok"], true, "{encoded}");
+    let qr_hex = encoded["data"]["qr_hex"].as_str().unwrap().to_string();
+
+    // The matching recipient key verifies and echoes the card fields.
+    let out = call(
+        payment_engine_ffi::ofpay_verify_wallet_id_qr,
+        &json!({
+            "qr_hex": &qr_hex,
+            "public_key_hex": hex::encode(recipient_public),
+        })
+        .to_string(),
+    );
+    assert_eq!(out["ok"], true, "{out}");
+    assert_eq!(out["data"]["valid"], true);
+    assert_eq!(out["data"]["key_id_hex"], hex::encode(&s.wallet_id.key_id));
+    assert_eq!(
+        out["data"]["wallet_id_hex"],
+        hex::encode(&s.wallet_id.wallet_id)
+    );
+
+    // A different device key fails verification with an engine error code.
+    let wrong = engine::vectors::device_public();
+    let out = call(
+        payment_engine_ffi::ofpay_verify_wallet_id_qr,
+        &json!({
+            "qr_hex": &qr_hex,
+            "public_key_hex": hex::encode(wrong),
+        })
+        .to_string(),
+    );
+    assert_eq!(out["ok"], false, "{out}");
+    assert_eq!(out["error"]["code"], "SIGNATURE_INVALID");
+}
+
+#[test]
 fn identity_entrypoints_reject_bad_input() {
     for out in [
         call_null(payment_engine_ffi::ofpay_key_id),
@@ -141,6 +185,7 @@ fn identity_entrypoints_reject_bad_input() {
         call_null(payment_engine_ffi::ofpay_wallet_id_signing_bytes),
         call_null(payment_engine_ffi::ofpay_encode_wallet_id_qr),
         call_null(payment_engine_ffi::ofpay_decode_wallet_id_qr),
+        call_null(payment_engine_ffi::ofpay_verify_wallet_id_qr),
     ] {
         assert_eq!(out["ok"], false);
         assert_eq!(out["error"]["code"], "PAYLOAD_MALFORMED");

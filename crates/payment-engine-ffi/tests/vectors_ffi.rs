@@ -39,6 +39,18 @@ fn ffi_decode_qr_matches_committed_vector() {
     assert_eq!(out["ok"], true, "{}", out);
     assert_eq!(out["data"]["tx_id"], v["payment"]["tx_id"]);
     assert_eq!(out["data"]["amount_minor"], 3000);
+    // The receiver needs both key ids to pick the issuer key from /config/keys
+    // and to fetch the sender key from /devices/keys/{key_id}.
+    let qr = hex::decode(v["payment_qr"]["hex"].as_str().unwrap()).unwrap();
+    let decoded = payment_engine::decode_qr(&qr).unwrap();
+    assert_eq!(
+        out["data"]["issuer_key_id_hex"],
+        hex::encode(&decoded.allowance.issuer_key_id)
+    );
+    assert_eq!(
+        out["data"]["sender_key_id_hex"],
+        hex::encode(&decoded.payment.sender_key_id)
+    );
 }
 
 #[test]

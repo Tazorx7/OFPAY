@@ -95,6 +95,7 @@ Every string-returning function uses one of exactly two shapes:
 | `ofpay_wallet_id_signing_bytes(json)` | stable (ABI 2 addition) | JSON | `{signing_bytes_hex}` |
 | `ofpay_encode_wallet_id_qr(json)` | stable (ABI 2 addition) | JSON | `{qr_hex}` |
 | `ofpay_decode_wallet_id_qr(qr_hex)` | stable (ABI 2 addition) | hex string | wallet-card fields |
+| `ofpay_verify_wallet_id_qr(json)` | stable (ABI 2 addition) | JSON | verified wallet-card fields |
 
 ### 5.1 `ofpay_decode_qr(qr_hex)` — stable
 
@@ -112,10 +113,17 @@ treat its output as trusted.
   "recipient_wallet_id_hex": "e5e5…",
   "sender_device_id_hex": "d4d4…",
   "allowance_id_hex": "a1a1…",
+  "issuer_key_id_hex": "0a1b2c3d4e5f6071",
+  "sender_key_id_hex": "1f2e3d4c5b6a7988",
   "payment_signature_hex": "e3b3…",
   "allowance_signature_hex": "f812…"
 }
 ```
+
+`issuer_key_id_hex` / `sender_key_id_hex` are the 8-byte `key_id`s carried inside the
+signed allowance and payment. A receiver uses them to select the issuer key from
+`GET /config/keys` and to fetch the sender device key from
+`GET /devices/keys/{key_id}` before calling `ofpay_verify_qr`.
 
 `tx_id` is recomputed as `hex(SHA-256(domain ‖ canonical_payment_bytes))`; it is not a
 signed field. Malformed CBOR, wrong header, wrong array length, non-canonical bytes or
@@ -307,9 +315,27 @@ from the payment `OFPAY1` header so a scanner cannot confuse the two.
 ```
 
 It rejects a non-`OFPAYW1` header, non-canonical bytes and an unsupported
-`schema_version` with `PAYLOAD_MALFORMED` / `SCHEMA_UNSUPPORTED`. A sender that has the
-recipient's device key should verify the signature with `verify_wallet_id_qr` (engine)
-or the API's device-key lookup (below) before trusting the card offline.
+`schema_version` with `PAYLOAD_MALFORMED` / `SCHEMA_UNSUPPORTED`.
+
+**`ofpay_verify_wallet_id_qr(json)`** verifies the card signature offline:
+
+```json
+// input
+{ "qr_hex": "4f465041595731…", "public_key_hex": "<hex 32 B>" }
+// data on success
+{
+  "valid": true,
+  "wallet_id_hex": "c3c3…",
+  "device_id_hex": "d4d4…",
+  "key_id_hex": "6c8f8607dbe87077",
+  "expires_at": 1700000300
+}
+```
+
+`public_key_hex` is the recipient device key fetched from
+`GET /devices/keys/{key_id}` while online, then cached. A wrong key returns
+`SIGNATURE_INVALID`; the `key_id` carried in the card is checked against the key, so a
+card cannot be replayed under another device's identity.
 
 ## 6. Error codes
 

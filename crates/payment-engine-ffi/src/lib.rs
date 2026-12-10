@@ -24,6 +24,7 @@
 //! - `ofpay_wallet_id_signing_bytes(json) -> {signing_bytes_hex}` — wallet-card bytes.
 //! - `ofpay_encode_wallet_id_qr(json) -> {qr_hex}` — assemble an `OFPAYW1` QR.
 //! - `ofpay_decode_wallet_id_qr(hex) -> {...}` — inspect an `OFPAYW1` QR.
+//! - `ofpay_verify_wallet_id_qr(json) -> {valid,...}` — verify an `OFPAYW1` card.
 //!
 //! Additions are backward compatible within ABI 2: existing symbols keep their
 //! meaning and `ofpay_abi_version()` stays `2`.
@@ -224,6 +225,12 @@ struct DecodeQrOut {
     recipient_wallet_id_hex: String,
     sender_device_id_hex: String,
     allowance_id_hex: String,
+    /// 8-byte hex of the allowance issuer's `key_id`; a receiver uses it to pick
+    /// the issuer public key out of `GET /config/keys`.
+    issuer_key_id_hex: String,
+    /// 8-byte hex of the sender device's `key_id`; a receiver uses it to fetch
+    /// the sender key from `GET /devices/keys/{key_id}` before verifying.
+    sender_key_id_hex: String,
     payment_signature_hex: String,
     allowance_signature_hex: String,
 }
@@ -255,6 +262,8 @@ pub extern "C" fn ofpay_decode_qr(qr_hex: *const c_char) -> *mut c_char {
         recipient_wallet_id_hex: hex::encode(&decoded.payment.recipient_wallet_id),
         sender_device_id_hex: hex::encode(&decoded.payment.sender_device_id),
         allowance_id_hex: hex::encode(&decoded.payment.allowance_id),
+        issuer_key_id_hex: hex::encode(&decoded.allowance.issuer_key_id),
+        sender_key_id_hex: hex::encode(&decoded.payment.sender_key_id),
         payment_signature_hex: hex::encode(decoded.payment_signature),
         allowance_signature_hex: hex::encode(decoded.allowance_signature),
     })
@@ -753,4 +762,57 @@ pub extern "C" fn ofpay_decode_wallet_id_qr(qr_hex: *const c_char) -> *mut c_cha
         key_id_hex: hex::encode(&payload.wallet.key_id),
         expires_at: payload.wallet.expires_at,
     })
+}
+
+#[derive(Deserialize)]
+struct VerifyWalletIdInput {
+    qr_hex: String,
+    public_key_hex: String,
+}
+
+#[derive(Serialize)]
+struct VerifyWalletIdOut {
+    valid: bool,
+    wallet_id_hex: String,
+    device_id_hex: String,
+    key_id_hex: String,
+    expires_at: i64,
+}
+
+/// Verifies an `OFPAYW1` wallet card against the recipient device's Ed25519 key,
+/// including the `key_id` binding. Returns the decoded card fields on success so
+/// a sender can trust the wallet/device/key it just scanned. A sender fetches the
+/// 32-byte device key from `GET /devices/keys/{key_id}` while online.
+#[no_mangle]
+pub extern "C" fn ofpay_verify_wallet_id_qr(input_json: *const c_char) -> *mut c_char {
+    let s = match read_cstr(input_json) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let input: VerifyWalletIdInput = match serde_json::from_str(s) {
+        Ok(v) => v,
+        Err(e) => return err("PAYLOAD_MALFORMED", e.to_string()),
+    };
+    let qr = match hex::decode(&input.qr_hex) {
+        Ok(b) => b,
+        Err(e) => return err("PAYLOAD_MALFORMED", e.to_string()),
+    };
+    let public_key = match hex32(&input.public_key_hex) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let payload = match engine::decode_wallet_id_qr(&qr) {
+        Ok(p) => p,
+        Err(e) => return engine_err(e),
+    };
+    match engine::verify_wallet_id_qr(&payload, &public_key) {
+        Ok(()) => ok(VerifyWalletIdOut {
+            valid: true,
+            wallet_id_hex: hex::encode(&payload.wallet.wallet_id),
+            device_id_hex: hex::encode(&payload.wallet.device_id),
+            key_id_hex: hex::encode(&payload.wallet.key_id),
+            expires_at: payload.wallet.expires_at,
+        }),
+        Err(e) => engine_err(e),
+    }
 }
