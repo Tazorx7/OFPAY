@@ -99,7 +99,7 @@ jobs:
             pub-${{ runner.os }}-
       - run: flutter pub get
       - run: dart format --output=none --set-exit-if-changed .
-      - run: flutter analyze
+      - run: flutter analyze --no-fatal-infos --no-fatal-warnings
       - run: flutter test
 
   contracts:

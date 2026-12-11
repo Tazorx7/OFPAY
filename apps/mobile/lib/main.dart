@@ -1,8 +1,11 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 
 import 'core/api_client.dart';
-import 'core/currency.dart';
+import 'core/encoding.dart';
 import 'core/theme.dart';
 import 'engine/pay_engine.dart';
 import 'models/qr_payload.dart';
@@ -13,6 +16,7 @@ import 'screens/pay_screen.dart';
 import 'screens/payment_ready_screen.dart';
 import 'screens/receive_screen.dart';
 import 'screens/request_allowance_screen.dart';
+import 'screens/scanner_screen.dart';
 import 'screens/security_screen.dart';
 import 'screens/sign_in_screen.dart';
 import 'screens/wallet_screen.dart';
@@ -86,6 +90,8 @@ class _OfpayAppState extends State<OfpayApp> {
       engine: _engine,
       database: _database,
     );
+    // Every API response (success or error) refreshes the trusted clock (A4).
+    _apiClient.onServerTime = _walletState.recordServerTime;
 
     try {
       _isSignedIn = await _walletState.restoreSession().timeout(
@@ -192,11 +198,36 @@ class _MainNavigationContainerState extends State<MainNavigationContainer> {
     );
   }
 
+  /// Opens the camera scanner and returns the decoded value, or null on
+  /// cancel. [decode] receives the QR's raw bytes, never a string.
+  Future<T?> _scan<T>({
+    required String title,
+    required String hint,
+    required ScanDecoder<T> decode,
+  }) {
+    return Navigator.of(context).push<T>(
+      MaterialPageRoute(
+        fullscreenDialog: true,
+        builder: (_) => ScannerScreen<T>(
+          title: title,
+          hint: hint,
+          decode: decode,
+        ),
+      ),
+    );
+  }
+
   void _openPay() {
     Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => PayScreen(
           walletState: widget.walletState,
+          onScan: () => _scan<RecipientQrPayload>(
+            title: 'Scan to pay',
+            hint: "Point the camera at the receiver's OFPAY code.",
+            decode: (bytes) =>
+                widget.walletState.readWalletCard(_qrText(bytes)),
+          ),
           onContinue: (amount, recipient) {
             Navigator.of(context).push(
               MaterialPageRoute(
@@ -233,26 +264,19 @@ class _MainNavigationContainerState extends State<MainNavigationContainer> {
     );
   }
 
-  void _openCheckPayment() {
-    final samplePayload = PaymentQrPayload(
-      transactionId:
-          'tx_${DateTime.now().millisecondsSinceEpoch.toRadixString(16)}',
-      senderWallet: 'w_kwame_77a1',
-      senderDevice: 'kwame_98b2e04df1a2',
-      senderName: 'Kwame Mensah',
-      recipientWallet: widget.walletState.walletId ?? '',
-      amount: const Pesewas(2500),
-      allowanceId: 'allw_sample_912',
-      counter: 12,
-      timestamp: DateTime.now(),
-      signature: 'ed25519_sig_valid_offline_test',
+  Future<void> _openCheckPayment() async {
+    final payload = await _scan<PaymentQrPayload>(
+      title: 'Check payment',
+      hint: "Point the camera at the sender's payment code.",
+      decode: (bytes) => widget.walletState.readPaymentPayload(_qrText(bytes)),
     );
+    if (payload == null || !mounted) return;
 
     Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => CheckPaymentScreen(
           walletState: widget.walletState,
-          payload: samplePayload,
+          payload: payload,
           onAccepted: () {
             Navigator.of(context).pop();
             setState(() => _tabIndex = 1);
@@ -267,6 +291,12 @@ class _MainNavigationContainerState extends State<MainNavigationContainer> {
         ),
       ),
     );
+  }
+
+  /// Signed payloads are raw CBOR bytes; legacy demo strings are UTF-8.
+  String _qrText(Uint8List bytes) {
+    final asText = utf8.decode(bytes, allowMalformed: true);
+    return asText.startsWith('OFPAY_') ? asText : bytesToHex(bytes);
   }
 
   @override

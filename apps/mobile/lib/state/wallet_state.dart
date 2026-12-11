@@ -15,6 +15,7 @@ import '../services/auth_service.dart';
 import '../services/database.dart';
 import '../services/device_signer.dart';
 import '../services/device_service.dart';
+import '../services/server_clock.dart';
 import '../services/wallet_service.dart';
 
 /// Application state: auth, wallet, allowances, transactions, device identity.
@@ -28,6 +29,9 @@ class WalletState extends ChangeNotifier {
   final DeviceSigner? deviceSigner;
   final PayEngine? engine;
   final OfpayDatabase? database;
+
+  /// Trusted server time, advanced monotonically between API responses.
+  final ServerClock serverClock;
 
   bool get _useApi => authService != null && walletService != null;
 
@@ -115,14 +119,19 @@ class WalletState extends ChangeNotifier {
     this.deviceSigner,
     this.engine,
     this.database,
-  });
+    ServerClock? serverClock,
+  }) : serverClock = serverClock ?? ServerClock(database: database);
 
   // -----------------------------------------------------------------------
   // Auth
   // -----------------------------------------------------------------------
 
+  /// Records `meta.server_time` from an API response (A4).
+  void recordServerTime(DateTime serverTime) => serverClock.record(serverTime);
+
   Future<bool> restoreSession() async {
     if (!_useApi) return false;
+    await serverClock.load();
     return authService!.restoreSession();
   }
 
@@ -310,9 +319,14 @@ class WalletState extends ChangeNotifier {
     try {
       final publicKeyHex = await signer.publicKeyHex;
       final keyIdHex = engine.keyId(publicKeyHex);
+      final now = serverClock.effectiveServerNow;
+      if (now == null) {
+        _walletCardError =
+            'Server time unavailable; connect to the network once';
+        return;
+      }
       final expiresAt =
-          DateTime.now().add(const Duration(days: 7)).millisecondsSinceEpoch ~/
-              1000;
+          now.add(const Duration(days: 7)).millisecondsSinceEpoch ~/ 1000;
       final cardJson = <String, Object?>{
         'schema_version': 1,
         'wallet_id': uuidToHex16(walletId),
@@ -363,18 +377,69 @@ class WalletState extends ChangeNotifier {
         publicKeyHex: publicKeyHex,
       );
       if (verified['valid'] != true) return null;
+      final expiresAt = verified['expires_at'] as int;
+      final now = serverClock.effectiveServerNow;
+      if (now != null && now.millisecondsSinceEpoch ~/ 1000 > expiresAt) {
+        _error = 'This wallet code has expired';
+        return null;
+      }
+      final walletId = hex16ToUuid(verified['wallet_id_hex'] as String);
       return RecipientQrPayload.fromCard(
         walletIdHex: verified['wallet_id_hex'] as String,
         deviceIdHex: verified['device_id_hex'] as String,
         keyIdHex: verified['key_id_hex'] as String,
-        expiresAt: verified['expires_at'] as int,
+        expiresAt: expiresAt,
         qrHex: raw,
+        // The signed card carries no display name; show a short wallet label.
+        recipientName: 'Wallet ${_shortenId(walletId)}',
       );
     } catch (e) {
       _error = e.toString();
       return null;
     }
   }
+
+  /// Decodes scanned QR bytes (hex) into a payment preview.
+  ///
+  /// Signed `OFPAY1` payloads are decoded by the engine; the preview is not
+  /// trusted until [verifyIncomingPayment] passes. The legacy unsigned
+  /// `OFPAY_PAY:` string is accepted only for the no-engine demo path.
+  /// Returns null for anything that is not an OFPAY payment.
+  Future<PaymentQrPayload?> readPaymentPayload(String qrHex) async {
+    final engine = this.engine;
+    if (engine != null) {
+      try {
+        final decoded = engine.decodeQr(qrHex);
+        final senderWallet =
+            hex16ToUuid(decoded['sender_wallet_id_hex'] as String);
+        return PaymentQrPayload(
+          transactionId: decoded['tx_id'] as String,
+          senderWallet: senderWallet,
+          senderDevice: hex16ToUuid(decoded['sender_device_id_hex'] as String),
+          senderName: _shortenId(senderWallet),
+          recipientWallet:
+              hex16ToUuid(decoded['recipient_wallet_id_hex'] as String),
+          amount: Pesewas(decoded['amount_minor'] as int),
+          allowanceId: hex16ToUuid(decoded['allowance_id_hex'] as String),
+          counter: decoded['counter'] as int,
+          timestamp: serverClock.effectiveServerNow ?? DateTime.now(),
+          signature: decoded['payment_signature_hex'] as String,
+          qrHex: qrHex,
+        );
+      } catch (_) {
+        _error = 'That code is not a valid OFPAY payment code';
+        return null;
+      }
+    }
+    try {
+      return PaymentQrPayload.decode(utf8.decode(hexToBytes(qrHex)));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  String _shortenId(String value) =>
+      value.length <= 12 ? value : '${value.substring(0, 8)}…';
 
   // -----------------------------------------------------------------------
   // Wallet data (API)
@@ -593,7 +658,13 @@ class WalletState extends ChangeNotifier {
     }
 
     final counter = await database?.incrementCounter() ?? 1;
-    final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final serverNow = serverClock.effectiveServerNow;
+    if (serverNow == null) {
+      throw StateError(
+        'Server time unavailable; connect to the network once',
+      );
+    }
+    final now = serverNow.millisecondsSinceEpoch ~/ 1000;
     final senderKeyId = await _senderKeyIdHex();
 
     // The allowance exactly as the issuer signed it.
@@ -661,7 +732,7 @@ class WalletState extends ChangeNotifier {
     required Pesewas amount,
   }) async {
     final counter = await database?.incrementCounter() ?? 1;
-    final now = DateTime.now();
+    final now = serverClock.effectiveServerNow ?? DateTime.now();
     return PaymentQrPayload(
       transactionId: 'tx_${now.millisecondsSinceEpoch.toRadixString(16)}',
       senderWallet: _walletId ?? '',
@@ -719,11 +790,19 @@ class WalletState extends ChangeNotifier {
           return false;
         }
 
+        // Refuse offline verification when the server-time offset is unknown
+        // or stale; the device clock alone would let an expired QR pass (A4).
+        final serverNow = serverClock.effectiveServerNow;
+        if (serverNow == null) {
+          _error = 'Server time unavailable; connect to the network once';
+          return false;
+        }
+
         final result = engine.verifyQr(
           qrHex: qrHex,
           issuerPublicHex: issuerHex,
           devicePublicHex: deviceHex,
-          serverNow: DateTime.now().millisecondsSinceEpoch ~/ 1000,
+          serverNow: serverNow.millisecondsSinceEpoch ~/ 1000,
           expectedChainContext: _chainContext,
         );
         return result['tx_id'] != null;
@@ -737,7 +816,8 @@ class WalletState extends ChangeNotifier {
     try {
       final decoded = PaymentQrPayload.decode(qrHex);
       if (decoded == null) return false;
-      final notExpired = DateTime.now().isBefore(
+      final now = serverClock.effectiveServerNow ?? DateTime.now();
+      final notExpired = now.isBefore(
         decoded.timestamp.add(const Duration(days: 7)),
       );
       final signatureValid = decoded.signature.startsWith('ed25519_sig_');

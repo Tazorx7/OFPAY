@@ -1,5 +1,4 @@
 import 'package:flutter/material.dart';
-import 'package:qr_flutter/qr_flutter.dart';
 
 import '../core/theme.dart';
 import '../models/qr_payload.dart';
@@ -7,6 +6,7 @@ import '../state/wallet_state.dart';
 import '../widgets/ofpay_alert.dart';
 import '../widgets/ofpay_button.dart';
 import '../widgets/ofpay_card.dart';
+import '../widgets/ofpay_qr_view.dart';
 
 enum _ReceiveState { normal, cameraDenied, unreadableCode }
 
@@ -90,11 +90,10 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
                 child: Column(
                   children: [
                     Center(
-                      child: QrImageView(
-                        data: payload.encode(),
-                        version: QrVersions.auto,
-                        size: 160,
-                        backgroundColor: Colors.white,
+                      child: OfpayQrView(
+                        qrHex: payload.qrHex,
+                        fallbackData: payload.encode(),
+                        size: 220,
                       ),
                     ),
                     const SizedBox(height: 12),

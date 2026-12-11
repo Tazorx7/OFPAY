@@ -192,7 +192,7 @@ ids the payment could not be verified offline.
 
 - `flutter pub get && dart format --output=none --set-exit-if-changed . && flutter analyze
   && flutter test` — this is exactly what the CI `flutter` job runs, and all four pass on
-  this tree (20 tests). `flutter test` needs no device and no engine `.so`.
+  this tree (25 tests). `flutter test` needs no device and no engine `.so`.
 - `flutter test test/engine_vector_signature_test.dart` on its own is the cheap
   interoperability check: it fails if the Dart signer ever stops agreeing with the Rust
   engine's committed signatures.
