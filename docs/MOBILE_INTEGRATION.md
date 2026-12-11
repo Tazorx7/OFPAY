@@ -13,6 +13,17 @@ plus workstream C (engine/FFI) and B (API) for the blocking items in §2.
 contract), [`threat-model.md`](threat-model.md) (limitations 1–10),
 [`../apps/mobile/README.md`](../apps/mobile/README.md).
 
+> **Status update (branch `feature/a/mobile-integration`).** The blocking items in §2 are
+> implemented and the app is no longer the prototype described below. §2.1
+> (`ofpay_challenge_signing_bytes`, `ofpay_key_id`), §2.2 (`OFPAYW1` wallet-ID QR), §2.4
+> (option **B**: `GET /devices/keys/{key_id}`), §2.5 (`staticlib`) and §2.6
+> (`chain_context` in `GET /config/keys`) are in the tree, and the ABI gained
+> `ofpay_verify_wallet_id_qr`. §2.3 is implemented in Dart today — see that section for
+> what shipped, its trade-off, and the native plugin it is designed to be swapped for.
+> The per-file inventory in §1 and the WP tables in §4 are historical: read
+> [`MOBILE_DART_HANDOFF.md`](MOBILE_DART_HANDOFF.md) for the current wiring status and the
+> commands CI runs.
+
 ---
 
 ## 0. TL;DR
@@ -187,6 +198,25 @@ native memory except as a signature. Rotation generates a new key on the same
 That is more Rust/platform work and does not remove the need for secure storage;
 the plugin is the smaller path.
 
+**What shipped now.** `apps/mobile/lib/core/ed25519.dart` implements the exact
+contract above (32-byte public key, 64-byte signature over the engine's bytes,
+`delete()` on rotation) with `package:cryptography` — pure Dart, no platform
+channels — and `DeviceSigner` keeps the seed in `flutter_secure_storage`
+(`ofpay_device_seed`) so it still never reaches Dart callers or the FFI boundary.
+Two consequences to be honest about:
+
+- the seed *is* read by the Dart isolate to sign, so it does not get the Keystore
+  isolation described above (threat-model limitation 5 still applies), and
+- an Ed25519 key generated this way is portable if the device is compromised at
+  install time.
+
+It exists because the workstream needed a verifiable signature to unblock
+enrolment, payments and wallet cards; it is not a substitute for the plugin. The
+plugin replaces `lib/core/ed25519.dart` only — the seam, storage keys and every
+call site stay as they are, and `test/ed25519_test.dart` +
+`test/engine_vector_signature_test.dart` (RFC 8032 and the committed engine
+vectors) keep whichever implementation lands honest.
+
 **Owner:** A (plugin) with C review for the signing contract. **Size:** M.
 
 ### 2.4 Sender public key for offline verification
@@ -222,6 +252,11 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 ```
 
 This is a one-line engine change with no ABI impact. **Owner:** C/DevOps. **Size:** XS.
+
+**Status:** the `staticlib` crate type is already in the tree, and the Dart loader keeps its
+`Platform.isIOS` branch (`DynamicLibrary.process()`), so nothing has to be undone. iOS
+*packaging* (xcframework, `tool/build_ios.sh`, Runner link step) is **deferred**: this
+milestone ships Android only.
 
 ### 2.6 Recommended config addition
 
@@ -539,12 +574,15 @@ Rules that prevent crashes/leaks:
 
 `ofpay_encode_qr` returns `qr_hex` for **raw `OFPAY1` bytes**. `qr_flutter`'s
 `QrImageView(data: …)` encodes a Dart `String` as UTF-8; passing
-`String.fromCharCodes(bytes)` corrupts bytes ≥ 0x80. Use a byte-mode QR encoder
-(the `qr` package exposes a `Uint8List` constructor in current versions; verify
-against your pinned version) or generate the module matrix yourself.
+`String.fromCharCodes(bytes)` corrupts bytes ≥ 0x80.
 
-Acceptance: scan the rendered code with the scanning plugin, compare the scanned
-bytes to `hexDecode(qr_hex)` — they must be equal for 200 random payloads and for
+**Decided (C5, `FFI.md` §5 `ofpay_encode_qr`): the QR carries the raw bytes.** Render
+`hexDecode(qr_hex)` in QR byte mode — a `Uint8List` input, never the hex string. The pinned
+`qr 3.0.3` (via `qr_flutter 4.1.0`) exposes `QrCode.fromUint8List(data:, errorCorrectLevel:)`,
+so this needs `qr` as a direct dependency and a small `CustomPainter`, not a new package.
+
+Acceptance: scan the rendered code with the scanning plugin, compare the scanned bytes to
+`hexDecode(qr_hex)` — they must be equal for 200 random payloads and for
 `tests/vectors/v1/vectors.json` → `payment_qr.hex`.
 
 Likewise, the scanner must expose **raw bytes** (or parse byte mode). Do not

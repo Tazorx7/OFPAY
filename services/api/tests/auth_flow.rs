@@ -371,4 +371,5 @@ async fn config_keys_expose_engine_key_ids() {
     assert_eq!(keys.len(), 1);
     assert_eq!(keys[0]["algorithm"], "Ed25519");
     assert_eq!(keys[0]["key_id"], "0001020304050607");
+    assert_eq!(body["data"]["chain_context"], "ofpay-devnet");
 }

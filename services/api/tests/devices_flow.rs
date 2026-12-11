@@ -256,6 +256,47 @@ async fn enrolment_registers_an_active_key_for_the_user() {
 }
 
 #[tokio::test]
+async fn device_key_lookup_returns_the_registered_public_key() {
+    let app = test_app(pool().await);
+    let (user_id, token) = register(&app).await;
+    let seed = random_seed();
+    let (device_id, key_id) = enrol(&app, &token, user_id, &seed).await;
+    let (_, public_key_b64, _) = key_material(&seed);
+
+    let (status, _, body) = call(
+        &app,
+        "GET",
+        &format!("/devices/keys/{key_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["key_id"], key_id);
+    assert_eq!(body["data"]["device_id"], device_id.to_string());
+    assert_eq!(body["data"]["public_key_b64"], public_key_b64);
+    assert_eq!(body["data"]["status"], "active");
+    assert!(body["data"]["valid_from"]
+        .as_str()
+        .expect("valid_from")
+        .ends_with('Z'));
+    assert!(body["data"]["valid_to"].is_null());
+
+    let (status, _, body) = call(
+        &app,
+        "GET",
+        "/devices/keys/0000000000000000",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    let (status, _, _) = call(&app, "GET", &format!("/devices/keys/{key_id}"), None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
 async fn challenge_is_single_use() {
     let app = test_app(pool().await);
     let (user_id, token) = register(&app).await;

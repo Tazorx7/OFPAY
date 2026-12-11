@@ -14,10 +14,15 @@ use crate::state::AppState;
 #[derive(Debug, Serialize)]
 pub struct KeysResponse {
     pub keys: Vec<IssuerKey>,
+    /// The chain context every signed payment must carry, so a device can bind
+    /// `ofpay_verify_qr`'s `expected_chain_context` to the server instead of a
+    /// build-time guess.
+    pub chain_context: String,
 }
 
 pub async fn issuer_keys(State(state): State<AppState>) -> Response {
     ok(KeysResponse {
         keys: state.config.issuer_keys.clone(),
+        chain_context: state.config.chain_context.clone(),
     })
 }

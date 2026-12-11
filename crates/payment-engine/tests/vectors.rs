@@ -166,3 +166,36 @@ fn signatures_and_key_ids_are_stable() {
     assert_eq!(payment_engine::key_id(&vectors::device_public()).len(), 8);
     assert_eq!(payment_engine::tx_id(&sample.payment).unwrap().len(), 64);
 }
+
+#[test]
+fn wallet_id_qr_round_trips_and_binds_the_key() {
+    let sample = vectors::sample();
+    let recipient_public = payment_engine::public_key_from_seed(&vectors::RECIPIENT_SEED);
+
+    let qr = payment_engine::encode_wallet_id_qr(&sample.wallet_id, &sample.wallet_id_signature)
+        .expect("encode wallet id");
+    assert!(qr.starts_with(payment_engine::WALLET_QR_HEADER));
+
+    let payload = payment_engine::decode_wallet_id_qr(&qr).expect("decode wallet id");
+    assert_eq!(payload.wallet, sample.wallet_id);
+    assert_eq!(payload.signature, sample.wallet_id_signature);
+    payment_engine::verify_wallet_id_qr(&payload, &recipient_public).expect("verify wallet id");
+
+    let mut tampered = payload.clone();
+    tampered.wallet.expires_at += 1;
+    assert_eq!(
+        payment_engine::verify_wallet_id_qr(&tampered, &recipient_public)
+            .unwrap_err()
+            .api_code(),
+        "SIGNATURE_INVALID"
+    );
+
+    let mut wrong_header = qr.clone();
+    wrong_header[0] ^= 0xff;
+    assert_eq!(
+        payment_engine::decode_wallet_id_qr(&wrong_header)
+            .unwrap_err()
+            .api_code(),
+        "PAYLOAD_MALFORMED"
+    );
+}

@@ -15,6 +15,7 @@ checks come from `payment-engine`, never from this crate.
 | `POST /devices` | Engine-verified `ofpay/challenge/v1` proof; creates device + active key |
 | `POST /devices/{device_id}/keys` | New-key proof; retires the old key with a 24 h overlap, keeps the counter |
 | `POST /devices/{device_id}/revoke` | App-admin only; revokes the device and all keys immediately |
+| `GET /devices/keys/{key_id}` | Session-guarded device public key for offline-verify bootstrap; `404` when unknown |
 | `POST /allowances` | Reserves `min(request, cap, available)`; engine-signed allowance; idempotent replay |
 | `GET /allowances/active` | Caller's active/unexpired allowances, optional `?device_id=` |
 | `POST /transactions/sync` | One 200 with per-item outcomes; admitted rows + held outbox; engine-owned admission |
@@ -28,7 +29,7 @@ checks come from `payment-engine`, never from this crate.
 | `POST /reviews/{id}/decisions` | One immutable vote per admin; 2-of-3 resolves atomically with recusal and chain-bound refusal |
 | `GET/POST/DELETE /admins` | App-admin list/add/remove with last-admin protection and audit events |
 | `GET /wallets/me` | Wallet id, available/reserved pesewas, version |
-| `GET /config/keys` | Issuer public keys with engine-computed `key_id` |
+| `GET /config/keys` | Issuer public keys with engine-computed `key_id`, plus `chain_context` |
 
 Every response is `{ "data" | "error", "meta": { "request_id", "server_time" } }`
 and carries the same `x-request-id` header.

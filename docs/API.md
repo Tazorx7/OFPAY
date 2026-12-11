@@ -59,6 +59,7 @@ Clients branch on `error.code`, never on `message`. Idempotent replays return th
 | POST | `/devices` | token | Register device public key with signed proof |
 | POST | `/devices/{device_id}/keys` | token | Rotate to a new key (signed challenge proof) |
 | POST | `/devices/{device_id}/revoke` | app admin | Immediate revocation (compromise/dispute) |
+| GET | `/devices/keys/{key_id}` | token | A device's registered public key (offline-verify bootstrap) |
 | GET | `/config/keys` | none | Current backend allowance issuer public keys (also app-pinned) |
 | GET | `/wallets/me` | token | Wallet id, available/reserved pesewas, version |
 | GET | `/wallets/balance` | token | Available/reserved pesewas, `as_of` |
@@ -100,6 +101,10 @@ Sessions are opaque random tokens; only their hash is stored (`sessions`). Token
 `GET /devices/challenge` returns standard base64 of a 32-byte nonce scoped to the caller's session. Only the newest unconsumed challenge is valid, it is single-use, and it expires after `OFPAY_CHALLENGE_TTL_SECS` (default 5 minutes). The client builds the engine's `Challenge` object (`v`, user id, device id, public key, nonce), canonical-CBOR encodes it and signs the domain-prefixed bytes (`ofpay/challenge/v1`) with the device key. The server verifies with the same engine call and never reimplements the encoding.
 
 `POST /devices` returns `201` with `status = "active"`. `algorithm` must be `Ed25519`, `key_id` must equal the engine's 8-byte SHA-256 prefix of `public_key_b64`, and `device_id` must be a UUID v4 chosen by the client. A device id and a public key can each be registered once.
+
+`GET /devices/keys/{key_id}` (session required) returns a device's registered public key so a recipient can verify a sender it has not met offline: `{ key_id, device_id, public_key_b64, status, valid_from, valid_to }`. The payment QR carries only the 8-byte `key_id`; the recipient fetches and caches this 32-byte key once while online. Device public keys are not secret, so the session only limits anonymous scraping; `valid_to` is `null` for the active key.
+
+`GET /config/keys` also returns `chain_context` (the value `ofpay_verify_qr` expects) alongside the issuer `keys`, so a device does not have to pin it per build.
 
 ### 3.2 Allowances
 
@@ -455,6 +460,7 @@ Locked values (P1 confirmations; see PRD §21):
 | `POST /devices` | Implemented — engine verifies `ofpay/challenge/v1`; creates the device and its active key |
 | `POST /devices/{device_id}/keys` | Implemented — new-key proof, retires the old key with a bounded overlap (capped at live allowance expiry), counter preserved |
 | `POST /devices/{device_id}/revoke` | Implemented — app-admin guard; revokes device and keys immediately, appends an event |
+| `GET /devices/keys/{key_id}` | Implemented — session-guarded device public key for offline-verify bootstrap, `404` when unknown |
 | `POST /allowances` | Implemented — reserves the capped amount, engine-signed allowance, idempotent |
 | `GET /allowances/active` | Implemented — caller's active/unexpired allowances, optional `?device_id=` |
 | `POST /transactions/sync` | Implemented — auth + device/issuer signatures, per-item 200 outcomes, admitted rows + held outbox, conflicts frozen as reviews |
@@ -471,7 +477,7 @@ Locked values (P1 confirmations; see PRD §21):
 | `GET/POST/DELETE /admins` | Implemented — active-admin list, idempotent add/reactivate, last-admin protection, audit events |
 | `GET /wallets/me` | Implemented — `wallet_id`, `available_minor`, `reserved_minor`, `version` |
 | `GET /wallets/balance` | Implemented — `available_minor`, `reserved_minor`, `as_of` (server UTC snapshot) |
-| `GET /config/keys` | Implemented — `key_id` computed by `payment-engine::key_id` |
+| `GET /config/keys` | Implemented — `key_id` computed by `payment-engine::key_id`, plus `chain_context` |
 | `GET /healthz` | Implemented — pings Postgres (liveness) |
 
 All endpoints listed in §3 are implemented.

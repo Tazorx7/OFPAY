@@ -30,6 +30,7 @@ pub fn router(state: AppState) -> Router {
         .route("/devices", post(devices::enrol))
         .route("/devices/{device_id}/revoke", post(devices::revoke))
         .route("/devices/{device_id}/keys", post(devices::rotate_key))
+        .route("/devices/keys/{key_id}", get(devices::device_key))
         .route("/allowances", post(allowances::issue))
         .route("/allowances/active", get(allowances::active))
         .route("/wallets/me", get(wallets::me))

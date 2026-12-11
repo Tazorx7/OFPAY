@@ -90,8 +90,14 @@ Every string-returning function uses one of exactly two shapes:
 | `ofpay_allowance_signing_bytes(json)` | stable | JSON | `{signing_bytes_hex}` |
 | `ofpay_allowance_hash(json)` | stable | JSON | `{allowance_hash_hex}` |
 | `ofpay_tx_id_from_payment_json(json)` | stable | JSON | `{tx_id}` |
-| `ofpay_encode_qr(json)` | stable | JSON | `{qr_hex}` |
+| `ofpay_encode_qr(json)` | stable | JSON | `{qr_hex}` (hex of the raw QR bytes) |
 | `ofpay_check_tx_id(json)` | stable | JSON | `{valid: true}` |
+| `ofpay_key_id(json)` | stable (ABI 2 addition) | JSON | `{key_id_hex}` |
+| `ofpay_challenge_signing_bytes(json)` | stable (ABI 2 addition) | JSON | `{signing_bytes_hex}` |
+| `ofpay_wallet_id_signing_bytes(json)` | stable (ABI 2 addition) | JSON | `{signing_bytes_hex}` |
+| `ofpay_encode_wallet_id_qr(json)` | stable (ABI 2 addition) | JSON | `{qr_hex}` |
+| `ofpay_decode_wallet_id_qr(qr_hex)` | stable (ABI 2 addition) | hex string | wallet-card fields |
+| `ofpay_verify_wallet_id_qr(json)` | stable (ABI 2 addition) | JSON | verified wallet-card fields |
 
 ### 5.1 `ofpay_decode_qr(qr_hex)` — stable
 
@@ -109,10 +115,17 @@ treat its output as trusted.
   "recipient_wallet_id_hex": "e5e5…",
   "sender_device_id_hex": "d4d4…",
   "allowance_id_hex": "a1a1…",
+  "issuer_key_id_hex": "0a1b2c3d4e5f6071",
+  "sender_key_id_hex": "1f2e3d4c5b6a7988",
   "payment_signature_hex": "e3b3…",
   "allowance_signature_hex": "f812…"
 }
 ```
+
+`issuer_key_id_hex` / `sender_key_id_hex` are the 8-byte `key_id`s carried inside the
+signed allowance and payment. A receiver uses them to select the issuer key from
+`GET /config/keys` and to fetch the sender device key from
+`GET /devices/keys/{key_id}` before calling `ofpay_verify_qr`.
 
 `tx_id` is recomputed as `hex(SHA-256(domain ‖ canonical_payment_bytes))`; it is not a
 signed field. Malformed CBOR, wrong header, wrong array length, non-canonical bytes or
@@ -198,6 +211,14 @@ Matching id → `{ "valid": true }`; mismatch → `TX_ID_MISMATCH`.
 Returns `{ "qr_hex": "4f4650415931…" }`. Re-encoding the committed vector reproduces the
 exact `payment_qr.hex` bytes, so this path is byte-identical to the reference encoder.
 
+**Carrier decision (C5): the QR carries the raw bytes, not the hex spelling.**
+`qr_hex` is the *transport* encoding across the FFI; `hexDecode(qr_hex)` — starting with the
+ASCII header `OFPAY1` — is what belongs on screen. Render it in QR **byte mode** and scan with
+a raw-bytes API. Never `String.fromCharCodes(bytes)` on the render side and never
+`String(data:encoding:)`→re-`utf8.encode` on the scan side: both corrupt bytes ≥ `0x80`.
+Scanned bytes must equal `hexDecode(qr_hex)` exactly. `OFPAYW1` wallet cards behave the same
+way through `ofpay_encode_wallet_id_qr`. This is a rendering rule, not an ABI change.
+
 **`ofpay_abi_version()`** returns `2` and takes no arguments. Call it once at load and
 refuse to run against a mismatch.
 
@@ -244,6 +265,87 @@ shown for reference only — Dart sends the long names.
 
 Caps (allowance 10,000 pesewas, wallet 500,000, 5-minute contest window) are enforced
 by the API/database layer, not by this structural ABI.
+
+### 5.6 Device identity and wallet cards (ABI 2 additions)
+
+These are additive symbols: existing callers are unaffected and `ofpay_abi_version()`
+stays `2`. They exist so Dart can enrol a device and publish a wallet card without
+hashing, building canonical CBOR, or duplicating domain separation.
+
+**`ofpay_key_id(json)`** → `{ "key_id_hex": "…" }` — the 8-byte `key_id` for a 32-byte
+Ed25519 public key. This is exactly what the API stores and re-checks on enrolment.
+
+```json
+{ "public_key": "<hex 32 B>" }
+```
+
+**`ofpay_challenge_signing_bytes(json)`** → `{ "signing_bytes_hex": "…" }` — the
+`ofpay/challenge/v1` bytes the device signs to prove possession during enrolment and
+rotation. Equals `challenge.canonical_hex` in the golden vectors. The server rebuilds
+the same `Challenge` and verifies the signature with `public_key`.
+
+```json
+{
+  "schema_version": 1,
+  "user_id":    "<hex 16 B>",
+  "device_id":  "<hex 16 B>",
+  "public_key": "<hex 32 B>",
+  "challenge":  "<hex 32 B>"
+}
+```
+
+**`ofpay_wallet_id_signing_bytes(json)`** → `{ "signing_bytes_hex": "…" }` — the
+`ofpay/wallet-id/v1` bytes the recipient device signs for its wallet card. Equals
+`wallet_id.canonical_hex` in the golden vectors.
+
+```json
+{
+  "schema_version": 1,
+  "wallet_id":  "<hex 16 B>",
+  "device_id":  "<hex 16 B>",
+  "key_id":     "<hex 8 B>",
+  "expires_at": 1700000300
+}
+```
+
+**`ofpay_encode_wallet_id_qr(json)`** takes the same fields plus the 64-byte
+`signature_hex` and returns `{ "qr_hex": "…" }`. The bytes are an `OFPAYW1` header
+followed by canonical CBOR `[wallet_signing_bytes, signature]`. `OFPAYW1` is distinct
+from the payment `OFPAY1` header so a scanner cannot confuse the two.
+
+**`ofpay_decode_wallet_id_qr(qr_hex)`** → wallet-card fields (preview only):
+
+```json
+{
+  "wallet_id_hex": "c3c3…",
+  "device_id_hex": "d4d4…",
+  "key_id_hex": "6c8f8607dbe87077",
+  "expires_at": 1700000300
+}
+```
+
+It rejects a non-`OFPAYW1` header, non-canonical bytes and an unsupported
+`schema_version` with `PAYLOAD_MALFORMED` / `SCHEMA_UNSUPPORTED`.
+
+**`ofpay_verify_wallet_id_qr(json)`** verifies the card signature offline:
+
+```json
+// input
+{ "qr_hex": "4f465041595731…", "public_key_hex": "<hex 32 B>" }
+// data on success
+{
+  "valid": true,
+  "wallet_id_hex": "c3c3…",
+  "device_id_hex": "d4d4…",
+  "key_id_hex": "6c8f8607dbe87077",
+  "expires_at": 1700000300
+}
+```
+
+`public_key_hex` is the recipient device key fetched from
+`GET /devices/keys/{key_id}` while online, then cached. A wrong key returns
+`SIGNATURE_INVALID`; the `key_id` carried in the card is checked against the key, so a
+card cannot be replayed under another device's identity.
 
 ## 6. Error codes
 
@@ -294,6 +396,10 @@ only ever signs payment bytes.
   `payment_qr.hex`, `tx_id` matches, `check_tx_id` accepts/rejects, null inputs rejected.
 - `crates/payment-engine-ffi/tests/hardening_ffi.rs` — oversized/non-UTF-8/empty
   input, envelope shape, and a stable `EngineError → code` map.
+- `crates/payment-engine-ffi/tests/identity_ffi.rs` — `ofpay_key_id`,
+  `ofpay_challenge_signing_bytes` and the wallet-card symbols against the golden
+  vectors, plus encode/decode round-trip, signature verification and input-length
+  rejection.
 
 ```bash
 cargo test -p payment-engine -p payment-engine-ffi
@@ -310,7 +416,9 @@ and a schema bump creates `v2/`.
 The ABI is additive where possible. Breaking changes (renamed fields, changed envelope,
 different signing bytes) bump `OFPAY_FFI_ABI`. ABI v2 added `ofpay_abi_version()` so Dart
 can call it once at load and refuse an incompatible library, and added the
-creation/preflight surface described in §5.4. The current version is `2`.
+creation/preflight surface described in §5.4. ABI 2 also gained the additive device
+identity and wallet-card symbols in §5.6 (existing symbols and the version number are
+unchanged). The current version is `2`.
 
 ## 10. Merged engine changes
 

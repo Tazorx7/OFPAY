@@ -24,6 +24,9 @@ pub const CHECKPOINT_DOMAIN: &str = "ofpay/checkpoint/v1";
 pub const CHECKPOINT_VERSION: u16 = 1;
 pub const CURRENCY: &str = "GHS";
 pub const QR_HEADER: &[u8] = b"OFPAY1";
+/// Wallet-identification QR header (Stage 2). Distinct from [`QR_HEADER`] so a
+/// scanner cannot confuse a wallet card with a payment payload.
+pub const WALLET_QR_HEADER: &[u8] = b"OFPAYW1";
 pub const QR_TARGET_BYTES: usize = 600;
 pub const QR_HARD_CAP: usize = 800;
 
@@ -487,6 +490,65 @@ pub fn decode_qr(bytes: &[u8]) -> Result<QrPayload, EngineError> {
         allowance: decode_signed(allowance_bytes, ALLOWANCE_DOMAIN)?,
         allowance_signature,
     })
+}
+
+/// A decoded wallet-identification QR: the signed [`WalletIdQr`] and the
+/// recipient device's signature over it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalletIdPayload {
+    pub wallet: WalletIdQr,
+    pub signature: [u8; 64],
+}
+
+/// Wallet-identification QR: header + canonical wallet object and its signature.
+/// The signature binds the wallet, device, key id and expiry so a raw UUID card
+/// cannot be forged or replayed past `expires_at`.
+pub fn encode_wallet_id_qr(
+    wallet: &WalletIdQr,
+    signature: &[u8; 64],
+) -> Result<Vec<u8>, EngineError> {
+    let envelope = Value::Array(vec![
+        Value::Bytes(signing_bytes(wallet)?),
+        Value::Bytes(signature.to_vec()),
+    ]);
+    let mut bytes = WALLET_QR_HEADER.to_vec();
+    ciborium::ser::into_writer(&envelope, &mut bytes).map_err(|_| EngineError::PayloadMalformed)?;
+    Ok(bytes)
+}
+
+/// Decodes a wallet-identification QR without verifying it. A sender may use the
+/// preview to fill the recipient field while online; use [`verify_wallet_id_qr`]
+/// with the recipient's device key before trusting it offline.
+pub fn decode_wallet_id_qr(bytes: &[u8]) -> Result<WalletIdPayload, EngineError> {
+    if !bytes.starts_with(WALLET_QR_HEADER) {
+        return Err(EngineError::PayloadMalformed);
+    }
+    let value: Value = ciborium::de::from_reader(&mut &bytes[WALLET_QR_HEADER.len()..])
+        .map_err(|_| EngineError::PayloadMalformed)?;
+    let items = value.as_array().ok_or(EngineError::PayloadMalformed)?;
+    if items.len() != 2 {
+        return Err(EngineError::PayloadMalformed);
+    }
+    let wallet_bytes = items[0].as_bytes().ok_or(EngineError::PayloadMalformed)?;
+    let signature =
+        signature_from_bytes(items[1].as_bytes().ok_or(EngineError::PayloadMalformed)?)?;
+    Ok(WalletIdPayload {
+        wallet: decode_signed(wallet_bytes, WALLET_ID_DOMAIN)?,
+        signature,
+    })
+}
+
+/// Verifies a wallet-identification QR against the recipient device's Ed25519
+/// key, including the `key_id` binding.
+pub fn verify_wallet_id_qr(
+    payload: &WalletIdPayload,
+    device_public: &[u8; 32],
+) -> Result<(), EngineError> {
+    verify_with_public(device_public, &payload.wallet, &payload.signature)?;
+    if payload.wallet.key_id != key_id(device_public).to_vec() {
+        return Err(EngineError::AllowanceMismatch);
+    }
+    Ok(())
 }
 
 /// Offline verification performed by the recipient before showing LOCALLY_VERIFIED.
