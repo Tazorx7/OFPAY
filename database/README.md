@@ -35,3 +35,7 @@ done
 ```
 
 Or just start the service: `cargo run -p ofpay-api` applies pending migrations.
+
+Optional demo rows live in [`seeds/`](seeds/README.md) (three users with wallets,
+`psql -f` after the migrations). Seeds are not migrations and never run
+automatically; CI only applies `migrations/*.sql`.

@@ -919,3 +919,81 @@ async fn history_and_detail_are_scoped_to_participants_and_paginate() {
     let (status, _, body) = call(&app, "GET", "/transactions", None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
 }
+
+/// Strict `YYYY-MM-DDTHH:MM:SSZ`: the shape `meta_now()` produces and the one
+/// the phone's `ServerClock` parses. Returns the stamp.
+fn server_time_secs(body: &Value) -> String {
+    let stamp = body["meta"]["server_time"]
+        .as_str()
+        .unwrap_or_else(|| panic!("meta.server_time missing: {body}"));
+    assert_eq!(stamp.len(), 20, "expected second precision: {stamp}");
+    for (index, byte) in stamp.bytes().enumerate() {
+        let expected = match index {
+            4 | 7 => b'-',
+            10 => b'T',
+            13 | 16 => b':',
+            19 => b'Z',
+            _ => {
+                assert!(byte.is_ascii_digit(), "unexpected byte in {stamp}");
+                continue;
+            }
+        };
+        assert_eq!(byte, expected, "unexpected byte in {stamp}");
+    }
+    stamp.to_owned()
+}
+
+/// B4: every response carries `meta.server_time`, and an idempotent replay
+/// regenerates it instead of copying the stored row (`docs/API.md` §1, §3.4).
+/// The phone treats this field as its only trusted clock source, so a replay
+/// that echoed the original timestamp would quietly move a client's clock
+/// backwards.
+#[tokio::test]
+async fn meta_server_time_is_fresh_on_replay_and_present_on_error() {
+    let pool = pool().await;
+    let app = app(AppState::new(pool.clone(), test_config(100)));
+    let (user_id, wallet_id, token) = register(&app, &phone()).await;
+    let (_, recipient_wallet_id, _) = register(&app, &phone()).await;
+    let (device_id, device_seed) = enrol_device(&app, user_id, &token).await;
+    let allowance = issue_allowance(&app, &token, device_id, wallet_id, device_seed, 5_000).await;
+    let payment = payment_for(
+        &allowance,
+        recipient_wallet_id,
+        1_000,
+        1,
+        allowance.expires_at - 1,
+    );
+    let (tx_id, qr_b64) = signed_qr(&allowance, device_seed, &payment);
+    let batch_id = Uuid::new_v4();
+    let key = Uuid::new_v4().to_string();
+
+    let (status, first) =
+        sync_with_idempotency(&app, &token, &key, batch_id, vec![item(&tx_id, &qr_b64)]).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let first_stamp = server_time_secs(&first);
+
+    // Second precision: wait for the next second so "fresh" is observable.
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+
+    let (status, replay) =
+        sync_with_idempotency(&app, &token, &key, batch_id, vec![item(&tx_id, &qr_b64)]).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    let replay_stamp = server_time_secs(&replay);
+    assert!(
+        replay_stamp > first_stamp,
+        "replay must regenerate meta.server_time: first {first_stamp}, replay {replay_stamp}"
+    );
+
+    // The error envelope carries the same field for the same reason.
+    let (status, body) = sync_with_idempotency(
+        &app,
+        &token,
+        "not-a-uuid",
+        batch_id,
+        vec![item(&tx_id, &qr_b64)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "PAYLOAD_MALFORMED");
+    server_time_secs(&body);
+}
