@@ -218,6 +218,8 @@ a raw-bytes API. Never `String.fromCharCodes(bytes)` on the render side and neve
 `String(data:encoding:)`→re-`utf8.encode` on the scan side: both corrupt bytes ≥ `0x80`.
 Scanned bytes must equal `hexDecode(qr_hex)` exactly. `OFPAYW1` wallet cards behave the same
 way through `ofpay_encode_wallet_id_qr`. This is a rendering rule, not an ABI change.
+App-side implementation: `lib/widgets/ofpay_qr_view.dart` (`QrCode.fromUint8List`) and
+`lib/screens/scanner_screen.dart` (`Barcode.rawDecodedBytes`).
 
 **`ofpay_abi_version()`** returns `2` and takes no arguments. Call it once at load and
 refuse to run against a mismatch.

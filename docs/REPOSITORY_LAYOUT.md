@@ -57,4 +57,8 @@ Root-level files (`README.md`, `LICENSE`, `.gitignore`, `.env.example`, `Cargo.t
 3. **`docs/` is contract territory.** PRD §§20–21, `API.md`, `architecture.md` and `threat-model.md` are binding; changing them needs group agreement, not a solo edit. `FFI.md` documents the implemented ABI and must be updated alongside any ABI change.
 4. **`.github/workflows/` is DevOps-owned.** Do not weaken `ci-gate` or the weekly scheduled audit.
 5. **Every feature branch starts from `master`; PRs target `master`.** `main` moves only via a promotion PR.
-6. CODEOWNERS currently requests all write collaborators on every PR. It is not yet routed by folder; per-folder rules require an explicit workstream-to-person mapping decision.
+6. CODEOWNERS requires an owner review on every PR and is folder-routed where it matters:
+   `.github/` and `/infrastructure/` can only be approved by `@Neequaye279` or `@Tazorx7`, and
+   `CODEOWNERS` itself needs one of its listed owners. Everything else is approved by any
+   listed owner, which keeps an owner-authored PR from being blocked by the
+   no-self-approval rule.

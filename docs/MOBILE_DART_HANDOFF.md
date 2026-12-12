@@ -2,13 +2,14 @@
 
 Status: **Done.** Rust/API surface, Dart wiring and the device signer's Ed25519
 primitive are all in place (see `docs/FFI.md` §5.5–§5.7, §7 and `docs/API.md` §3.1).
-Everything below is `[x]`; nothing in this document is open. Verified with the real
-toolchain (Flutter 3.50.2 stable / Dart 3.14.2):
+Everything below is `[x]`; nothing in this document is open. Verified with a real
+toolchain (Flutter 3.50.2 stable / Dart 3.14.2 locally; CI pins **Flutter 3.47.5** in
+`.github/workflows/ci.yml`, which is the team baseline):
 
 ```
 dart format --output=none --set-exit-if-changed .   # clean
 flutter analyze                                     # No issues found
-flutter test                                        # 20/20 passed
+flutter test                                        # 25/25 passed
 ```
 
 The deferred Rust symbol in §F is implemented (`ofpay_verify_wallet_id_qr`), and §B now
@@ -207,14 +208,15 @@ ids the payment could not be verified offline.
 
 ## Coordination
 
-- Branch: `feature/a/mobile-integration`. The Rust surface commit is `0d8e1e8` (on top of
-  `576f4c9`). **Do not force-push over it**; push Dart commits on top, then open the PR.
+- Branch: `feature/a/mobile-integration` (merged in PR #56). The Rust surface commit is
+  `0d8e1e8` (on top of `576f4c9`). **Do not force-push over it.**
 - Item F (the Rust verification symbol) is done — see §F.
-- One new pub dependency: `cryptography: ^2.9.0` (pure Dart, no platform code) for the
-  Ed25519 primitive in §B. It is the only dependency added; `pubspec.lock` also moved
-  `test_api` / `vector_math` / two transitive entries because Flutter stable 3.50.2 pins
-  them — `flutter pub get` does this upgrade on any machine, so the lock must travel with
-  the change.
+- One new pub dependency at the time: `cryptography: ^2.9.0` (pure Dart, no platform code) for
+  the Ed25519 primitive in §B. Since then the app also takes `mobile_scanner` and `qr`
+  directly (PR #57). `pubspec.lock` also moved `test_api` / `vector_math` / two transitive
+  entries because the Flutter SDK pins them (3.50.2 on the machine that produced the lock,
+  3.47.5 in CI) — `flutter pub get` does this on any machine, so the lock travels with the
+  change.
 - Formatting: `dart format .` at Flutter stable also re-wrapped two files that were
   already drifting at `HEAD` (`lib/screens/check_payment_screen.dart`,
   `test/check_payment_test.dart`). Whitespace only — the CI format step is red without it.
