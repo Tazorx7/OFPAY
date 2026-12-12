@@ -21,6 +21,13 @@ cargo build -p payment-engine-ffi --release
 # target/release/payment_engine_ffi.dll     (Windows)
 ```
 
+The host build is offline-reproducible: `Cargo.lock` is committed, so
+`cargo build -p payment-engine-ffi --release --locked --offline` succeeds against a
+warm registry with no network. Android cross-builds use the same crate and
+`crate-type`; they need `cargo ndk` and an NDK, so CI's `android-build` job proves
+the three ABIs (`arm64-v8a`, `armeabi-v7a`, `x86_64`) from a clean checkout
+(`.github/workflows/ci.yml`).
+
 All symbols are `extern "C"` and `#[no_mangle]`. From Dart:
 
 ```dart

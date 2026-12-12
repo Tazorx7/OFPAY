@@ -68,20 +68,20 @@ The scanner reads `Barcode.rawDecodedBytes` (falling back to `rawBytes`), never 
 | A5 ✔ | Byte-mode QR: `hexToBytes(qrHex)` → `QrCode.fromUint8List` + `QrPainter` (EC M, 220 px), no hex string to `QrImageView` (`lib/widgets/ofpay_qr_view.dart`) | Scanned bytes equal `hexDecode(qr_hex)` for the committed vector — still to be proven on a device in E3 | 0.5 (done) | C5 ✔ |
 | A8 | Auto-sync: connectivity listener, retry with jittered backoff, refresh on app resume, poll `BLOCKCHAIN_SUBMISSION → RECONCILED`; reuse the existing `Idempotency-Key` path | Kill/restore connectivity mid-queue: nothing is lost or double-admitted; status reaches `RECONCILED` without a manual tap | 1.0 | B-support |
 
-### B — Backend and database · ~1 d — **@Tazorx7**
+### B — Backend and database · done — **@Tazorx7**
 
 | ID | Deliverable | Acceptance | Days |
 | --- | --- | --- | ---: |
-| B4 | Verify (do not rebuild) the clock contract: `meta.server_time` present on success, error and idempotent replay; `API.md` §1 says so | Confirmed by an existing test or a one-line addition; no code change expected | 0.1 |
-| B-seed | `database/seeds/` demo users, wallets, caps and an issuer key so acceptance runs need no hand-made fixtures | `psql -f` then two logins work out of the box | 0.5 |
-| B-support | Confirm and document `Idempotency-Key` + retry semantics for `POST /transactions/sync` so A8 can retry safely | Documented in `API.md`; A8 has a contract to code against | 0.4 |
+| B4 ✔ | Verify (do not rebuild) the clock contract: `meta.server_time` present on success, error and idempotent replay; `API.md` §1 says so | `services/api/tests/sync_flow.rs` adds `meta_server_time_is_fresh_on_replay_and_present_on_error`: strict secs-precision RFC 3339 on success, a *fresh* value on idempotent replay, and present on the error envelope | 0.1 (done) |
+| B-seed ✔ | `database/seeds/` demo users and wallets so acceptance runs need no hand-made fixtures | `0001_demo_users.sql` + `README.md`; `psql -f` twice is a no-op, and `seeds_flow.rs` logs in through the real router and checks the 500,000-pesewa balances. Issuer key stays config/Vault-only (documented); caps/allowances are issued, not seeded | 0.5 (done) |
+| B-support ✔ | Confirm and document `Idempotency-Key` + retry semantics for `POST /transactions/sync` so A8 can retry safely | `API.md` §3.4 "Retrying `POST /transactions/sync`": same key+body on timeout/5xx, 409 is a bug, per-item results authoritative, `tx_id` keeps dedupe safety past the 7-day window | 0.4 (done) |
 
-### C — Cryptographic engine and FFI · ~0.75 d — **@Tazorx7**
+### C — Cryptographic engine and FFI · ~0.25 d — **@Tazorx7**
 
 | ID | Deliverable | Acceptance | Days |
 | --- | --- | --- | ---: |
 | C5 ✔ | QR carrier = **raw bytes**, documented in `FFI.md` §5 (`ofpay_encode_qr`) and `MOBILE_INTEGRATION.md` §3.6. No ABI change | A5/A2 implement a written contract; docs match behaviour | 0.25 (done) |
-| C6 | Make the host build hermetic for CI (no network, reproducible) and confirm `cargo ndk` works with `crate-type = ["cdylib", "staticlib", "rlib"]` | D9 can build both the host `.so` and the Android ABIs from a clean checkout | 0.5 |
+| C6 ✔ | Make the host build hermetic for CI (no network, reproducible) and confirm `cargo ndk` works with `crate-type = ["cdylib", "staticlib", "rlib"]` | `cargo build -p payment-engine-ffi --release --locked --offline` produces `.so` + `.a`; CI `android-build` builds all three ABIs from a clean checkout. Recorded in `FFI.md` §1 | 0.5 (done) |
 | C-review | Review A4 (clock inputs to the engine) and A5 (QR bytes) for crypto correctness | Approving review on both PRs | — |
 
 ### D — Blockchain infrastructure · ~1 d
@@ -115,9 +115,9 @@ Approve the milestone PRs (`.github/` and `infrastructure/` need `@Neequaye279` 
 `@Tazorx7`), close or rebase PR #50, record the iOS scope decision, sign off the demo. D9 is
 already a required check (it sits in `ci-gate`'s `needs`), so that decision is settled.
 
-**Total:** ≈18 person-days as scoped. Landed: C5 (0.25), A2/A4/A5 (2.75), D9 (1.0) — 4 of the
-18. **≈13.75 person-days remain** (D0 drops to 0.75 now that CI pins the NDK), ≈9 elapsed if
-the tracks below run in parallel.
+**Total:** ≈18 person-days as scoped. Landed: C5 + C6 (0.75), A2/A4/A5 (2.75), D9 (1.0),
+B4/B-seed/B-support (1.0) — 5.5 of the ≈18. **≈13 person-days remain** (D0 drops to 0.75 now
+that CI pins the NDK), ≈8.5 elapsed if the tracks below run in parallel.
 
 ---
 
@@ -127,14 +127,14 @@ the tracks below run in parallel.
 D9 ✔ CI native job ──────────────────────────────────────┐
 A5 ✔ render ──► A2 ✔ scanner ───────────────────────────┤
 A4 ✔ clock ──────────────────────────────────────────── ├──► E3 acceptance ──► E12
-B-seed + B-support + D-notary + D11 ────────────────────┤
+B-seed ✔ + B-support ✔ + D-notary + D11 ───────────────┤
 D0 toolchain ──► A1 build script ───────────────────────┘
-C6 hermetic build ──────────────────────────────────────┘
+C6 ✔ hermetic build ────────────────────────────────────┘
 ```
 
-1. **Now:** D0 + A1 (a developer must be able to reproduce CI's APK), B-seed/B-support (unblock
-   A8 and E3 fixtures), C6, D11/D-notary.
-2. **Then:** E3 on two phones with the CI artifact or a local A1 build; A8 after B-support.
+1. **Now:** D0 + A1 (a developer must be able to reproduce CI's APK), D11/D-notary. B-seed and
+   B-support are done, so A8 and E3 have their fixtures and retry contract.
+2. **Then:** E3 on two phones with the CI artifact or a local A1 build; A8 (contract ready).
 3. **Last:** E6/E7, E12/E13, demo sign-off.
 
 ## 4. Review and approval

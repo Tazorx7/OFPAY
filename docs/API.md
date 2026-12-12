@@ -369,6 +369,15 @@ Locked P1 behaviour:
 - **Replay body:** the stored hash detects a replay; `/transactions/sync`, `/transactions/{id}` and `/blockchain/transaction/{id}` regenerate the domain payload from current DB state (fresh `meta.server_time`) so a delayed client never sees a stale status. Non-status mutations such as `POST /allowances` return the stored response verbatim — re-running issuance would reserve funds twice.
 - **Hash input:** canonicalised JSON body only (sorted keys, no `meta`); headers other than the key itself are excluded. Deterministic across client retries.
 
+#### Retrying `POST /transactions/sync`
+
+The client owns retries; these rules keep a retry from becoming a second payment (`B-support`):
+
+- **One key per logical batch, resent verbatim.** Mint a fresh `Idempotency-Key` (UUID v4) per batch and resend the *same* key and body on timeout, connection reset or `500 INTERNAL`. A resent item is matched on `tx_id` and comes back `DUPLICATE_TX` with its current status, so the retry cannot post the same payment twice.
+- **A changed body under the same key is a client bug.** `IDEMPOTENCY_CONFLICT` (409) means the key was reused with different bytes; resending keeps failing. Use a new key only for a genuinely new batch.
+- **Per-item results are authoritative.** A `200` batch can mix accepted items, `DUPLICATE_TX` replays, `DUPLICATE_TX_DIFFERENT_PAYLOAD` conflicts and item-level rejections. Only retry items that are not terminal; a terminal item resent returns its stored status rather than a new effect.
+- **Retention is 7 days** (`RETENTION_DAYS`). After the window the idempotency row is swept, but the `UNIQUE(tx_id)` transaction row still blocks a duplicate effect: a resend returns `DUPLICATE_TX` with the prior state (or `DUPLICATE_TX_DIFFERENT_PAYLOAD` if the bytes differ), never a second claim. A 409 is never a transient signal — retrying it unchanged cannot succeed.
+
 ### 3.5 Review decisions and app admins (P1)
 
 A sync conflict freezes both claims as a review (`reviews` + `review_claims`). Admins inspect it and vote:
