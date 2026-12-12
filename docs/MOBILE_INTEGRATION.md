@@ -13,55 +13,48 @@ plus workstream C (engine/FFI) and B (API) for the blocking items in §2.
 contract), [`threat-model.md`](threat-model.md) (limitations 1–10),
 [`../apps/mobile/README.md`](../apps/mobile/README.md).
 
-> **Status update (branch `feature/a/mobile-integration`).** The blocking items in §2 are
-> implemented and the app is no longer the prototype described below. §2.1
-> (`ofpay_challenge_signing_bytes`, `ofpay_key_id`), §2.2 (`OFPAYW1` wallet-ID QR), §2.4
-> (option **B**: `GET /devices/keys/{key_id}`), §2.5 (`staticlib`) and §2.6
-> (`chain_context` in `GET /config/keys`) are in the tree, and the ABI gained
-> `ofpay_verify_wallet_id_qr`. §2.3 is implemented in Dart today — see that section for
-> what shipped, its trade-off, and the native plugin it is designed to be swapped for.
-> The per-file inventory in §1 and the WP tables in §4 are historical: read
-> [`MOBILE_DART_HANDOFF.md`](MOBILE_DART_HANDOFF.md) for the current wiring status and the
-> commands CI runs.
+> **Status (2026-12-12, `master`).** The guide below was written against the prototype.
+> Everything in §2 is now implemented:
+> §2.1 (`ofpay_challenge_signing_bytes`, `ofpay_key_id`), §2.2 (`OFPAYW1` wallet-ID QR), §2.4
+> (option **B**: `GET /devices/keys/{key_id}`), §2.5 (`staticlib`) and §2.6 (`chain_context`
+> in `GET /config/keys`), plus `ofpay_verify_wallet_id_qr`. §2.3 is implemented in Dart. The
+> app is wired to the engine and API (PR #56), renders QR codes in byte mode, scans with the
+> camera and anchors on server time (PR #57), and CI builds a debug APK (#58). The per-file
+> inventory in §1 and the WP tables in §4 are **historical** — read
+> [`MOBILE_DART_HANDOFF.md`](MOBILE_DART_HANDOFF.md) for the wiring and
+> [`MOBILE_REMAINING.md`](MOBILE_REMAINING.md) for what is actually left.
 
 ---
 
 ## 0. TL;DR
 
-The app is a **UI prototype**: six screens render hard-coded mock QR strings and
-nothing calls the engine or the API. The backend, engine, FFI and notary are done
-and tested; mobile is the largest remaining gap (~20% complete).
+The app is wired: 10 screens read `WalletState`, which talks to the API and to the engine over
+`dart:ffi` (17 ABI-v2 symbols). Payments are signed on the device and rendered as raw bytes;
+the recipient scans them, verifies offline and syncs later. What the earlier version of this
+section called "three cross-team gaps" (§2.1 challenge/key-id ABI, §2.2 wallet-ID QR, §2.4
+sender-key lookup) are all closed, and §2.3's signer decision is recorded there.
 
-Three **cross-team gaps** must land first (they are not mobile-only work):
-
-1. the ABI has **no way to produce enrolment/rotation signing bytes** or the
-   device `key_id` (both required by `POST /devices`);
-2. the ABI has **no wallet-ID QR** encode/decode (Stage 2: recipient displays a
-   wallet QR);
-3. there is **no device signing surface** and no way for a recipient to learn the
-   sender's device public key for offline `ofpay_verify_qr`.
-
-Once those exist, the mobile work is mechanical but large: platform build of the
-Rust library, FFI binding, secure key + signer, payment/QR creation, scanner +
-local verify, SQLite queue/counter, sync/status loop, and honest UI states.
+What is genuinely left is packaging, acceptance and evidence — not wiring:
 
 | Area | Today | Remaining |
 | --- | --- | --- |
-| Screens / navigation | 6 screens, mock data | Real data, state machine, error/empty/offline states |
-| Engine FFI | Not used; no `dart:ffi`, no `ffi` dep | Bind 11 symbols, envelope/memory wrapper, ABI guard |
-| Native build | None checked in | Android `jniLibs` via `cargo-ndk`; iOS static lib/xcframework |
-| Device identity | None | Key generation, secure storage, signing plugin, enrolment/rotation |
-| Allowance | None | Fetch, reconstruct engine `Allowance`, hash, store |
-| Payment + QR | Mock string | Engine signing bytes, signature, `ofpay_encode_qr`, byte-mode QR |
-| Scan + verify | None | Scanner plugin, `ofpay_verify_qr`, local `LOCALLY_VERIFIED` state |
-| Persistence | None | SQLite: allowances, pending sends, incoming, counters, last server time |
-| Sync / status | None | Batch sync with idempotency, per-item results, status polling |
-| Tests / CI | 1 navigation widget test | FFI golden-vector tests, negative cases, native build in CI |
-| Security hardening | None | No secret logging, no key reuse, no local-time trust, root/jailbreak stance |
+| Native build | CI cross-compiles 3 ABIs + debug APK (#58) | A local `tool/build_android.sh` (A1) and documented SDK/NDK setup (D0) |
+| Device run | One CI-built APK | Two-device airplane-mode acceptance (E3), on-device QR density + latency numbers (E12) |
+| Sync | Manual sync with `Idempotency-Key` | Connectivity-triggered retry/backoff and status polling (A8) |
+| Tests | 25 Dart tests incl. RFC 8032 + engine vectors | FFI-backed test (E6), per-state widget tests (E7) |
+| Hardening | Server-clock anchor, no secret logging | Threat-model entries for clock trust, root/jailbreak, pinning (E13) |
+
+The rest of this document is kept as the contract and design record: it explains **why** the
+ABI has these symbols, the shapes the API returns, and the acceptance criteria behind each
+work package.
 
 ---
 
-## 1. Where the app is today
+## 1. Where the app was (historical snapshot)
+
+Everything in §1 describes the prototype at the time this guide was written and is kept as
+record. The current layout is `lib/{core,engine,models,screens,services,state,widgets}` with
+10 screens — see `apps/mobile/README.md` §Layout.
 
 ### 1.1 Files
 
@@ -75,12 +68,13 @@ local verify, SQLite queue/counter, sync/status loop, and honest UI states.
 | `lib/check_payment_screen.dart` | 120 | Shows a **hard-coded** "GH₵ 25.00 from Kwame Mensah" and accept/reject buttons. |
 | `test/widget_test.dart` | 73 | Only tests navigation into `CheckPaymentScreen`. |
 
-### 1.2 Dependencies
+### 1.2 Dependencies (then)
 
-`pubspec.yaml` has `flutter`, `cupertino_icons`, `google_fonts`, `qr_flutter`,
-`material_ui`. It does **not** have: `ffi`, an HTTP client, SQLite, secure
-storage, a camera/scanner, or any crypto package. Nothing in `lib/` imports
-`dart:ffi`.
+`pubspec.yaml` had `flutter`, `cupertino_icons`, `google_fonts`, `qr_flutter`,
+`material_ui`. It did **not** have `ffi`, an HTTP client, SQLite, secure storage, a
+camera/scanner, or any crypto package. Today it has all of those:
+`ffi`, `http`, `sqflite`, `flutter_secure_storage`, `mobile_scanner ^7.5.0`,
+`cryptography`, plus `qr ^3.0.3` for byte-mode rendering.
 
 ### 1.3 Two import systems
 
@@ -577,16 +571,21 @@ Rules that prevent crashes/leaks:
 `String.fromCharCodes(bytes)` corrupts bytes ≥ 0x80.
 
 **Decided (C5, `FFI.md` §5 `ofpay_encode_qr`): the QR carries the raw bytes.** Render
-`hexDecode(qr_hex)` in QR byte mode — a `Uint8List` input, never the hex string. The pinned
-`qr 3.0.3` (via `qr_flutter 4.1.0`) exposes `QrCode.fromUint8List(data:, errorCorrectLevel:)`,
-so this needs `qr` as a direct dependency and a small `CustomPainter`, not a new package.
+`hexDecode(qr_hex)` in QR byte mode — a `Uint8List` input, never the hex string.
+
+Implemented in `lib/widgets/ofpay_qr_view.dart`: `hexToBytes(qrHex)` →
+`QrCode.fromUint8List(data:, errorCorrectLevel: QrErrorCorrectLevel.M)` →
+`QrPainter.withQr` at 220 px, with `qr: ^3.0.3` as a direct dependency. The only string path
+left is the unsigned `OFPAY_RECV:` / `OFPAY_PAY:` demo fallback, used when `qrHex` is empty.
 
 Acceptance: scan the rendered code with the scanning plugin, compare the scanned bytes to
 `hexDecode(qr_hex)` — they must be equal for 200 random payloads and for
 `tests/vectors/v1/vectors.json` → `payment_qr.hex`.
 
 Likewise, the scanner must expose **raw bytes** (or parse byte mode). Do not
-round-trip through a `String` on the scan path.
+round-trip through a `String` on the scan path. `lib/screens/scanner_screen.dart` reads
+`Barcode.rawDecodedBytes` (handling both `DecodedBarcodeBytes` and
+`DecodedVisionBarcodeBytes`) and falls back to `Barcode.rawBytes`; `rawValue` is never used.
 
 ---
 

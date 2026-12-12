@@ -19,49 +19,53 @@ unclaimed row in a PR or issue first (`CONTRIBUTING.md`: claim only after group 
 | Layer | State |
 | --- | --- |
 | Engine, FFI (ABI 2), API, DB, notary | Done, tested (`cargo test --workspace`, `forge test`) |
-| App wiring | Done: 10 screens, 17 FFI symbols, Ed25519 device key, enrolment/rotation, allowance, payment + `OFPAY1` QR, `OFPAYW1` wallet card, offline verify, SQLite, sync |
-| App on a phone | **Not yet**: the native library is not packaged (A1/D0). Byte-mode QR rendering, camera scanning and the A4 server clock are implemented; on-device acceptance (E3) remains |
-| Tests | 25 Dart tests (RFC 8032 + engine vectors + server clock + widget), full Rust suite; no FFI-backed Dart test, no per-state widget tests |
+| App wiring | Done (#56): 10 screens, 17 FFI symbols, Ed25519 device key, enrolment/rotation, allowance, payment + `OFPAY1` QR, `OFPAYW1` wallet card, offline verify, SQLite, sync |
+| QR render / scan / clock | Done (#57): byte-mode QR (`lib/widgets/ofpay_qr_view.dart`), camera scanner (`lib/screens/scanner_screen.dart`), server clock (`lib/services/server_clock.dart`) |
+| Native packaging | CI cross-compiles three ABIs and uploads a debug APK (`android-build`, #58). **No local build script yet (A1)**, so a developer cannot produce the same APK without running `cargo ndk` by hand |
+| On a real phone | **Not verified**: no on-device acceptance run (E3). The CI APK is the only artifact anyone has built |
+| Tests | 25 Dart tests (RFC 8032 + engine vectors + server clock + widget), full Rust suite; no FFI-backed Dart test (E6), no per-state widget tests (E7) |
 
-Two defects were found while reviewing the wiring. They are P1 because both are cheap and
-both are visible in a demo.
+Two P1 defects were found while reviewing the wiring. **Both are fixed** (commit `653c04a`,
+PR #57). They are kept here because the fixes are only proven by the device cases in E3.
 
-### 1.1 Offline verify trusts the device clock — A
+### 1.1 (fixed) Offline verify trusted the device clock — A4
 
-`wallet_state.dart` passes `serverNow: DateTime.now()…` into `verifyQr`, and payment
-`created_at_device` / `expires_at` are built from the device clock. The API already returns
-`meta.server_time` on **every** response (`services/api/src/envelope.rs:25/39`) and
-`API.md` §1 already states it is "the phone's only trusted clock source" — the client simply
-ignores it. Practical effect: rolling the device clock back makes an expired QR verify.
+`verifyQr` was called with `serverNow: DateTime.now()…` and payment `created_at_device` /
+`expires_at` were built from the device clock, so rolling the clock back revived an expired
+QR. The API had always returned `meta.server_time` on every response
+(`services/api/src/envelope.rs:25/39`, `API.md` §1).
 
-### 1.2 The payment QR is rendered as hex text — A, contract now decided (C5)
+Now `lib/services/server_clock.dart` anchors `meta.server_time` against a monotonic reference,
+persists it in the SQLite `meta` table (keys `server_time*`), and exposes
+`effectiveServerNow`. Payment creation and offline verification **refuse** when the anchor is
+unknown or stale (`wallet_state.dart:661` and `:795` throw/return with "Server time
+unavailable; connect to the network once"). Pinned by `test/server_clock_test.dart` (5 cases,
+including a rolled-back device clock).
 
-`payment_ready_screen.dart:75` and `receive_screen.dart:93` do `QrImageView(data:
-payload.encode())` at 160 px, and `encode()` returns `qrHex` whenever the payload was built
-by the engine (`models/qr_payload.dart`). That renders the *hex spelling* of the `OFPAY1`
-bytes (≈2× the size), so a real payment lands around QR version 20+ at ~1.7 px/module —
-unreliable to scan. It is compatible with the FFI (which takes hex strings), so this is a
-density/robustness bug, not a format bug. It is also why the hardcoded demo recipient has no
-`qrHex` at all: `encode()` falls back to the unsigned `OFPAY_RECV:` / `OFPAY_PAY:` string.
+### 1.2 (fixed) The payment QR was rendered as hex text — A5 + C5
 
-**C5 decided: the QR carries the raw bytes.** `qr_hex` is only the FFI transport spelling;
-`hexDecode(qr_hex)` is what goes on screen, rendered in QR byte mode (`QrCode.fromUint8List`
-from the pinned `qr 3.0.3`) and scanned with `Barcode.rawBytes`. No ABI change. The wording
-now lives in `FFI.md` §5 `ofpay_encode_qr` and `MOBILE_INTEGRATION.md` §3.6, so A implements
-a written contract rather than a choice.
+`payment_ready_screen.dart` and `receive_screen.dart` rendered `payload.encode()` — the *hex
+spelling* of the `OFPAY1` bytes, ≈2× the size, so a real payment landed around QR version 20+
+at ~1.7 px/module.
+
+**C5 decided: the QR carries the raw bytes** (recorded in `FFI.md` §5 `ofpay_encode_qr` and
+`MOBILE_INTEGRATION.md` §3.6). Implementation: `lib/widgets/ofpay_qr_view.dart` does
+`hexToBytes(qrHex)` → `QrCode.fromUint8List` → `QrPainter.withQr` at EC level M, 220 px, and
+only falls back to `QrImageView` for the unsigned `OFPAY_RECV:` / `OFPAY_PAY:` demo string.
+The scanner reads `Barcode.rawDecodedBytes` (falling back to `rawBytes`), never `rawValue`.
 
 ---
 
 ## 2. Work items
 
-### A — Mobile application · ~4.5 d
+### A — Mobile application · ~1.75 d left
 
 | ID | Deliverable | Acceptance | Days | Depends on |
 | --- | --- | --- | ---: | --- |
-| A1 | `apps/mobile/tool/build_android.sh`: `cargo ndk -t arm64-v8a -t armeabi-v7a -o android/app/src/main/jniLibs build --release -p payment-engine-ffi`; document in `apps/mobile/README.md` | APK contains `libpayment_engine_ffi.so` for both ABIs; on device `ofpay_abi_version() == 2` and payments are signed (no unsigned fallback) | 0.75 | D0 |
-| A2 | Scanner: `mobile_scanner`, `Barcode.rawBytes` (never `rawValue` — bytes ≥ `0x80` corrupt, `MOBILE_INTEGRATION.md` §3.6), CAMERA permission, non-OFPAY error state; delete the demo payloads (`pay_screen.dart:37`, `main.dart:237`) | Scan a real `OFPAYW1` card → wallet id/name come from the engine; scan `OFPAY1` → `LOCALLY_VERIFIED`; junk input fails cleanly | 1.5 | A5 |
-| A4 | Server-clock discipline: persist `meta.server_time` + monotonic reference in the SQLite `meta` table (`database.dart` already has `readMeta`/`writeMeta`), derive `effectiveServerNow`, refuse offline verify when the offset is unknown/stale, and use it for `created_at_device`/`expires_at`/`server_now` | Unit test: a card expired relative to server time is rejected with the device clock rolled back; no UI change | 0.75 | — |
-| A5 | Byte-mode QR rendering: `hexDecode(qrHex)` → `QrCode.fromUint8List(data:, errorCorrectLevel:)` (pinned `qr 3.0.3`) + a `CustomPainter`, explicit EC level; no hex string to `QrImageView` | A payment QR scans reliably from ~30 cm on a mid-range phone; scanned bytes equal `hexDecode(qr_hex)` for the committed vector | 0.5 | C5 ✔ |
+| A1 | `apps/mobile/tool/build_android.sh`: `cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o android/app/src/main/jniLibs build --release -p payment-engine-ffi`; document in `apps/mobile/README.md`; gitignore `jniLibs/` | A developer reproduces CI's APK locally; the APK contains `libpayment_engine_ffi.so` for all three ABIs and `ofpay_abi_version() == 2` on device | 0.75 | D0 |
+| A2 ✔ | Scanner: `mobile_scanner ^7.5.0`, `Barcode.rawDecodedBytes` → `rawBytes` fallback (never `rawValue`), CAMERA permission, non-OFPAY error state; simulated payloads removed (`lib/screens/scanner_screen.dart`) | Scan a real `OFPAYW1` card → wallet id/name come from the engine; scan `OFPAY1` → `LOCALLY_VERIFIED`; junk input fails cleanly | 1.5 (done) | A5 ✔ |
+| A4 ✔ | Server clock: monotonic anchor over `meta.server_time`, persisted in SQLite `meta`, `effectiveServerNow`, refuses when unknown/stale (`lib/services/server_clock.dart`) | `test/server_clock_test.dart`: a card expired relative to server time is rejected with the device clock rolled back | 0.75 (done) | — |
+| A5 ✔ | Byte-mode QR: `hexToBytes(qrHex)` → `QrCode.fromUint8List` + `QrPainter` (EC M, 220 px), no hex string to `QrImageView` (`lib/widgets/ofpay_qr_view.dart`) | Scanned bytes equal `hexDecode(qr_hex)` for the committed vector — still to be proven on a device in E3 | 0.5 (done) | C5 ✔ |
 | A8 | Auto-sync: connectivity listener, retry with jittered backoff, refresh on app resume, poll `BLOCKCHAIN_SUBMISSION → RECONCILED`; reuse the existing `Idempotency-Key` path | Kill/restore connectivity mid-queue: nothing is lost or double-admitted; status reaches `RECONCILED` without a manual tap | 1.0 | B-support |
 
 ### B — Backend and database · ~1 d — **@Tazorx7**
@@ -100,36 +104,38 @@ a written contract rather than a choice.
 
 | ID | Deliverable | Acceptance | Days |
 | --- | --- | --- | ---: |
-| D0 | Android SDK + NDK pinned and documented (`flutter config --android-sdk`), cache strategy. **Nobody has this today** — it gates A1, D9 and E3 | `flutter doctor` green on a clean machine following the docs | 1.0 |
-| D9 | CI job: cross-compile the `.so` + `flutter build apk --debug`, cache cargo/NDK/Gradle, upload the APK; owner decides whether it joins `ci-gate` | A PR that breaks the native build cannot merge green | 1.0 |
+| D0 | Android SDK + NDK pinned and documented (`flutter config --android-sdk`), cache strategy. CI now installs NDK `26.3.11579264` and uses the runner's SDK, but nothing documents a developer setup — this still gates A1 and E3 | `flutter doctor` green on a clean machine following the docs | 0.75 |
+| D9 ✔ | CI job: cross-compile the `.so` for `arm64-v8a`/`armeabi-v7a`/`x86_64` + `flutter build apk --debug`, cache cargo/NDK/Gradle, upload the APK (`.github/workflows/ci.yml` `android-build`, #58). It is already in `ci-gate`'s `needs` | A PR that breaks the native build cannot merge green | 1.0 (done) |
 | D11 | Demo environment under `infrastructure/`: API + Postgres + Vault + Besu, `.env.example`, bring-up/tear-down runbook | One command up, one command down; no secrets in git (Vault signer path) | 2.0 |
 | D-keep | Keep `ci-gate` strict; OSV allowlist and weekly audit current | Unchanged protection settings; audit job green | 0.5 |
 
 ### Owner · ~0.5 d — **@Tazorx7**
 
 Approve the milestone PRs (`.github/` and `infrastructure/` need `@Neequaye279` or
-`@Tazorx7`), close or rebase PR #50, record the iOS scope decision, decide whether D9 becomes
-a required check, sign off the demo.
+`@Tazorx7`), close or rebase PR #50, record the iOS scope decision, sign off the demo. D9 is
+already a required check (it sits in `ci-gate`'s `needs`), so that decision is settled.
 
-**Total:** ≈18 person-days as scoped, ≈17.75 left now that C5 has landed, ≈13 elapsed with the
-tracks below. The gap between the two numbers is handoff overhead.
+**Total:** ≈18 person-days as scoped. Landed: C5 (0.25), A2/A4/A5 (2.75), D9 (1.0) — 4 of the
+18. **≈13.75 person-days remain** (D0 drops to 0.75 now that CI pins the NDK), ≈9 elapsed if
+the tracks below run in parallel.
 
 ---
 
 ## 3. Order of work
 
 ```text
-D0 toolchain ──► A1 build script ──► D9 CI native job ──┐
-                                                        ├──► E3 acceptance ──► E12
-C5 ✔ (bytes) ──► A5 render ──► A2 scanner ──────────────┤
-B-seed + D-notary + D11 ────────────────────────────────┘
-A4 clock ──────────────────────────────► (E3 verifies the hole is shut)
+D9 ✔ CI native job ──────────────────────────────────────┐
+A5 ✔ render ──► A2 ✔ scanner ───────────────────────────┤
+A4 ✔ clock ──────────────────────────────────────────── ├──► E3 acceptance ──► E12
+B-seed + B-support + D-notary + D11 ────────────────────┤
+D0 toolchain ──► A1 build script ───────────────────────┘
+C6 hermetic build ──────────────────────────────────────┘
 ```
 
-1. **Week 1 (unblocks everything):** D0, C6, B-seed, B4 — and A4/A5, which no longer wait on
-   anything (C5 is decided). A2 follows A5. A1 waits on D0.
-2. **Week 2:** D9 → first real APK → E3 first pass and fix cycle; A8 after B-support.
-3. **Week 3:** D11/D-notary polish, E12/E13, demo sign-off.
+1. **Now:** D0 + A1 (a developer must be able to reproduce CI's APK), B-seed/B-support (unblock
+   A8 and E3 fixtures), C6, D11/D-notary.
+2. **Then:** E3 on two phones with the CI artifact or a local A1 build; A8 after B-support.
+3. **Last:** E6/E7, E12/E13, demo sign-off.
 
 ## 4. Review and approval
 
@@ -161,7 +167,7 @@ workstream. `.github/` and `/infrastructure/` are only approvable by `@Neequaye2
 | # | Decision | Owner |
 | --- | --- | --- |
 | ~~1~~ | ~~QR carrier (C5)~~ — **decided: raw bytes**, landed in `FFI.md` §5 / `MOBILE_INTEGRATION.md` §3.6 | C ✔ |
-| 2 | Does the native CI job become a required `ci-gate` check (D9)? | Owner |
+| ~~2~~ | ~~Does the native CI job become a required `ci-gate` check (D9)?~~ — **yes**: `android-build` is in `ci-gate`'s `needs` | DevOps ✔ |
 | 3 | PR #50: close in favour of this branch, or rebase after it merges | Owner |
 | 4 | Demo devices: who owns two Android phones for E3 | Owner |
 
@@ -172,9 +178,10 @@ workstream. `.github/` and `/infrastructure/` are only approvable by `@Neequaye2
   `String.fromCharCodes(bytes)` (bytes ≥ `0x80` corrupt). The contract already said *bytes*;
   hex is only the wire format of the FFI. Choosing hex-text-in-the-QR would have meant
   amending §3.6 instead.
-- Byte-mode rendering is available in the pinned tree: `qr_flutter 4.1.0` resolves to
+- Byte-mode rendering was available in the pinned tree: `qr_flutter 4.1.0` resolves to
   `qr 3.0.3`, which exports `QrCode.fromUint8List({required Uint8List data, required int
   errorCorrectLevel})` (`~/.pub-cache/hosted/pub.dev/qr-3.0.3/lib/src/qr_code.dart:43`). A5
-  needs `qr` as a direct dependency plus a small `CustomPainter`; no new package.
-- Scanning has to be byte-mode regardless: `Barcode.rawValue` is a `String` decode and
-  corrupts the same bytes, so A2 uses `Barcode.rawBytes` either way.
+  landed exactly that: `qr: ^3.0.3` as a direct dependency plus
+  `lib/widgets/ofpay_qr_view.dart` (a `QrPainter`, not a new package).
+- Scanning had to be byte-mode regardless: `Barcode.rawValue` is a `String` decode and corrupts
+  the same bytes, so A2 reads `Barcode.rawDecodedBytes` with a `rawBytes` fallback.

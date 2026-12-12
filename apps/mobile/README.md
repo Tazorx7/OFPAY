@@ -16,25 +16,33 @@ Wired to the engine, the API and a real Ed25519 device key:
   See `docs/MOBILE_INTEGRATION.md` §2.3 for the trade-off and the Keystore/Keychain
   plugin it is designed to be swapped for.
 - **Flows** — sign-in, device enrolment/rotation, allowance request, payment signing +
-  `OFPAY1` QR, `OFPAYW1` wallet card display/verification, offline verify, SQLite
-  persistence and sync with per-item server outcomes. `lib/state/wallet_state.dart`
-  holds the state machine; every screen reads from it.
-- **Tests** — `flutter test` (20 tests): RFC 8032 vectors, the committed engine vectors
-  (Dart reproduces the Rust signatures byte-for-byte), currency arithmetic, receiver
-  verification and widget tests.
+  `OFPAY1` QR, `OFPAYW1` wallet card display/verification, camera scan, offline verify with
+  server-anchored time, SQLite persistence and sync with per-item server outcomes.
+  `lib/state/wallet_state.dart` holds the state machine; every screen reads from it.
+- **Rendering** — signed payloads are drawn as raw bytes in QR byte mode
+  (`lib/widgets/ofpay_qr_view.dart`, `QrCode.fromUint8List`, EC M, 220 px); hex text is
+  never rendered. The scanner reads raw bytes, never `Barcode.rawValue`.
+- **Time** — `lib/services/server_clock.dart` anchors `meta.server_time` against a monotonic
+  reference persisted in SQLite, and refuses to create or verify payments when the anchor is
+  unknown or stale, so moving the device clock cannot revive an expired QR.
+- **Tests** — `flutter test` (25 tests): RFC 8032 vectors, the committed engine vectors
+  (Dart reproduces the Rust signatures byte-for-byte), server-clock cases, currency
+  arithmetic, receiver verification and widget tests. The same four commands run in CI.
 
-**Remaining before a device demo** (tracked in `docs/MOBILE_INTEGRATION.md` WP-1/WP-6/WP-10):
+**Remaining before a device demo** (tracked in `docs/MOBILE_REMAINING.md`):
 
-1. Native packaging (Android only for this milestone): no `tool/build_android.sh` and no
-   `jniLibs` are checked in, and CI does not cross-compile, so a device build has no
-   `libpayment_engine_ffi.so` to load (`openEngineLibrary()` reads `OFPAY_ENGINE_LIB`,
-   then falls back to the bundled library name). Without it the app keeps working but
-   cannot sign real payments. iOS is out of scope for this milestone; the crate already
-   builds a `staticlib` and the loader keeps its `Platform.isIOS` branch, so it can be
-   picked up later without rework.
-2. A camera scanner: `qr_flutter` only renders, so scanning is still simulated in the
-   UI; wire a byte-mode scanner into `pay_screen.dart` / `check_payment_screen.dart`.
-3. The two-device airplane-mode acceptance run (WP-10).
+1. Local native packaging (Android only for this milestone): CI already cross-compiles the
+   `.so` for `arm64-v8a`/`armeabi-v7a`/`x86_64` and uploads a debug APK (`android-build` job,
+   #58), but there is no `tool/build_android.sh` and no `jniLibs` in the tree, so a developer
+   cannot reproduce that APK locally (A1) and no setup doc exists (D0). `openEngineLibrary()`
+   reads `OFPAY_ENGINE_LIB`, then falls back to the bundled library name. Without the library
+   the app keeps working but cannot sign real payments. iOS is out of scope for this
+   milestone; the crate already builds a `staticlib` and the loader keeps its `Platform.isIOS`
+   branch, so it can be picked up later without rework.
+2. On-device acceptance: `lib/screens/scanner_screen.dart` is wired to `mobile_scanner`, but
+   nothing has run the two-phone airplane-mode matrix yet (E3), and autosync/retry (A8) is
+   still manual.
+3. FFI-backed and per-state tests (E6/E7) — the current suite is Dart-only.
 
 ## Layout
 
