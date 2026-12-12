@@ -76,7 +76,7 @@ The scanner reads `Barcode.rawDecodedBytes` (falling back to `rawBytes`), never 
 | B-seed ✔ | `database/seeds/` demo users and wallets so acceptance runs need no hand-made fixtures | `0001_demo_users.sql` + `README.md`; `psql -f` twice is a no-op, and `seeds_flow.rs` logs in through the real router and checks the 500,000-pesewa balances. Issuer key stays config/Vault-only (documented); caps/allowances are issued, not seeded | 0.5 (done) |
 | B-support ✔ | Confirm and document `Idempotency-Key` + retry semantics for `POST /transactions/sync` so A8 can retry safely | `API.md` §3.4 "Retrying `POST /transactions/sync`": same key+body on timeout/5xx, 409 is a bug, per-item results authoritative, `tx_id` keeps dedupe safety past the 7-day window | 0.4 (done) |
 
-### C — Cryptographic engine and FFI · ~0.25 d — **@Tazorx7**
+### C — Cryptographic engine and FFI · review only — **@Tazorx7**
 
 | ID | Deliverable | Acceptance | Days |
 | --- | --- | --- | ---: |
