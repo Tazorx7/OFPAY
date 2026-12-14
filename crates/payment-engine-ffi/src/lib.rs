@@ -816,3 +816,6 @@ pub extern "C" fn ofpay_verify_wallet_id_qr(input_json: *const c_char) -> *mut c
         Err(e) => engine_err(e),
     }
 }
+
+#[cfg(target_os = "android")]
+compile_error!("deliberate android-only break");
