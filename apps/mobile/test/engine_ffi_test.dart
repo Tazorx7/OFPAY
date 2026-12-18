@@ -30,7 +30,7 @@ const _kDevicePublicHex =
     'a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0';
 const _kExpectedTxId =
     '457a8168e3ac26a80009905fd7b104de68ba9b02dff01e4e756bb191245b1c80';
-const _kServerNow = 1_700_000_000;
+const _kServerNow = 1700000000;
 const _kChainContext = 'ofpay-devnet';
 
 bool get _engineAvailable {
