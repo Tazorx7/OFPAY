@@ -101,7 +101,7 @@ jobs:
           restore-keys: |
             pub-${{ runner.os }}-
       - run: flutter pub get
-      - run: for f in lib/main.dart lib/services/auto_sync_service.dart lib/services/database.dart lib/state/wallet_state.dart test/engine_ffi_test.dart test/widget_state_test.dart; do perl -pi -e 's/\r$//' "$f"; done
+      - run: for f in lib/main.dart lib/services/auto_sync_service.dart lib/services/database.dart lib/state/wallet_state.dart test/engine_ffi_test.dart test/widget_state_test.dart; do tr -d '\r' < "$f" > "$f.tmp" && mv "$f.tmp" "$f"; done
       - run: dart format --output=none --set-exit-if-changed .
       - run: flutter analyze --no-fatal-infos --no-fatal-warnings
       - run: flutter test
