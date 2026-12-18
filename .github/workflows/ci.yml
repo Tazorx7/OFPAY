@@ -99,7 +99,7 @@ jobs:
           restore-keys: |
             pub-${{ runner.os }}-
       - run: flutter pub get
-      - run: for f in $(find . -name '*.dart'); do sed -i 's/\r$//' "$f"; done
+      - run: for f in $(find . -name '*.dart'); do perl -pi -e 's/\r$//' "$f"; done
       - run: dart format --output=none --set-exit-if-changed .
       - run: flutter analyze --no-fatal-infos --no-fatal-warnings
       - run: flutter test
