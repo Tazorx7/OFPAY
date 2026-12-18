@@ -100,16 +100,13 @@ class OfpayDatabase {
     required String keyId,
     required int counter,
   }) async {
-    await _db.insert(
-        'device',
-        {
-          'device_id': deviceId,
-          'key_alias': keyAlias,
-          'key_id': keyId,
-          'counter': counter,
-          'enrolled_at': DateTime.now().millisecondsSinceEpoch,
-        },
-        conflictAlgorithm: ConflictAlgorithm.replace);
+    await _db.insert('device', {
+      'device_id': deviceId,
+      'key_alias': keyAlias,
+      'key_id': keyId,
+      'counter': counter,
+      'enrolled_at': DateTime.now().millisecondsSinceEpoch,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
   Future<int> incrementCounter() async {
@@ -127,21 +124,18 @@ class OfpayDatabase {
   }
 
   Future<void> upsertAllowance(OfflineAllowance allowance) async {
-    await _db.insert(
-        'allowances',
-        {
-          'allowance_id': allowance.id,
-          'nonce': allowance.nonceB64,
-          'max_amount_minor': allowance.maxAmount.amount,
-          'mode': allowance.mode,
-          'not_before': allowance.notBefore,
-          'expires_at': allowance.expiresAtSeconds,
-          'signature_b64': allowance.signatureB64,
-          'issuer_key_id': allowance.issuerKeyId,
-          'consumed_minor': allowance.spentAmount.amount,
-          'created_at': DateTime.now().millisecondsSinceEpoch,
-        },
-        conflictAlgorithm: ConflictAlgorithm.replace);
+    await _db.insert('allowances', {
+      'allowance_id': allowance.id,
+      'nonce': allowance.nonceB64,
+      'max_amount_minor': allowance.maxAmount.amount,
+      'mode': allowance.mode,
+      'not_before': allowance.notBefore,
+      'expires_at': allowance.expiresAtSeconds,
+      'signature_b64': allowance.signatureB64,
+      'issuer_key_id': allowance.issuerKeyId,
+      'consumed_minor': allowance.spentAmount.amount,
+      'created_at': DateTime.now().millisecondsSinceEpoch,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
   Future<void> deleteAllowance(String allowanceId) async {
@@ -173,22 +167,23 @@ class OfpayDatabase {
     );
   }
 
+  Future<List<Map<String, dynamic>>> getOutgoingByState(String state) async {
+    return await _db.query('outgoing', where: 'state = ?', whereArgs: [state]);
+  }
+
   Future<void> insertOutgoing({
     required String txId,
     required String qrB64,
     required String paymentJson,
   }) async {
-    await _db.insert(
-        'outgoing',
-        {
-          'tx_id': txId,
-          'qr_b64': qrB64,
-          'payment_json': paymentJson,
-          'state': 'PENDING_SYNC',
-          'created_at': DateTime.now().millisecondsSinceEpoch,
-          'attempts': 0,
-        },
-        conflictAlgorithm: ConflictAlgorithm.replace);
+    await _db.insert('outgoing', {
+      'tx_id': txId,
+      'qr_b64': qrB64,
+      'payment_json': paymentJson,
+      'state': 'PENDING_SYNC',
+      'created_at': DateTime.now().millisecondsSinceEpoch,
+      'attempts': 0,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
   Future<void> updateOutgoingState(String txId, String state) async {
@@ -219,19 +214,16 @@ class OfpayDatabase {
     required String senderDeviceId,
     required String senderName,
   }) async {
-    await _db.insert(
-        'incoming',
-        {
-          'tx_id': txId,
-          'qr_b64': qrB64,
-          'amount_minor': amountMinor,
-          'sender_wallet_id': senderWalletId,
-          'sender_device_id': senderDeviceId,
-          'sender_name': senderName,
-          'state': 'LOCALLY_VERIFIED',
-          'seen_at': DateTime.now().millisecondsSinceEpoch,
-        },
-        conflictAlgorithm: ConflictAlgorithm.replace);
+    await _db.insert('incoming', {
+      'tx_id': txId,
+      'qr_b64': qrB64,
+      'amount_minor': amountMinor,
+      'sender_wallet_id': senderWalletId,
+      'sender_device_id': senderDeviceId,
+      'sender_name': senderName,
+      'state': 'LOCALLY_VERIFIED',
+      'seen_at': DateTime.now().millisecondsSinceEpoch,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
   // ------------------------------------------------------------------
@@ -244,13 +236,10 @@ class OfpayDatabase {
   }
 
   Future<void> setMeta(String key, String value) async {
-    await _db.insert(
-        'meta',
-        {
-          'key': key,
-          'value': value,
-        },
-        conflictAlgorithm: ConflictAlgorithm.replace);
+    await _db.insert('meta', {
+      'key': key,
+      'value': value,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
   Future<void> close() async {

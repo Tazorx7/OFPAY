@@ -2,6 +2,7 @@
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:meta/meta.dart';
 
 import '../core/api_client.dart';
 import '../core/currency.dart';
@@ -410,15 +411,17 @@ class WalletState extends ChangeNotifier {
     if (engine != null) {
       try {
         final decoded = engine.decodeQr(qrHex);
-        final senderWallet =
-            hex16ToUuid(decoded['sender_wallet_id_hex'] as String);
+        final senderWallet = hex16ToUuid(
+          decoded['sender_wallet_id_hex'] as String,
+        );
         return PaymentQrPayload(
           transactionId: decoded['tx_id'] as String,
           senderWallet: senderWallet,
           senderDevice: hex16ToUuid(decoded['sender_device_id_hex'] as String),
           senderName: _shortenId(senderWallet),
-          recipientWallet:
-              hex16ToUuid(decoded['recipient_wallet_id_hex'] as String),
+          recipientWallet: hex16ToUuid(
+            decoded['recipient_wallet_id_hex'] as String,
+          ),
           amount: Pesewas(decoded['amount_minor'] as int),
           allowanceId: hex16ToUuid(decoded['allowance_id_hex'] as String),
           counter: decoded['counter'] as int,
@@ -660,9 +663,7 @@ class WalletState extends ChangeNotifier {
     final counter = await database?.incrementCounter() ?? 1;
     final serverNow = serverClock.effectiveServerNow;
     if (serverNow == null) {
-      throw StateError(
-        'Server time unavailable; connect to the network once',
-      );
+      throw StateError('Server time unavailable; connect to the network once');
     }
     final now = serverNow.millisecondsSinceEpoch ~/ 1000;
     final senderKeyId = await _senderKeyIdHex();
@@ -751,8 +752,8 @@ class WalletState extends ChangeNotifier {
   /// legacy demo string.
   String _qrB64Raw(String raw) =>
       raw.startsWith('OFPAY_PAY:') || raw.startsWith('OFPAY_RECV:')
-          ? base64Encode(utf8.encode(raw))
-          : base64Encode(hexToBytes(raw));
+      ? base64Encode(utf8.encode(raw))
+      : base64Encode(hexToBytes(raw));
 
   /// Base64 of the QR bytes, as `POST /transactions/sync` expects.
   String _qrB64(PaymentQrPayload payload) => payload.qrHex.isNotEmpty
@@ -840,12 +841,12 @@ class WalletState extends ChangeNotifier {
 
     final initials = recipientName.trim().isNotEmpty
         ? recipientName
-            .trim()
-            .split(' ')
-            .map((s) => s.isNotEmpty ? s[0] : '')
-            .take(2)
-            .join()
-            .toUpperCase()
+              .trim()
+              .split(' ')
+              .map((s) => s.isNotEmpty ? s[0] : '')
+              .take(2)
+              .join()
+              .toUpperCase()
         : 'RX';
 
     _transactions.insert(
@@ -908,12 +909,12 @@ class WalletState extends ChangeNotifier {
 
     final initials = payload.senderName.trim().isNotEmpty
         ? payload.senderName
-            .trim()
-            .split(' ')
-            .map((s) => s.isNotEmpty ? s[0] : '')
-            .take(2)
-            .join()
-            .toUpperCase()
+              .trim()
+              .split(' ')
+              .map((s) => s.isNotEmpty ? s[0] : '')
+              .take(2)
+              .join()
+              .toUpperCase()
         : 'TX';
 
     _transactions.insert(
@@ -992,5 +993,26 @@ class WalletState extends ChangeNotifier {
       default:
         return PrdTransactionState.pendingSync;
     }
+  }
+
+  // -----------------------------------------------------------------------
+  // Test seams (E7)
+  // -----------------------------------------------------------------------
+
+  /// Test-only: simulate a signed-in session in demo mode.
+  @visibleForTesting
+  void _forceSignedInForTest(String userId, String walletId, String deviceId) {
+    _userId = userId;
+    _walletId = walletId;
+    _deviceId = deviceId;
+    _isSignedIn = true;
+  }
+
+  /// Test-only: replace the in-memory transaction list.
+  @visibleForTesting
+  void _setTransactionsForTest(List<Transaction> transactions) {
+    _transactions
+      ..clear()
+      ..addAll(transactions);
   }
 }
