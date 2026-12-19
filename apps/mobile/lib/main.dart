@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -21,11 +22,13 @@ import 'screens/security_screen.dart';
 import 'screens/sign_in_screen.dart';
 import 'screens/wallet_screen.dart';
 import 'services/auth_service.dart';
+import 'services/auto_sync_service.dart';
 import 'services/device_service.dart';
 import 'services/device_signer.dart';
 import 'services/database.dart';
 import 'services/wallet_service.dart';
 import 'state/wallet_state.dart';
+
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 void main() {
@@ -39,7 +42,7 @@ class OfpayApp extends StatefulWidget {
   State<OfpayApp> createState() => _OfpayAppState();
 }
 
-class _OfpayAppState extends State<OfpayApp> {
+class _OfpayAppState extends State<OfpayApp> with WidgetsBindingObserver {
   late final ApiClient _apiClient;
   late final AuthService _authService;
   late final WalletService _walletService;
@@ -48,6 +51,7 @@ class _OfpayAppState extends State<OfpayApp> {
   PayEngine? _engine;
   OfpayDatabase? _database;
   late final WalletState _walletState;
+  AutoSyncService? _autoSyncService;
 
   bool _initializing = true;
   bool _isSignedIn = false;
@@ -55,15 +59,13 @@ class _OfpayAppState extends State<OfpayApp> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _initialize();
   }
 
   Future<void> _initialize() async {
     _apiClient = ApiClient(client: http.Client());
-    _authService = AuthService(
-      client: _apiClient,
-      storage: TokenStorage(),
-    );
+    _authService = AuthService(client: _apiClient, storage: TokenStorage());
     _walletService = WalletService(client: _apiClient);
     _deviceService = DeviceService(client: _apiClient);
 
@@ -93,6 +95,17 @@ class _OfpayAppState extends State<OfpayApp> {
     // Every API response (success or error) refreshes the trusted clock (A4).
     _apiClient.onServerTime = _walletState.recordServerTime;
 
+    // Auto-sync: retry pending outgoing payments and poll chain status
+    // (A8). Only start when the wallet service and database are configured.
+    if (_database != null) {
+      _autoSyncService = AutoSyncService(
+        walletState: _walletState,
+        walletService: _walletService,
+        database: _database!,
+      );
+      _autoSyncService!.start();
+    }
+
     try {
       _isSignedIn = await _walletState.restoreSession().timeout(
             const Duration(seconds: 5),
@@ -108,7 +121,19 @@ class _OfpayAppState extends State<OfpayApp> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    super.didChangeAppLifecycleState(state);
+    // Refresh on app resume (A8): retry pending syncs and reconcile in-flight
+    // payments when the user brings the app back to the foreground.
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_autoSyncService?.onResume());
+    }
+  }
+
+  @override
   void dispose() {
+    _autoSyncService?.stop();
+    WidgetsBinding.instance.removeObserver(this);
     _walletState.dispose();
     _database?.close();
     super.dispose();
@@ -121,11 +146,7 @@ class _OfpayAppState extends State<OfpayApp> {
         title: 'OFPAY',
         debugShowCheckedModeBanner: false,
         theme: _buildTheme(),
-        home: const Scaffold(
-          body: Center(
-            child: CircularProgressIndicator(),
-          ),
-        ),
+        home: const Scaffold(body: Center(child: CircularProgressIndicator())),
       );
     }
 
@@ -208,11 +229,8 @@ class _MainNavigationContainerState extends State<MainNavigationContainer> {
     return Navigator.of(context).push<T>(
       MaterialPageRoute(
         fullscreenDialog: true,
-        builder: (_) => ScannerScreen<T>(
-          title: title,
-          hint: hint,
-          decode: decode,
-        ),
+        builder: (_) =>
+            ScannerScreen<T>(title: title, hint: hint, decode: decode),
       ),
     );
   }
@@ -282,8 +300,9 @@ class _MainNavigationContainerState extends State<MainNavigationContainer> {
             setState(() => _tabIndex = 1);
             ScaffoldMessenger.of(context).showSnackBar(
               const SnackBar(
-                content:
-                    Text('Payment accepted as Pending local verification.'),
+                content: Text(
+                  'Payment accepted as Pending local verification.',
+                ),
               ),
             );
           },

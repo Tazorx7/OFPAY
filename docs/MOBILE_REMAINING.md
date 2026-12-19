@@ -23,7 +23,7 @@ unclaimed row in a PR or issue first (`CONTRIBUTING.md`: claim only after group 
 | QR render / scan / clock | Done (#57): byte-mode QR (`lib/widgets/ofpay_qr_view.dart`), camera scanner (`lib/screens/scanner_screen.dart`), server clock (`lib/services/server_clock.dart`) |
 | Native packaging | CI cross-compiles three ABIs and uploads a debug APK (`android-build`, #58). **No local build script yet (A1)**, so a developer cannot produce the same APK without running `cargo ndk` by hand |
 | On a real phone | **Not verified**: no on-device acceptance run (E3). The CI APK is the only artifact anyone has built |
-| Tests | 25 Dart tests (RFC 8032 + engine vectors + server clock + widget), full Rust suite; no FFI-backed Dart test (E6), no per-state widget tests (E7) |
+| Tests | 31 Dart tests (RFC 8032 + engine vectors + server clock + widget + FFI engine + per-state widget states), full Rust suite |
 
 Two P1 defects were found while reviewing the wiring. **Both are fixed** (commit `653c04a`,
 PR #57). They are kept here because the fixes are only proven by the device cases in E3.
@@ -66,7 +66,7 @@ The scanner reads `Barcode.rawDecodedBytes` (falling back to `rawBytes`), never 
 | A2 ✔ | Scanner: `mobile_scanner ^7.5.0`, `Barcode.rawDecodedBytes` → `rawBytes` fallback (never `rawValue`), CAMERA permission, non-OFPAY error state; simulated payloads removed (`lib/screens/scanner_screen.dart`) | Scan a real `OFPAYW1` card → wallet id/name come from the engine; scan `OFPAY1` → `LOCALLY_VERIFIED`; junk input fails cleanly | 1.5 (done) | A5 ✔ |
 | A4 ✔ | Server clock: monotonic anchor over `meta.server_time`, persisted in SQLite `meta`, `effectiveServerNow`, refuses when unknown/stale (`lib/services/server_clock.dart`) | `test/server_clock_test.dart`: a card expired relative to server time is rejected with the device clock rolled back | 0.75 (done) | — |
 | A5 ✔ | Byte-mode QR: `hexToBytes(qrHex)` → `QrCode.fromUint8List` + `QrPainter` (EC M, 220 px), no hex string to `QrImageView` (`lib/widgets/ofpay_qr_view.dart`) | Scanned bytes equal `hexDecode(qr_hex)` for the committed vector — still to be proven on a device in E3 | 0.5 (done) | C5 ✔ |
-| A8 | Auto-sync: connectivity listener, retry with jittered backoff, refresh on app resume, poll `BLOCKCHAIN_SUBMISSION → RECONCILED`; reuse the existing `Idempotency-Key` path | Kill/restore connectivity mid-queue: nothing is lost or double-admitted; status reaches `RECONCILED` without a manual tap | 1.0 | B-support |
+| A8 ✔ | Auto-sync: connectivity listener, retry with jittered backoff, refresh on app resume, poll `BLOCKCHAIN_SUBMISSION → RECONCILED`; reuse the existing `Idempotency-Key` path (`lib/services/auto_sync_service.dart`) | Kill/restore connectivity mid-queue: nothing is lost or double-admitted; status reaches `RECONCILED` without a manual tap | 1.0 (done) | B-support |
 
 ### B — Backend and database · done — **@Tazorx7**
 
@@ -95,10 +95,10 @@ The scanner reads `Barcode.rawDecodedBytes` (falling back to `rawBytes`), never 
 | ID | Deliverable | Acceptance | Days |
 | --- | --- | --- | ---: |
 | E3 | Acceptance plan + execution: two Android phones, airplane mode, `enrol → allowance → pay → verify → sync → RECONCILED`; double-spend → `REVIEW_REQUIRED`; expired card; clock tamper; `tests/integration/` scenarios and a triage log | Signed-off matrix in this file or a linked issue; every failure has an owner | 2.5 |
-| E6 | FFI-backed Dart test: `test/engine_ffi_test.dart` with `OFPAY_ENGINE_LIB`: `ofpay_abi_version() == 2`, committed vectors through `decodeQr`/`verifyQr`/`txIdFromPayment`, `PAYLOAD_MALFORMED` on bad input | Runs in CI against a host build; fails if the binding drifts | 1.0 |
-| E7 | Coverage review of A's widget tests + the missing states (empty, loading, offline, verified, rejected, review, settled) | Each screen has a state test; no untested branch in `wallet_state` happy path | 1.0 |
+| E6 ✔ | FFI-backed Dart test: `test/engine_ffi_test.dart` with `OFPAY_ENGINE_LIB`: `ofpay_abi_version() == 2`, committed vectors through `decodeQr`/`verifyQr`/`txIdFromPayment`, `PAYLOAD_MALFORMED` on bad input | Runs in CI against a host build; fails if the binding drifts | 1.0 (done) |
+| E7 ✔ | Coverage review of A's widget tests + the missing states (empty, loading, offline, verified, rejected, review, settled) | Each screen has a state test; no untested branch in `wallet_state` happy path | 1.0 (done) |
 | E12 | Evaluation (PRD objective 9) in `tests/performance/`: QR payload size vs modules, on-device verify latency, sync throughput, allowance exhaustion | Numbers + method written into `docs/`; limits stated honestly | 1.5 |
-| E13 | Docs: threat-model entry for clock trust (post-A4), root/jailbreak stance, certificate-pinning decision; keep `FFI.md`/`API.md`/`MOBILE_INTEGRATION.md` in sync | Reviewed PR; threat model has no "unknown" rows left for this milestone | 0.5 |
+| E13 ✔ | Docs: threat-model entry for clock trust (post-A4), root/jailbreak stance, certificate-pinning decision; keep `FFI.md`/`API.md`/`MOBILE_INTEGRATION.md` in sync | Reviewed PR; threat model has no "unknown" rows left for this milestone | 0.5 (done) |
 
 ### DevOps · ~4.5 d — **@Neequaye279**
 
