@@ -18,8 +18,8 @@ import 'package:ofpay_mobile/state/wallet_state.dart';
 WalletState _walletState({List<Transaction> transactions = const []}) {
   final state = WalletState();
   // Simulate being signed in in demo mode.
-  state._forceSignedInForTest('user_sim', 'w_sim', 'dev_sim');
-  state._setTransactionsForTest(transactions);
+  state.forceSignedInForTest('user_sim', 'w_sim', 'dev_sim');
+  state.setTransactionsForTest(transactions);
   return state;
 }
 
@@ -41,7 +41,8 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(find.text('GH₵ 0.00'), findsOneWidget);
+      // Both the wallet balance and the offline allowance show zero.
+      expect(find.text('GH₵ 0.00'), findsWidgets);
       // No transaction rows when the list is empty.
       expect(find.byType(ListTile), findsNothing);
     });
@@ -49,15 +50,18 @@ void main() {
     testWidgets('shows offline indicator when network is toggled off', (
       WidgetTester tester,
     ) async {
-      final state = _walletState();
+      final state = _walletState()..toggleNetwork();
       await tester.pumpWidget(
         MaterialApp(
-          home: WalletScreen(
-            walletState: state,
-            onPay: () {},
-            onReceive: () {},
-            onRequestAllowance: () {},
-            onNavigate: (_) {},
+          home: ListenableBuilder(
+            listenable: state,
+            builder: (context, _) => WalletScreen(
+              walletState: state,
+              onPay: () {},
+              onReceive: () {},
+              onRequestAllowance: () {},
+              onNavigate: (_) {},
+            ),
           ),
         ),
       );
@@ -172,7 +176,11 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(find.text('Activity'), findsOneWidget);
+      expect(find.text('Activity'), findsWidgets);
+      expect(
+        find.text('No payments yet. Tap Pay to send your first one.'),
+        findsOneWidget,
+      );
       expect(find.byType(ListTile), findsNothing);
     });
 

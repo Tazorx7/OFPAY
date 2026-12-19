@@ -30,6 +30,9 @@ final class PayEngine {
 
   final EngineBindings _b;
 
+  /// The ABI version reported by the loaded native library.
+  int get abiVersion => _b.abiVersion();
+
   // ---- creation / preflight ------------------------------------------------
 
   Map<String, dynamic> paymentSigningBytes(Map<String, Object?> payment) =>

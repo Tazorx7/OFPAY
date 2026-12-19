@@ -97,7 +97,7 @@ class _OfpayAppState extends State<OfpayApp> with WidgetsBindingObserver {
 
     // Auto-sync: retry pending outgoing payments and poll chain status
     // (A8). Only start when the wallet service and database are configured.
-    if (_walletService != null && _database != null) {
+    if (_database != null) {
       _autoSyncService = AutoSyncService(
         walletState: _walletState,
         walletService: _walletService,
@@ -108,9 +108,9 @@ class _OfpayAppState extends State<OfpayApp> with WidgetsBindingObserver {
 
     try {
       _isSignedIn = await _walletState.restoreSession().timeout(
-        const Duration(seconds: 5),
-        onTimeout: () => false,
-      );
+            const Duration(seconds: 5),
+            onTimeout: () => false,
+          );
     } catch (_) {
       _isSignedIn = false;
     }

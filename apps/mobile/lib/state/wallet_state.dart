@@ -2,7 +2,6 @@
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
-import 'package:meta/meta.dart';
 
 import '../core/api_client.dart';
 import '../core/currency.dart';
@@ -752,8 +751,8 @@ class WalletState extends ChangeNotifier {
   /// legacy demo string.
   String _qrB64Raw(String raw) =>
       raw.startsWith('OFPAY_PAY:') || raw.startsWith('OFPAY_RECV:')
-      ? base64Encode(utf8.encode(raw))
-      : base64Encode(hexToBytes(raw));
+          ? base64Encode(utf8.encode(raw))
+          : base64Encode(hexToBytes(raw));
 
   /// Base64 of the QR bytes, as `POST /transactions/sync` expects.
   String _qrB64(PaymentQrPayload payload) => payload.qrHex.isNotEmpty
@@ -841,12 +840,12 @@ class WalletState extends ChangeNotifier {
 
     final initials = recipientName.trim().isNotEmpty
         ? recipientName
-              .trim()
-              .split(' ')
-              .map((s) => s.isNotEmpty ? s[0] : '')
-              .take(2)
-              .join()
-              .toUpperCase()
+            .trim()
+            .split(' ')
+            .map((s) => s.isNotEmpty ? s[0] : '')
+            .take(2)
+            .join()
+            .toUpperCase()
         : 'RX';
 
     _transactions.insert(
@@ -909,12 +908,12 @@ class WalletState extends ChangeNotifier {
 
     final initials = payload.senderName.trim().isNotEmpty
         ? payload.senderName
-              .trim()
-              .split(' ')
-              .map((s) => s.isNotEmpty ? s[0] : '')
-              .take(2)
-              .join()
-              .toUpperCase()
+            .trim()
+            .split(' ')
+            .map((s) => s.isNotEmpty ? s[0] : '')
+            .take(2)
+            .join()
+            .toUpperCase()
         : 'TX';
 
     _transactions.insert(
@@ -1001,7 +1000,7 @@ class WalletState extends ChangeNotifier {
 
   /// Test-only: simulate a signed-in session in demo mode.
   @visibleForTesting
-  void _forceSignedInForTest(String userId, String walletId, String deviceId) {
+  void forceSignedInForTest(String userId, String walletId, String deviceId) {
     _userId = userId;
     _walletId = walletId;
     _deviceId = deviceId;
@@ -1010,7 +1009,7 @@ class WalletState extends ChangeNotifier {
 
   /// Test-only: replace the in-memory transaction list.
   @visibleForTesting
-  void _setTransactionsForTest(List<Transaction> transactions) {
+  void setTransactionsForTest(List<Transaction> transactions) {
     _transactions
       ..clear()
       ..addAll(transactions);

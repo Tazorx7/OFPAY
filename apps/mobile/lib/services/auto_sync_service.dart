@@ -15,10 +15,7 @@
 import 'dart:async';
 import 'dart:math';
 
-import 'package:flutter/material.dart';
-
 import '../core/api_client.dart';
-import '../models/api_models.dart';
 import '../services/database.dart';
 import '../services/wallet_service.dart';
 import '../state/wallet_state.dart';
