@@ -109,10 +109,11 @@ class _OfpayAppState extends State<OfpayApp> with WidgetsBindingObserver {
     try {
       _isSignedIn = await _walletState.restoreSession().timeout(
             const Duration(seconds: 5),
-            onTimeout: () => false,
+            onTimeout: () => _walletState.isSignedIn,
           );
     } catch (_) {
-      _isSignedIn = false;
+      // Fall through with whatever was restored locally.
+      _isSignedIn = _walletState.isSignedIn;
     }
 
     if (mounted) {
