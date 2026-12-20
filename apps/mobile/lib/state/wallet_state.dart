@@ -391,9 +391,11 @@ class WalletState extends ChangeNotifier {
         recipientName: 'Wallet ${_shortenId(walletId)}',
       );
     } on PayEngineException catch (e) {
-      _error = e.code == 'EXPIRED'
-          ? 'This wallet code has expired'
-          : e.toString();
+      if (e.code == 'EXPIRED') {
+        _error = 'This wallet code has expired';
+      } else {
+        _error = e.toString();
+      }
       return null;
     } catch (e) {
       _error = e.toString();
