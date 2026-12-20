@@ -28,6 +28,7 @@ class CheckPaymentScreen extends StatefulWidget {
 class _CheckPaymentScreenState extends State<CheckPaymentScreen> {
   bool? _isValid;
   bool _isLoading = true;
+  bool _isAccepting = false;
   String? _error;
 
   @override
@@ -45,6 +46,9 @@ class _CheckPaymentScreenState extends State<CheckPaymentScreen> {
         setState(() {
           _isValid = valid;
           _isLoading = false;
+          if (!valid) {
+            _error = widget.walletState.error;
+          }
         });
       }
     } catch (e) {
@@ -57,14 +61,26 @@ class _CheckPaymentScreenState extends State<CheckPaymentScreen> {
     }
   }
 
-  void _handleAccept() {
-    if (_isValid == true) {
-      widget.walletState.acceptIncomingPayment(
-        widget.payload.encode(),
-        widget.payload,
-      );
-      widget.onAccepted();
+  Future<void> _handleAccept() async {
+    if (_isValid != true || _isAccepting) return;
+    setState(() {
+      _isAccepting = true;
+      _error = null;
+    });
+    final accepted = await widget.walletState.acceptIncomingPayment(
+      widget.payload.encode(),
+      widget.payload,
+    );
+    if (!mounted) return;
+    if (!accepted) {
+      setState(() {
+        _isAccepting = false;
+        _error = widget.walletState.error ?? 'Could not accept this payment';
+      });
+      return;
     }
+    setState(() => _isAccepting = false);
+    widget.onAccepted();
   }
 
   @override
@@ -170,6 +186,7 @@ class _CheckPaymentScreenState extends State<CheckPaymentScreen> {
                 if (allPassed) ...[
                   OfpayButton(
                     text: 'Accept ${payload.amount.formatGhs()}',
+                    isLoading: _isAccepting,
                     onPressed: _handleAccept,
                   ),
                   const SizedBox(height: 8),

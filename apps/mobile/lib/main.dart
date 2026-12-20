@@ -301,7 +301,7 @@ class _MainNavigationContainerState extends State<MainNavigationContainer> {
             ScaffoldMessenger.of(context).showSnackBar(
               const SnackBar(
                 content: Text(
-                  'Payment accepted as Pending local verification.',
+                  'Payment saved locally. It confirms after the sender syncs.',
                 ),
               ),
             );

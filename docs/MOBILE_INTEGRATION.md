@@ -792,12 +792,14 @@ Then poll `GET /blockchain/transaction/{tx_id}` (or `/transactions?status=`) wit
 backoff until `confirmed` → `RECONCILED`. Do not mark settled on sync acceptance.
 Do not poll in a tight loop; batch and back off, and stop while offline.
 
-**Recipient caveat:** the API accepts a sync batch only from the **sender's**
-authenticated device (`sync` checks `sender_device_id` belongs to the caller).
-The recipient cannot upload a payment they received; they store it locally and
-poll `GET /transactions`, selecting items whose `direction` is `received`, until
-it appears and settles. If product wants recipient-initiated upload, that is a
-backend contract change, not a mobile workaround.
+**Recipient caveat (D6 resolved — sender-only sync):** the API accepts a sync
+batch only from the **sender's** authenticated device (`sync` checks
+`sender_device_id` belongs to the caller). The recipient never calls
+`/transactions/sync`; they verify the QR offline, bind `recipient_wallet_id` to
+their own wallet, persist it once as `LOCALLY_VERIFIED`, and poll
+`GET /transactions` (direction `received`) until the sender's sync appears and
+settles. If product later wants recipient-initiated upload, that requires a new
+endpoint and auth contract, not a mobile workaround.
 
 ### WP-10 — Tests, CI, demo
 
@@ -969,7 +971,7 @@ the incoming item appears, then track its chain status. Only
 | D3 | Sender public key transport (§2.4) | wallet-ID v2 / API lookup / separate payload | C + B | WP-6 |
 | D4 | Wallet-ID QR (§2.2) | signed engine QR vs unsigned UUID MVP | C + product | Stage 2 |
 | D5 | `chain_context` exposure (§2.6) | add to `/config/keys` | B | WP-1/WP-6 |
-| D6 | Recipient upload | keep sender-only sync, or add a recipient endpoint | B + product | WP-9 |
+| D6 | Recipient upload | **Resolved:** keep sender-only sync; recipient stores locally and polls history | B + product | WP-9 |
 | D7 | iOS `staticlib` (§2.5) | add crate type | C | iOS build |
 
 ---

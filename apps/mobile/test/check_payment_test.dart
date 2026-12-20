@@ -7,80 +7,92 @@ void main() {
   group('Receiver verification tests', () {
     late WalletState walletState;
 
-    setUp(() {
+    setUp(() async {
       walletState = WalletState();
+      await walletState.login(phoneE164: '', password: '');
     });
 
-    test('valid payment passes verification', () async {
-      final payload = PaymentQrPayload(
-        transactionId: 'tx_unique_valid_001',
+    PaymentQrPayload payment({
+      required String txId,
+      String? recipientWallet,
+      String signature = 'ed25519_sig_valid',
+      DateTime? timestamp,
+    }) {
+      return PaymentQrPayload(
+        transactionId: txId,
         senderWallet: 'w_sender_1',
         senderDevice: 'dev_sender_1',
         senderName: 'Kwame Mensah',
-        recipientWallet: walletState.walletId ?? '',
+        recipientWallet: recipientWallet ?? walletState.walletId!,
         amount: const Pesewas(2500),
         allowanceId: 'allw_valid_1',
         counter: 1,
-        timestamp: DateTime.now(),
-        signature: 'ed25519_sig_valid',
+        timestamp: timestamp ?? DateTime.now(),
+        signature: signature,
       );
+    }
 
+    test('valid payment passes verification', () async {
+      final payload = payment(txId: 'tx_unique_valid_001');
       final result = await walletState.verifyIncomingPayment(payload.encode());
       expect(result, isTrue);
     });
 
+    test('payment addressed to another wallet fails verification', () async {
+      final payload = payment(
+        txId: 'tx_wrong_recipient_001',
+        recipientWallet: 'w_other',
+      );
+      final result = await walletState.verifyIncomingPayment(payload.encode());
+      expect(result, isFalse);
+      expect(walletState.error, contains('different wallet'));
+    });
+
     test('invalid signature fails verification', () async {
-      final payload = PaymentQrPayload(
-        transactionId: 'tx_bad_sig_002',
-        senderWallet: 'w_sender_1',
-        senderDevice: 'dev_sender_1',
-        senderName: 'Kwame Mensah',
-        recipientWallet: walletState.walletId ?? '',
-        amount: const Pesewas(2500),
-        allowanceId: 'allw_valid_1',
-        counter: 2,
-        timestamp: DateTime.now(),
+      final payload = payment(
+        txId: 'tx_bad_sig_002',
         signature: 'invalid_tampered_signature',
       );
-
       final result = await walletState.verifyIncomingPayment(payload.encode());
       expect(result, isFalse);
     });
 
-    test('expired allowance fails verification', () async {
-      final payload = PaymentQrPayload(
-        transactionId: 'tx_expired_003',
-        senderWallet: 'w_sender_1',
-        senderDevice: 'dev_sender_1',
-        senderName: 'Kwame Mensah',
-        recipientWallet: walletState.walletId ?? '',
-        amount: const Pesewas(2500),
-        allowanceId: 'allw_valid_1',
-        counter: 3,
+    test('expired payment fails verification', () async {
+      final payload = payment(
+        txId: 'tx_expired_003',
         timestamp: DateTime.now().subtract(const Duration(days: 10)),
-        signature: 'ed25519_sig_valid',
       );
-
       final result = await walletState.verifyIncomingPayment(payload.encode());
       expect(result, isFalse);
     });
 
-    test('replayed transaction ID fails verification', () async {
-      final payload = PaymentQrPayload(
-        transactionId: 'tx_91b2e04d0001', // Already in walletState seen set!
-        senderWallet: 'w_sender_1',
-        senderDevice: 'dev_sender_1',
-        senderName: 'Ama Asante',
-        recipientWallet: walletState.walletId ?? '',
-        amount: const Pesewas(2500),
-        allowanceId: 'allw_valid_1',
-        counter: 4,
-        timestamp: DateTime.now(),
-        signature: 'ed25519_sig_valid',
+    test('accepted transaction cannot be replayed', () async {
+      final payload = payment(txId: 'tx_replayed_001');
+      expect(
+        await walletState.acceptIncomingPayment(payload.encode(), payload),
+        isTrue,
       );
 
-      final result = await walletState.verifyIncomingPayment(payload.encode());
-      expect(result, isFalse);
+      expect(
+        await walletState.verifyIncomingPayment(payload.encode()),
+        isFalse,
+      );
+      expect(walletState.error, contains('already been accepted'));
+      expect(
+        await walletState.acceptIncomingPayment(payload.encode(), payload),
+        isFalse,
+      );
+    });
+
+    test('accepting records the payment locally without server sync', () async {
+      final payload = payment(txId: 'tx_accepted_local_001');
+      expect(
+        await walletState.acceptIncomingPayment(payload.encode(), payload),
+        isTrue,
+      );
+      expect(walletState.transactions, hasLength(1));
+      expect(walletState.transactions.first.isOutgoing, isFalse);
+      expect(walletState.transactions.first.id, payload.transactionId);
     });
   });
 }

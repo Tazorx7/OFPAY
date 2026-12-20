@@ -215,7 +215,20 @@ class OfpayDatabase {
     );
   }
 
-  Future<void> insertIncoming({
+  Future<bool> hasIncoming(String txId) async {
+    final rows = await _db.query(
+      'incoming',
+      columns: ['tx_id'],
+      where: 'tx_id = ?',
+      whereArgs: [txId],
+      limit: 1,
+    );
+    return rows.isNotEmpty;
+  }
+
+  /// Stores an incoming payment once. Returns false when the tx was already
+  /// accepted and recorded.
+  Future<bool> insertIncoming({
     required String txId,
     required String qrB64,
     required int amountMinor,
@@ -223,7 +236,7 @@ class OfpayDatabase {
     required String senderDeviceId,
     required String senderName,
   }) async {
-    await _db.insert(
+    final rowId = await _db.insert(
         'incoming',
         {
           'tx_id': txId,
@@ -235,7 +248,8 @@ class OfpayDatabase {
           'state': 'LOCALLY_VERIFIED',
           'seen_at': DateTime.now().millisecondsSinceEpoch,
         },
-        conflictAlgorithm: ConflictAlgorithm.replace);
+        conflictAlgorithm: ConflictAlgorithm.ignore);
+    return rowId != 0;
   }
 
   // ------------------------------------------------------------------

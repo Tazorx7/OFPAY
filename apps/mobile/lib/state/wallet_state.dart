@@ -103,12 +103,7 @@ class WalletState extends ChangeNotifier {
 
   // --- Transactions -------------------------------------------------------
   final List<Transaction> _transactions = [];
-  final Set<String> _seenTransactionIds = {
-    'tx_91b2e04d0001',
-    'tx_82c1f92a0002',
-    'tx_73d4a13b0003',
-    'tx_64e5b24c0004',
-  };
+  final Set<String> _seenTransactionIds = {};
 
   List<Transaction> get transactions => List.unmodifiable(_transactions);
 
@@ -772,6 +767,17 @@ class WalletState extends ChangeNotifier {
         final preview = engine.decodeQr(qrHex);
         final issuerKeyId = preview['issuer_key_id_hex'] as String;
         final senderKeyId = preview['sender_key_id_hex'] as String;
+        final txId = preview['tx_id'] as String;
+        final recipientHex = preview['recipient_wallet_id_hex'] as String?;
+
+        if (!await _isRecipientOf(recipientHex)) {
+          _error = 'This payment is addressed to a different wallet';
+          return false;
+        }
+        if (await _hasSeenTransaction(txId)) {
+          _error = 'This payment has already been accepted';
+          return false;
+        }
 
         if (_chainContext.isEmpty) await _loadConfig();
         if (_chainContext.isEmpty) {
@@ -805,7 +811,13 @@ class WalletState extends ChangeNotifier {
           serverNow: serverNow.millisecondsSinceEpoch ~/ 1000,
           expectedChainContext: _chainContext,
         );
-        return result['tx_id'] != null;
+        if (result['tx_id'] == null) return false;
+        if (result['recipient_wallet_id_hex'] !=
+            preview['recipient_wallet_id_hex']) {
+          _error = 'This payment is addressed to a different wallet';
+          return false;
+        }
+        return true;
       } catch (e) {
         _error = e.toString();
         return false;
@@ -816,16 +828,53 @@ class WalletState extends ChangeNotifier {
     try {
       final decoded = PaymentQrPayload.decode(qrHex);
       if (decoded == null) return false;
+      if (!_isRecipientAddress(decoded.recipientWallet)) {
+        _error = 'This payment is addressed to a different wallet';
+        return false;
+      }
+      if (await _hasSeenTransaction(decoded.transactionId)) {
+        _error = 'This payment has already been accepted';
+        return false;
+      }
       final now = serverClock.effectiveServerNow ?? DateTime.now();
       final notExpired = now.isBefore(
         decoded.timestamp.add(const Duration(days: 7)),
       );
       final signatureValid = decoded.signature.startsWith('ed25519_sig_');
-      final notSeen = !_seenTransactionIds.contains(decoded.transactionId);
-      return signatureValid && notExpired && notSeen;
+      return signatureValid && notExpired;
     } catch (_) {
       return false;
     }
+  }
+
+  /// Checks a 16-byte hex recipient wallet id against the signed-in wallet.
+  Future<bool> _isRecipientOf(String? walletHex) async {
+    final walletId = _walletId;
+    if (walletId == null || walletId.isEmpty || walletHex == null) {
+      return false;
+    }
+    try {
+      return uuidToHex16(walletId) == walletHex.toLowerCase();
+    } on FormatException {
+      return false;
+    }
+  }
+
+  /// Checks the legacy string form's recipient wallet against the signed-in
+  /// wallet. Only used by the no-engine demo path.
+  bool _isRecipientAddress(String recipient) {
+    final walletId = _walletId;
+    if (walletId == null || walletId.isEmpty) return false;
+    return recipient.trim() == walletId;
+  }
+
+  /// True when [txId] was already accepted on this device (memory or SQLite).
+  Future<bool> _hasSeenTransaction(String txId) async {
+    if (_seenTransactionIds.contains(txId)) return true;
+    if (_transactions.any((t) => t.id == txId && !t.isOutgoing)) return true;
+    final db = database;
+    if (db != null && await db.hasIncoming(txId)) return true;
+    return false;
   }
 
   /// Record an outgoing payment locally and sync to the backend.
@@ -882,29 +931,39 @@ class WalletState extends ChangeNotifier {
     }
   }
 
-  /// Accept an incoming payment: verify, store locally, sync to backend.
-  Future<void> acceptIncomingPayment(
+  /// Accept an incoming payment: verify, store locally as `LOCALLY_VERIFIED`.
+  ///
+  /// Only the sender's own device may upload a payment to `POST
+  /// /transactions/sync`; the recipient records the locally verified QR and
+  /// sees settlement when the sender syncs and the chain confirms.
+  Future<bool> acceptIncomingPayment(
     String qrHex,
     PaymentQrPayload payload,
   ) async {
     final verified = await verifyIncomingPayment(qrHex);
     if (!verified) {
-      _error = 'Payment verification failed';
-      return;
+      _error ??= 'Payment verification failed';
+      return false;
     }
 
-    if (_useApi) {
-      try {
-        await walletService!.syncTransactions(
-          items: [
-            {'tx_id': payload.transactionId, 'qr_b64': _qrB64(payload)},
-          ],
-        );
-      } catch (e) {
-        _error = e.toString();
-        rethrow;
+    final db = database;
+    if (db != null) {
+      final inserted = await db.insertIncoming(
+        txId: payload.transactionId,
+        qrB64: _qrB64Raw(qrHex),
+        amountMinor: payload.amount.amount,
+        senderWalletId: payload.senderWallet,
+        senderDeviceId: payload.senderDevice,
+        senderName: payload.senderName,
+      );
+      if (!inserted) {
+        _seenTransactionIds.add(payload.transactionId);
+        _error = 'This payment has already been accepted';
+        return false;
       }
     }
+    _seenTransactionIds.add(payload.transactionId);
+    _error = null;
 
     final initials = payload.senderName.trim().isNotEmpty
         ? payload.senderName
@@ -930,15 +989,8 @@ class WalletState extends ChangeNotifier {
         prdState: PrdTransactionState.locallyVerified,
       ),
     );
-    await database?.insertIncoming(
-      txId: payload.transactionId,
-      qrB64: _qrB64Raw(qrHex),
-      amountMinor: payload.amount.amount,
-      senderWalletId: payload.senderWallet,
-      senderDeviceId: payload.senderDevice,
-      senderName: payload.senderName,
-    );
     notifyListeners();
+    return true;
   }
 
   // -----------------------------------------------------------------------
