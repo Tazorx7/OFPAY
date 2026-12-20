@@ -94,6 +94,12 @@ pub async fn add(
         .begin()
         .await
         .map_err(|error| ApiError::from_db(error, "begin add admin"))?;
+    // Serialise the active-admin set with concurrent remove/add transactions so
+    // the last-admin count and the subsequent mutation cannot interleave.
+    sqlx_core::query::query("LOCK TABLE admins IN SHARE ROW EXCLUSIVE MODE")
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| ApiError::from_db(error, "lock admins for add"))?;
 
     let target = resolve_user(&mut transaction, &request).await?;
     let row =
@@ -185,6 +191,12 @@ pub async fn remove(
         .begin()
         .await
         .map_err(|error| ApiError::from_db(error, "begin remove admin"))?;
+    // Serialise the active-admin set: two concurrent removals must not both
+    // count two active admins and then remove the last two.
+    sqlx_core::query::query("LOCK TABLE admins IN SHARE ROW EXCLUSIVE MODE")
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| ApiError::from_db(error, "lock admins for remove"))?;
 
     let row = sqlx_core::query::query(
         "SELECT phone_e164, status FROM admins \

@@ -4,11 +4,15 @@
 //! database but use their own pool and random phone number, so runs are
 //! independent and repeatable.
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use axum::body::Body;
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use axum::Router;
 use http_body_util::BodyExt as _;
 use ofpay_api::config::IssuerKey;
+use ofpay_api::rate_limit::AuthRateLimiter;
 use ofpay_api::{app, AppState, Config};
 use serde_json::{json, Value};
 use sqlx_postgres::{PgPool, PgPoolOptions};
@@ -60,6 +64,14 @@ fn test_config() -> Config {
 
 fn test_app(pool: PgPool) -> Router {
     app(AppState::new(pool, test_config()))
+}
+
+/// Same router, but with a small authentication budget so tests do not have to
+/// make ten expensive password attempts.
+fn test_app_with_auth_budget(pool: PgPool, max_attempts: u32) -> Router {
+    let mut state = AppState::new(pool, test_config());
+    state.auth_limiter = Arc::new(AuthRateLimiter::new(max_attempts, Duration::from_secs(60)));
+    app(state)
 }
 
 /// A fresh E.164 number so repeated runs never collide.
@@ -278,6 +290,86 @@ async fn login_issues_a_new_session_and_rejects_bad_passwords() {
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     assert_eq!(body["error"]["code"], "AUTH_INVALID");
+}
+
+#[tokio::test]
+async fn login_is_rate_limited_per_phone() {
+    let app = test_app_with_auth_budget(pool().await, 2);
+    let phone_number = phone();
+
+    for attempt in 1..=2 {
+        let (status, _, body) = call(
+            &app,
+            "POST",
+            "/auth/login",
+            None,
+            Some(json!({ "phone_e164": phone_number, "password": "wrong password" })),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "attempt {attempt}: {body}"
+        );
+        assert_eq!(body["error"]["code"], "AUTH_INVALID");
+    }
+
+    let (status, _, body) = call(
+        &app,
+        "POST",
+        "/auth/login",
+        None,
+        Some(json!({ "phone_e164": phone_number, "password": "wrong password" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(body["error"]["code"], "RATE_LIMITED");
+    assert!(
+        body["error"]["details"]["retry_after_secs"]
+            .as_u64()
+            .is_some_and(|seconds| seconds > 0),
+        "{body}"
+    );
+
+    // The budget is per phone, so another account can still authenticate.
+    let (status, _, body) = call(
+        &app,
+        "POST",
+        "/auth/login",
+        None,
+        Some(json!({ "phone_e164": phone(), "password": "wrong password" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+}
+
+#[tokio::test]
+async fn register_is_rate_limited_per_phone() {
+    let app = test_app_with_auth_budget(pool().await, 2);
+    let phone = phone();
+
+    register(&app, &phone).await;
+    // A duplicate registration is still an attempt, so it uses the last slot.
+    let (status, _, body) = call(
+        &app,
+        "POST",
+        "/auth/register",
+        None,
+        Some(json!({ "phone_e164": phone, "password": "another password" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    let (status, _, body) = call(
+        &app,
+        "POST",
+        "/auth/register",
+        None,
+        Some(json!({ "phone_e164": phone, "password": "another password" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(body["error"]["code"], "RATE_LIMITED");
 }
 
 #[tokio::test]

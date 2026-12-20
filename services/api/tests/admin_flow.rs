@@ -262,6 +262,74 @@ async fn non_admin_cannot_manage_admins_or_revoke() {
 }
 
 #[tokio::test]
+async fn concurrent_removals_cannot_remove_both_last_admins() {
+    let _guard = admin_guard().await;
+    let pool = pool().await;
+    let phone_a = phone();
+    let phone_b = phone();
+    let config = test_config(vec![
+        InitialAdmin {
+            user_id: None,
+            phone_e164: Some(phone_a.clone()),
+            github_login: None,
+        },
+        InitialAdmin {
+            user_id: None,
+            phone_e164: Some(phone_b.clone()),
+            github_login: None,
+        },
+    ]);
+    let app = app(AppState::new(pool.clone(), config.clone()));
+    let (id_a, token_a) = register(&app, &phone_a).await;
+    let (id_b, token_b) = register(&app, &phone_b).await;
+    ofpay_api::db::bootstrap_admins(&pool, &config.initial_admins)
+        .await
+        .expect("bootstrap admins");
+    // The last-admin rule counts the whole table, so isolate these two rows.
+    sqlx_core::query::query("DELETE FROM admins WHERE user_id NOT IN ($1, $2)")
+        .bind(id_a)
+        .bind(id_b)
+        .execute(&pool)
+        .await
+        .expect("isolate admin rows");
+
+    let path_b = format!("/admins/{id_b}");
+    let path_a = format!("/admins/{id_a}");
+    let (remove_b, remove_a) = tokio::join!(
+        call(&app, "DELETE", &path_b, Some(&token_a), None),
+        call(&app, "DELETE", &path_a, Some(&token_b), None),
+    );
+
+    let statuses = [remove_b.0, remove_a.0];
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|status| **status == StatusCode::OK)
+            .count(),
+        1,
+        "exactly one removal may succeed: {remove_b:?} {remove_a:?}"
+    );
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|status| matches!(**status, StatusCode::CONFLICT | StatusCode::FORBIDDEN))
+            .count(),
+        1,
+        "the loser must be refused: {remove_b:?} {remove_a:?}"
+    );
+
+    let active = sqlx_core::query::query(
+        "SELECT user_id FROM admins WHERE user_id IN ($1, $2) AND status = 'active'",
+    )
+    .bind(id_a)
+    .bind(id_b)
+    .fetch_all(&pool)
+    .await
+    .expect("active admins");
+    assert_eq!(active.len(), 1, "one of the two admins must remain active");
+}
+
+#[tokio::test]
 async fn cannot_remove_last_admin_and_revocation_is_immediate() {
     let _guard = admin_guard().await;
     let pool = pool().await;

@@ -9,6 +9,7 @@ use axum::response::Response;
 use axum::Json;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sqlx_core::row::Row;
 use uuid::Uuid;
 
@@ -53,6 +54,7 @@ pub async fn register(
 ) -> Result<Response, ApiError> {
     let Json(request) = json_body(body)?;
     validate_credentials(&request.phone_e164, &request.password)?;
+    enforce_auth_rate_limit(&state, "register", &request.phone_e164)?;
 
     let user_id = Uuid::new_v4();
     let wallet_id = Uuid::new_v4();
@@ -128,6 +130,7 @@ pub async fn login(
             "phone number and password are required",
         ));
     }
+    enforce_auth_rate_limit(&state, "login", &request.phone_e164)?;
 
     let user = sqlx_core::query::query("SELECT id, password_hash FROM users WHERE phone_e164 = $1")
         .bind(request.phone_e164.trim())
@@ -136,6 +139,9 @@ pub async fn login(
         .map_err(|error| ApiError::from_db(error, "select user for login"))?;
 
     let Some(user) = user else {
+        // Keep the unknown-account path as expensive as the known-account path
+        // so response timing cannot be used to enumerate registered phones.
+        let _ = verify_password(dummy_password_hash(), &request.password);
         return Err(ApiError::new(
             ErrorCode::AuthInvalid,
             "phone number or password is incorrect",
@@ -177,6 +183,35 @@ pub async fn login(
     }))
 }
 
+fn enforce_auth_rate_limit(
+    state: &AppState,
+    scope: &str,
+    phone_e164: &str,
+) -> Result<(), ApiError> {
+    let phone = phone_e164.trim();
+    let key = if phone.is_empty() {
+        format!("{scope}:unknown")
+    } else {
+        format!("{scope}:{phone}")
+    };
+    match state.auth_limiter.check_and_record(&key) {
+        Ok(()) => Ok(()),
+        Err(retry_after) => Err(ApiError::new(
+            ErrorCode::RateLimited,
+            "too many authentication attempts; try again later",
+        )
+        .with_details(json!({
+            "retry_after_secs": retry_after.as_secs().max(1),
+        }))),
+    }
+}
+
+/// A valid Argon2id hash used only to equalise login timing for unknown
+/// phones. Its parameters match `Argon2::default()` / `hash_password`.
+fn dummy_password_hash() -> &'static str {
+    "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHR2YWx1ZQ$OaqHPmuDv7w9mwzmRxj/F+ikdFtDbtyowwUh7CXaxKA"
+}
+
 fn validate_credentials(phone_e164: &str, password: &str) -> Result<(), ApiError> {
     if !is_valid_phone_e164(phone_e164.trim()) {
         return Err(ApiError::new(
@@ -205,6 +240,15 @@ fn format_time(value: DateTime<Utc>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dummy_password_hash_is_a_valid_argon2_hash() {
+        assert!(verify_password(
+            dummy_password_hash(),
+            "ofpay-dummy-password-for-timing"
+        ));
+        assert!(!verify_password(dummy_password_hash(), "anything else"));
+    }
 
     #[test]
     fn credentials_are_validated_before_hashing() {
