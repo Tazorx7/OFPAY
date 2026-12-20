@@ -8,7 +8,7 @@ void main() {
     late WalletState walletState;
 
     setUp(() async {
-      walletState = WalletState();
+      walletState = WalletState(demoMode: true);
       await walletState.login(phoneE164: '', password: '');
     });
 
@@ -93,6 +93,45 @@ void main() {
       expect(walletState.transactions, hasLength(1));
       expect(walletState.transactions.first.isOutgoing, isFalse);
       expect(walletState.transactions.first.id, payload.transactionId);
+    });
+  });
+
+  group('Unsigned payment paths fail closed outside demo mode', () {
+    test('unsigned payment verification and creation are refused', () async {
+      final state = WalletState();
+      state.forceSignedInForTest('user_real', 'w_real', 'dev_real');
+
+      final payload = PaymentQrPayload(
+        transactionId: 'tx_unsigned_001',
+        senderWallet: 'w_sender',
+        senderDevice: 'dev_sender',
+        senderName: 'Sender',
+        recipientWallet: 'w_real',
+        amount: const Pesewas(2500),
+        allowanceId: 'allw_1',
+        counter: 1,
+        timestamp: DateTime.now(),
+        signature: 'ed25519_sig_valid',
+      );
+
+      expect(await state.verifyIncomingPayment(payload.encode()), isFalse);
+      expect(state.error, contains('engine'));
+      await expectLater(
+        state.createPaymentPayload(
+          recipientWallet: 'w_recipient',
+          recipientName: 'Recipient',
+          amount: const Pesewas(100),
+        ),
+        throwsA(isA<StateError>()),
+      );
+    });
+
+    test('demo login is refused outside demo mode', () async {
+      final state = WalletState();
+      await expectLater(
+        state.login(phoneE164: '', password: ''),
+        throwsA(isA<StateError>()),
+      );
     });
   });
 }

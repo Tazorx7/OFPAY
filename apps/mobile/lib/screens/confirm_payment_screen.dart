@@ -71,11 +71,28 @@ class _ConfirmPaymentScreenState extends State<ConfirmPaymentScreen> {
       return;
     }
 
-    widget.walletState.recordOutgoingPayment(
-      payload,
-      widget.recipient.recipientName,
-    );
+    try {
+      await widget.walletState.recordOutgoingPayment(
+        payload,
+        widget.recipient.recipientName,
+      );
+    } on StateError catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isSigning = false;
+        _authError = e.message;
+      });
+      return;
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _isSigning = false;
+        _authError = 'Could not save this payment. Please try again.';
+      });
+      return;
+    }
 
+    if (!mounted) return;
     widget.onConfirmed(payload);
   }
 

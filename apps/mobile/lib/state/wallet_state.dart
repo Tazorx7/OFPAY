@@ -30,6 +30,10 @@ class WalletState extends ChangeNotifier {
   final PayEngine? engine;
   final OfpayDatabase? database;
 
+  /// Explicit developer/demo mode. When false (the default), every path that
+  /// would skip signatures or engine verification fails closed.
+  final bool demoMode;
+
   /// Trusted server time, advanced monotonically between API responses.
   final ServerClock serverClock;
 
@@ -73,7 +77,41 @@ class WalletState extends ChangeNotifier {
 
   OfflineAllowance get allowance => _allowance;
 
-  bool get isExpired => _allowance.isExpired;
+  /// Unix seconds of the trusted current time for display checks. Falls back
+  /// to the device clock only when no server anchor exists; payment flows
+  /// refuse an unanchored clock.
+  int get _displayNowSeconds {
+    final now = serverClock.effectiveServerNow ?? DateTime.now();
+    return now.millisecondsSinceEpoch ~/ 1000;
+  }
+
+  /// Whether the current allowance is expired according to the trusted
+  /// [serverClock] (see [_displayNowSeconds] for the fallback).
+  bool get isExpired => _allowance.isExpiredAt(_displayNowSeconds);
+
+  /// Whether the current allowance's signed `not_before` is still in the
+  /// future according to the trusted server clock.
+  bool get isAllowanceNotYetValid =>
+      _allowance.isNotYetValidAt(_displayNowSeconds);
+
+  /// Returns why [amount] cannot be paid with the current allowance, or null
+  /// when it can. Used by the UI and payment creation for the same rules.
+  String? paymentErrorForAmount(Pesewas amount) {
+    if (amount <= Pesewas.zero) {
+      return 'Please enter an amount greater than zero.';
+    }
+    if (!_allowance.isSigned) {
+      return demoMode ? null : 'No signed offline allowance is available.';
+    }
+    final now = serverClock.effectiveServerNow;
+    if (now == null) {
+      return 'Server time unavailable; connect to the network once.';
+    }
+    return _allowance.validateSpend(
+      amountMinor: amount.amount,
+      nowSeconds: now.millisecondsSinceEpoch ~/ 1000,
+    );
+  }
 
   // --- Server config (issuer keys + chain context) ------------------------
   List<IssuerKey> _issuerKeys = const [];
@@ -114,6 +152,7 @@ class WalletState extends ChangeNotifier {
     this.deviceSigner,
     this.engine,
     this.database,
+    this.demoMode = false,
     ServerClock? serverClock,
   }) : serverClock = serverClock ?? ServerClock(database: database);
 
@@ -136,6 +175,10 @@ class WalletState extends ChangeNotifier {
     String? displayName,
   }) async {
     if (!_useApi) {
+      if (!demoMode) {
+        _error = 'API not configured';
+        throw StateError('API not configured');
+      }
       _isSignedIn = true;
       _userId = 'user_sim';
       _walletId = 'w_sim';
@@ -172,6 +215,10 @@ class WalletState extends ChangeNotifier {
     required String password,
   }) async {
     if (!_useApi) {
+      if (!demoMode) {
+        _error = 'API not configured';
+        throw StateError('API not configured');
+      }
       _isSignedIn = true;
       _userId = 'user_sim';
       _walletId = 'w_sim';
@@ -358,7 +405,13 @@ class WalletState extends ChangeNotifier {
   /// the published device key.
   Future<RecipientQrPayload?> readWalletCard(String raw) async {
     final engine = this.engine;
-    if (engine == null) return RecipientQrPayload.decode(raw);
+    if (engine == null) {
+      if (!demoMode) {
+        _error = 'Payment engine unavailable';
+        return null;
+      }
+      return RecipientQrPayload.decode(raw);
+    }
     try {
       final fields = engine.decodeWalletIdQr(raw);
       final keyIdHex = fields['key_id_hex'] as String;
@@ -449,8 +502,8 @@ class WalletState extends ChangeNotifier {
       _walletBalance = Pesewas(wallet.availableMinor);
       await _loadConfig();
       await _ensureDeviceReady();
-      _loadAllowances();
-      _loadTransactions();
+      await _loadAllowances();
+      await _loadTransactions();
     } catch (e) {
       _error = e.toString();
     }
@@ -528,25 +581,84 @@ class WalletState extends ChangeNotifier {
       final allowances = await walletService!.getActiveAllowances(
         deviceId: _deviceId,
       );
-      if (allowances.isNotEmpty) {
-        final a = allowances.first;
-        _allowance = OfflineAllowance(
-          id: a.allowanceId,
-          maxAmount: Pesewas(a.maxAmountMinor),
-          spentAmount: Pesewas.zero,
-          expiry: a.expiryDateTime,
-          deviceId: _deviceId,
-          nonceB64: a.nonce,
-          signatureB64: a.signatureB64,
-          issuerKeyId: a.issuerKeyId,
-          notBefore: a.notBefore,
-          mode: a.mode,
-        );
-        await database?.upsertAllowance(_allowance);
+      if (allowances.isEmpty) {
+        await _restoreLocalAllowance();
+        return;
       }
+
+      // Keep the allowance already in use when the server still lists it,
+      // otherwise take the newest active one.
+      var selected = allowances.first;
+      for (final candidate in allowances) {
+        if (candidate.allowanceId == _allowance.id) {
+          selected = candidate;
+          break;
+        }
+      }
+
+      // Never lose spend recorded locally but not yet reflected by the
+      // server (in-flight or failed syncs). The larger of the server's
+      // consumed total and local spend wins for the same allowance id.
+      var localSpent = 0;
+      if (_allowance.id == selected.allowanceId) {
+        localSpent = _allowance.spentAmount.amount;
+      }
+      final stored = await database?.getAllowances();
+      if (stored != null) {
+        for (final row in stored) {
+          if (row.id == selected.allowanceId &&
+              row.spentAmount.amount > localSpent) {
+            localSpent = row.spentAmount.amount;
+          }
+        }
+      }
+      final consumed = selected.consumedMinor > localSpent
+          ? selected.consumedMinor
+          : localSpent;
+
+      _allowance = OfflineAllowance(
+        id: selected.allowanceId,
+        maxAmount: Pesewas(selected.maxAmountMinor),
+        spentAmount: Pesewas(consumed),
+        expiry: selected.expiryDateTime,
+        deviceId: _deviceId,
+        nonceB64: selected.nonce,
+        signatureB64: selected.signatureB64,
+        issuerKeyId: selected.issuerKeyId,
+        notBefore: selected.notBefore,
+        mode: selected.mode,
+      );
+      await database?.upsertAllowance(_allowance);
     } catch (e) {
-      // Non-fatal: allowance may not exist yet
+      // Offline or endpoint failure: keep/hydrate what was persisted locally,
+      // including the signed fields needed to spend offline.
+      await _restoreLocalAllowance();
     }
+  }
+
+  /// Hydrates the current allowance from SQLite without discarding a fresher
+  /// in-memory allowance or any spend that only exists in memory.
+  Future<void> _restoreLocalAllowance() async {
+    final db = database;
+    if (db == null) return;
+    final stored = await db.getAllowances();
+    if (stored.isEmpty) return;
+
+    if (_allowance.isSigned) {
+      OfflineAllowance? match;
+      for (final row in stored) {
+        if (row.id == _allowance.id) {
+          match = row;
+          break;
+        }
+      }
+      final localSpent = match?.spentAmount.amount ?? 0;
+      if (localSpent > _allowance.spentAmount.amount) {
+        _allowance = _allowance.copyWith(spentAmount: Pesewas(localSpent));
+      }
+      return;
+    }
+    _allowance = stored.first;
   }
 
   Future<void> _loadTransactions() async {
@@ -564,7 +676,7 @@ class WalletState extends ChangeNotifier {
   Future<void> refresh() async {
     if (!_isSignedIn) return;
     if (_useApi) {
-      _loadWallet();
+      await _loadWallet();
     }
     notifyListeners();
   }
@@ -589,7 +701,7 @@ class WalletState extends ChangeNotifier {
       _allowance = OfflineAllowance(
         id: response.allowanceId,
         maxAmount: Pesewas(response.maxAmountMinor),
-        spentAmount: Pesewas.zero,
+        spentAmount: Pesewas(response.consumedMinor),
         expiry: response.expiryDateTime,
         deviceId: _deviceId,
         nonceB64: response.nonce,
@@ -634,6 +746,13 @@ class WalletState extends ChangeNotifier {
     final engine = this.engine;
     final signer = deviceSigner;
     if (engine == null || signer == null || !_allowance.isSigned) {
+      if (!demoMode) {
+        throw StateError(
+          _allowance.isSigned
+              ? 'Payment engine unavailable; cannot sign this payment'
+              : 'No signed offline allowance; request one while online',
+        );
+      }
       return _createUnsignedPayload(
         recipientWallet: recipientWallet,
         amount: amount,
@@ -654,12 +773,22 @@ class WalletState extends ChangeNotifier {
       );
     }
 
-    final counter = await database?.incrementCounter() ?? 1;
     final serverNow = serverClock.effectiveServerNow;
     if (serverNow == null) {
       throw StateError('Server time unavailable; connect to the network once');
     }
     final now = serverNow.millisecondsSinceEpoch ~/ 1000;
+
+    // Local enforcement mirrors the engine/backend: signed allowance required,
+    // not_before reached, unexpired, single-use at most once, amount within
+    // the remaining cap. Evaluated with the trusted server clock.
+    final spendError = _allowance.validateSpend(
+      amountMinor: amount.amount,
+      nowSeconds: now,
+    );
+    if (spendError != null) throw StateError(spendError);
+
+    final counter = await database?.incrementCounter() ?? 1;
     final senderKeyId = await _senderKeyIdHex();
 
     // The allowance exactly as the issuer signed it.
@@ -683,7 +812,7 @@ class WalletState extends ChangeNotifier {
       'currency': 'GHS',
       'counter': counter,
       'created_at_device': now,
-      'expires_at': now + 3600,
+      'expires_at': _allowance.paymentExpiresAt(now),
       'chain_context': _chainContext,
     };
 
@@ -726,6 +855,9 @@ class WalletState extends ChangeNotifier {
     required String recipientWallet,
     required Pesewas amount,
   }) async {
+    if (!demoMode) {
+      throw StateError('Unsigned payments are disabled');
+    }
     final counter = await database?.incrementCounter() ?? 1;
     final now = serverClock.effectiveServerNow ?? DateTime.now();
     return PaymentQrPayload(
@@ -824,7 +956,12 @@ class WalletState extends ChangeNotifier {
       }
     }
 
-    // Simulated verification (no engine): decode QR payload and do basic checks
+    // Simulated verification (no engine): only available in explicit demo
+    // mode; a production build without the engine must fail closed.
+    if (!demoMode) {
+      _error = 'Payment engine unavailable';
+      return false;
+    }
     try {
       final decoded = PaymentQrPayload.decode(qrHex);
       if (decoded == null) return false;
@@ -882,6 +1019,21 @@ class WalletState extends ChangeNotifier {
     PaymentQrPayload payload,
     String recipientName,
   ) async {
+    // Defensive re-check before charging local spend: the allowance cap,
+    // expiry, `not_before` and single-use rules must hold at record time too.
+    if (_allowance.isSigned) {
+      final serverNow = serverClock.effectiveServerNow;
+      if (serverNow == null) {
+        throw StateError(
+          'Server time unavailable; connect to the network once',
+        );
+      }
+      final spendError = _allowance.validateSpend(
+        amountMinor: payload.amount.amount,
+        nowSeconds: serverNow.millisecondsSinceEpoch ~/ 1000,
+      );
+      if (spendError != null) throw StateError(spendError);
+    }
     _allowance = _allowance.copyWith(
       spentAmount: _allowance.spentAmount + payload.amount,
     );

@@ -27,7 +27,7 @@ class WalletScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final allowance = walletState.allowance;
-    final isExpired = allowance.isExpired;
+    final isExpired = walletState.isExpired;
 
     return Scaffold(
       backgroundColor: OfpayColors.bgPage,

@@ -49,11 +49,17 @@ class _PayScreenState extends State<PayScreen> {
   void _validateAndContinue() {
     setState(() => _errorMessage = null);
 
-    final allowance = widget.walletState.allowance;
-    if (allowance.isExpired) {
+    if (widget.walletState.isExpired) {
       setState(() {
         _errorMessage =
             "Your offline allowance has expired. Request a new one when you're online.";
+      });
+      return;
+    }
+
+    if (widget.walletState.isAllowanceNotYetValid) {
+      setState(() {
+        _errorMessage = 'Your offline allowance is not valid yet.';
       });
       return;
     }
@@ -66,10 +72,10 @@ class _PayScreenState extends State<PayScreen> {
       return;
     }
 
-    if (amount > allowance.availableAmount) {
+    final spendError = widget.walletState.paymentErrorForAmount(amount);
+    if (spendError != null) {
       setState(() {
-        _errorMessage =
-            "That is more than your ${allowance.availableAmount.formatGhs()} offline allowance.";
+        _errorMessage = spendError;
       });
       return;
     }

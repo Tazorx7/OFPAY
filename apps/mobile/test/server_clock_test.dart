@@ -77,7 +77,7 @@ void main() {
         wallClock: () => wall,
         monotonicMs: () => 1000,
       );
-      final walletState = WalletState(serverClock: clock);
+      final walletState = WalletState(serverClock: clock, demoMode: true);
       await walletState.login(phoneE164: '', password: '');
       walletState.recordServerTime(serverNow);
 

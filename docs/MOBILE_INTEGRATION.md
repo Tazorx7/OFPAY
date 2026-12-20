@@ -655,8 +655,8 @@ rotation succeeds and the old key stops authorising new payments.
 
 ```json
 { "allowance_id": "uuid", "nonce": "base64-32B", "max_amount_minor": 3000,
-  "mode": "multi_spend", "not_before": 1730000000, "expires_at": 1730001800,
-  "signature_b64": "…", "issuer_key_id": "hex-8B" }
+  "consumed_minor": 0, "mode": "multi_spend", "not_before": 1730000000,
+  "expires_at": 1730001800, "signature_b64": "…", "issuer_key_id": "hex-8B" }
 ```
 
 The response omits `wallet_id`, `device_id`, `key_id` and `currency`; the client
@@ -683,6 +683,8 @@ final hash = engine.allowanceHash(allowance)['allowance_hash_hex'];
 Any wrong byte (wallet, device, key, currency, mode) changes the hash and the
 server answers `ALLOWANCE_MISMATCH`. Store the allowance JSON + signature and the
 issuer public key (`/config/keys`, matched by `issuer_key_id`) with it.
+`consumed_minor` is the server's consumed total; keep the larger of that and the
+local unsynced spend when refreshing so local spend is never reset.
 
 **Done when:** the hash matches a server-produced/reference QR, and expiry is
 enforced locally as advisory.

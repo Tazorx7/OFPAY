@@ -16,7 +16,7 @@ import 'package:ofpay_mobile/screens/wallet_screen.dart';
 import 'package:ofpay_mobile/state/wallet_state.dart';
 
 WalletState _walletState({List<Transaction> transactions = const []}) {
-  final state = WalletState();
+  final state = WalletState(demoMode: true);
   // Simulate being signed in in demo mode.
   state.forceSignedInForTest('user_sim', 'w_sim', 'dev_sim');
   state.setTransactionsForTest(transactions);

@@ -26,7 +26,12 @@ class OfpayDatabase {
   static Future<OfpayDatabase> open() async {
     final dbPath = await getDatabasesPath();
     final path = join(dbPath, 'ofpay.db');
-    final db = await openDatabase(path, version: 1, onCreate: _onCreate);
+    final db = await openDatabase(
+      path,
+      version: 2,
+      onCreate: _onCreate,
+      onUpgrade: _onUpgrade,
+    );
     _instance = OfpayDatabase._internal(db);
     return _instance!;
   }
@@ -52,6 +57,7 @@ class OfpayDatabase {
         signature_b64 TEXT NOT NULL DEFAULT '',
         issuer_key_id TEXT NOT NULL DEFAULT '',
         consumed_minor INTEGER NOT NULL DEFAULT 0,
+        device_id TEXT NOT NULL DEFAULT '',
         created_at INTEGER NOT NULL
       )
     ''');
@@ -85,6 +91,15 @@ class OfpayDatabase {
     ''');
   }
 
+  static Future<void> _onUpgrade(
+      Database db, int oldVersion, int newVersion) async {
+    if (oldVersion < 2) {
+      // Persist which device holds each allowance so it survives restarts.
+      await db.execute(
+          "ALTER TABLE allowances ADD COLUMN device_id TEXT NOT NULL DEFAULT ''");
+    }
+  }
+
   // ------------------------------------------------------------------
   // Device
   // ------------------------------------------------------------------
@@ -100,6 +115,8 @@ class OfpayDatabase {
     required String keyId,
     required int counter,
   }) async {
+    // Re-enrolment must not reset the monotonic counter: a payment signed with
+    // a reused counter would be rejected (or worse, replay-conflicted).
     await _db.insert(
         'device',
         {
@@ -109,20 +126,32 @@ class OfpayDatabase {
           'counter': counter,
           'enrolled_at': DateTime.now().millisecondsSinceEpoch,
         },
-        conflictAlgorithm: ConflictAlgorithm.replace);
+        conflictAlgorithm: ConflictAlgorithm.ignore);
+    await _db.update(
+      'device',
+      {'key_alias': keyAlias, 'key_id': keyId},
+      where: 'device_id = ?',
+      whereArgs: [deviceId],
+    );
   }
 
   Future<int> incrementCounter() async {
-    await _db.rawUpdate('UPDATE device SET counter = counter + 1');
-    final row = await _db.query('device', limit: 1);
-    return row.isNotEmpty ? (row.first['counter'] as int) : 0;
+    return _db.transaction((txn) async {
+      final updated =
+          await txn.rawUpdate('UPDATE device SET counter = counter + 1');
+      if (updated == 0) {
+        throw StateError('No enrolled device; cannot allocate a counter');
+      }
+      final rows = await txn.query('device', columns: ['counter'], limit: 1);
+      return rows.first['counter'] as int;
+    });
   }
 
   // ------------------------------------------------------------------
   // Allowances
   // ------------------------------------------------------------------
   Future<List<OfflineAllowance>> getAllowances() async {
-    final rows = await _db.query('allowances');
+    final rows = await _db.query('allowances', orderBy: 'created_at DESC');
     return rows.map((r) => _allowanceFromRow(r)).toList();
   }
 
@@ -139,6 +168,7 @@ class OfpayDatabase {
           'signature_b64': allowance.signatureB64,
           'issuer_key_id': allowance.issuerKeyId,
           'consumed_minor': allowance.spentAmount.amount,
+          'device_id': allowance.deviceId,
           'created_at': DateTime.now().millisecondsSinceEpoch,
         },
         conflictAlgorithm: ConflictAlgorithm.replace);
@@ -157,8 +187,15 @@ class OfpayDatabase {
       id: r['allowance_id'] as String,
       maxAmount: Pesewas(r['max_amount_minor'] as int),
       spentAmount: Pesewas(r['consumed_minor'] as int),
-      expiry: DateTime.fromMillisecondsSinceEpoch(r['expires_at'] as int),
-      deviceId: '',
+      expiry: DateTime.fromMillisecondsSinceEpoch(
+        (r['expires_at'] as int) * 1000,
+      ),
+      deviceId: (r['device_id'] as String?) ?? '',
+      nonceB64: (r['nonce'] as String?) ?? '',
+      signatureB64: (r['signature_b64'] as String?) ?? '',
+      issuerKeyId: (r['issuer_key_id'] as String?) ?? '',
+      notBefore: (r['not_before'] as int?) ?? 0,
+      mode: (r['mode'] as String?) ?? 'multi_spend',
     );
   }
 
