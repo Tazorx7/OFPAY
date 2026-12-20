@@ -663,6 +663,7 @@ async fn process_item_db(
                     code: "CONFLICT",
                     review_id,
                 }),
+                ReviewOutcome::ChainBound => Err(ItemFailure::Rejected("CHAIN_BOUND")),
             }
         }
         payment_engine::sync::SyncOutcome::Rejected(error) => {
@@ -707,11 +708,19 @@ async fn persist_review(
         return Ok(ReviewOutcome::None);
     };
 
-    let first_tx_id: Option<String> = sqlx_core::query::query(
-        "SELECT tx_id FROM transactions \
-         WHERE state NOT IN ('CONFLICT', 'REJECTED') \
-           AND ((sender_device_id = $1 AND counter = $2) OR (allowance_id = $3 AND counter = $2)) \
-         ORDER BY server_received_at, tx_id LIMIT 1",
+    // Candidate first claims are reversible live claims: a claim already
+    // submitted to the chain (outbox `submitted`/`confirming`/`confirmed`)
+    // cannot be reversed, so a conflict against it is final-rejected rather
+    // than frozen as an unresolvable review. Expired claims already returned
+    // their consumption and are not reversible either.
+    let first_claim = sqlx_core::query::query(
+        "SELECT t.tx_id, o.status AS outbox_status \
+         FROM transactions t \
+         LEFT JOIN blockchain_outbox o ON o.tx_id = t.tx_id \
+         WHERE t.state IN ('BLOCKCHAIN_SUBMISSION', 'REVIEW_REQUIRED') \
+           AND ((t.sender_device_id = $1 AND t.counter = $2) \
+                OR (t.allowance_id = $3 AND t.counter = $2)) \
+         ORDER BY t.server_received_at, t.tx_id LIMIT 1",
     )
     .bind(sender_device_id)
     .bind(counter)
@@ -720,34 +729,43 @@ async fn persist_review(
     .await
     .map_err(|error| {
         ItemFailure::Internal(ApiError::from_db(error, "select conflicting transaction"))
-    })?
-    .map(|row| row.try_get("tx_id"))
-    .transpose()
-    .map_err(|_| ItemFailure::Internal(ApiError::internal("could not read the prior claim")))?;
+    })?;
 
     // Cumulative exhaustion may not share a counter with any single claim;
     // attribute the review to the latest accepted spend on the allowance.
-    let first_tx_id = match first_tx_id {
-        Some(tx_id) => Some(tx_id),
+    let first_claim = match first_claim {
+        Some(row) => Some(row),
         None => sqlx_core::query::query(
-            "SELECT tx_id FROM transactions \
-             WHERE allowance_id = $1 AND state NOT IN ('CONFLICT', 'REJECTED') \
-             ORDER BY server_received_at DESC, tx_id LIMIT 1",
+            "SELECT t.tx_id, o.status AS outbox_status \
+             FROM transactions t \
+             LEFT JOIN blockchain_outbox o ON o.tx_id = t.tx_id \
+             WHERE t.allowance_id = $1 \
+               AND t.state IN ('BLOCKCHAIN_SUBMISSION', 'REVIEW_REQUIRED') \
+             ORDER BY t.server_received_at DESC, t.tx_id LIMIT 1",
         )
         .bind(allowance_id)
         .fetch_optional(&mut *conn)
         .await
         .map_err(|error| {
             ItemFailure::Internal(ApiError::from_db(error, "select prior allowance claim"))
-        })?
-        .map(|row| row.try_get("tx_id"))
-        .transpose()
-        .map_err(|_| ItemFailure::Internal(ApiError::internal("could not read the prior claim")))?,
+        })?,
     };
 
-    let Some(first_tx_id) = first_tx_id else {
+    let Some(first_claim) = first_claim else {
         return Ok(ReviewOutcome::None);
     };
+    let first_tx_id: String = first_claim
+        .try_get("tx_id")
+        .map_err(|_| ItemFailure::Internal(ApiError::internal("could not read the prior claim")))?;
+    let first_outbox: Option<String> = first_claim
+        .try_get("outbox_status")
+        .map_err(|_| ItemFailure::Internal(ApiError::internal("could not read the prior claim")))?;
+    if first_outbox
+        .as_deref()
+        .is_some_and(|status| matches!(status, "submitted" | "confirming" | "confirmed"))
+    {
+        return Ok(ReviewOutcome::ChainBound);
+    }
 
     let review_id = Uuid::new_v4();
     let inserted = sqlx_core::query::query(
@@ -854,6 +872,9 @@ enum ReviewOutcome {
     Rejected {
         review_id: Uuid,
     },
+    /// The conflicting accepted claim is already chain-bound, so it cannot be
+    /// reversed or reviewed; the incoming claim is final-rejected.
+    ChainBound,
 }
 
 fn rejected(tx_id: &str, code: &'static str) -> SyncItemResult {

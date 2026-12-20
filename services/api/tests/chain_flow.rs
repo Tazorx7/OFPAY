@@ -723,6 +723,18 @@ async fn open_review_blocks_submission_and_reserve_release_until_resolved() {
         "unused 2,000 returns; the spent 3,000 stays reserved"
     );
 
+    // This test is about review blocking; make the allowance valid again so the
+    // submission path (and its own expiry check) is not what is being tested.
+    sqlx_core::query::query(
+        "UPDATE offline_allowances \
+         SET expires_at = EXTRACT(EPOCH FROM now())::bigint + 600 \
+         WHERE allowance_id = $1",
+    )
+    .bind(allowance_id)
+    .execute(&pool)
+    .await
+    .expect("restore allowance validity");
+
     assert_eq!(
         ofpay_api::chain::run_once(&pool, &mock, 1, 10)
             .await
@@ -741,6 +753,264 @@ async fn open_review_blocks_submission_and_reserve_release_until_resolved() {
     assert_eq!(transaction_state(&pool, &tx_id).await.0, "RECONCILED");
     assert_eq!(wallet(&pool, sender_wallet).await, (497_000, 0));
     assert_eq!(wallet(&pool, recipient_wallet).await, (503_000, 0));
+}
+
+#[tokio::test]
+async fn an_expired_held_payment_is_not_submitted_and_unwinds() {
+    let _guard = chain_guard().await;
+    let pool = pool().await;
+    let (sender_user, sender_wallet) = seed_actor(&pool, 495_000, 5_000).await;
+    let (_, recipient_wallet) = seed_actor(&pool, 500_000, 0).await;
+    let tx_id = seed_transaction(&pool, sender_user, sender_wallet, recipient_wallet, 3_000).await;
+    let allowance_id: Uuid =
+        sqlx_core::query::query("SELECT allowance_id FROM transactions WHERE tx_id = $1")
+            .bind(&tx_id)
+            .fetch_one(&pool)
+            .await
+            .expect("allowance id")
+            .get("allowance_id");
+
+    sqlx_core::query::query(
+        "UPDATE transactions SET payment_expires_at = EXTRACT(EPOCH FROM now())::bigint - 10 \
+         WHERE tx_id = $1",
+    )
+    .bind(&tx_id)
+    .execute(&pool)
+    .await
+    .expect("expire payment");
+
+    let mock = MockChain::new(Vec::new());
+    assert_eq!(
+        ofpay_api::chain::run_once(&pool, &mock, 1, 10)
+            .await
+            .expect("expiry tick"),
+        1
+    );
+    assert_eq!(
+        transaction_state(&pool, &tx_id).await,
+        ("EXPIRED".to_owned(), Some("EXPIRED".to_owned()))
+    );
+    assert_eq!(outbox(&pool, &tx_id).await, ("failed".to_owned(), 0));
+    assert_eq!(
+        event_count(&pool, &tx_id, "chain_submission_expired").await,
+        1
+    );
+
+    let consumed: i64 = sqlx_core::query::query(
+        "SELECT consumed_minor FROM offline_allowances WHERE allowance_id = $1",
+    )
+    .bind(allowance_id)
+    .fetch_one(&pool)
+    .await
+    .expect("allowance")
+    .get("consumed_minor");
+    assert_eq!(consumed, 0, "the expired payment's consumption is returned");
+
+    let records: i64 =
+        sqlx_core::query::query("SELECT count(*) AS n FROM blockchain_records WHERE tx_id = $1")
+            .bind(&tx_id)
+            .fetch_one(&pool)
+            .await
+            .expect("records")
+            .get("n");
+    assert_eq!(records, 0, "nothing was submitted to the chain");
+    assert_eq!(wallet(&pool, sender_wallet).await, (495_000, 5_000));
+}
+
+#[tokio::test]
+async fn an_expired_payment_on_a_released_allowance_refunds_the_reserve() {
+    let _guard = chain_guard().await;
+    let pool = pool().await;
+    let (sender_user, sender_wallet) = seed_actor(&pool, 495_000, 5_000).await;
+    let (_, recipient_wallet) = seed_actor(&pool, 500_000, 0).await;
+    let tx_id = seed_transaction(&pool, sender_user, sender_wallet, recipient_wallet, 3_000).await;
+    let allowance_id: Uuid =
+        sqlx_core::query::query("SELECT allowance_id FROM transactions WHERE tx_id = $1")
+            .bind(&tx_id)
+            .fetch_one(&pool)
+            .await
+            .expect("allowance id")
+            .get("allowance_id");
+
+    let now = chrono::Utc::now().timestamp();
+    sqlx_core::query::query(
+        "UPDATE offline_allowances SET not_before = $2, expires_at = $3 \
+         WHERE allowance_id = $1",
+    )
+    .bind(allowance_id)
+    .bind(now - 3_600)
+    .bind(now - 600)
+    .execute(&pool)
+    .await
+    .expect("expire allowance");
+    sqlx_core::query::query("UPDATE transactions SET payment_expires_at = $2 WHERE tx_id = $1")
+        .bind(&tx_id)
+        .bind(now - 10)
+        .execute(&pool)
+        .await
+        .expect("expire payment");
+
+    let released = ofpay_api::release::release_expired_allowances(&pool, 300, 10_000)
+        .await
+        .expect("release scan");
+    assert_eq!(released, 1);
+    assert_eq!(wallet(&pool, sender_wallet).await, (497_000, 3_000));
+
+    let mock = MockChain::new(Vec::new());
+    assert_eq!(
+        ofpay_api::chain::run_once(&pool, &mock, 1, 10)
+            .await
+            .expect("expiry tick"),
+        1
+    );
+    assert_eq!(transaction_state(&pool, &tx_id).await.0, "EXPIRED");
+    assert_eq!(
+        wallet(&pool, sender_wallet).await,
+        (500_000, 0),
+        "the reserved spend returns once the payment can never land"
+    );
+}
+
+#[tokio::test]
+async fn a_fresh_claim_lock_keeps_the_row_out_of_other_ticks() {
+    let _guard = chain_guard().await;
+    let pool = pool().await;
+    let (sender_user, sender_wallet) = seed_actor(&pool, 495_000, 5_000).await;
+    let (_, recipient_wallet) = seed_actor(&pool, 500_000, 0).await;
+    let tx_id = seed_transaction(&pool, sender_user, sender_wallet, recipient_wallet, 3_000).await;
+
+    sqlx_core::query::query("UPDATE blockchain_outbox SET locked_at = now() WHERE tx_id = $1")
+        .bind(&tx_id)
+        .execute(&pool)
+        .await
+        .expect("hold claim");
+
+    let mock = MockChain::new(Vec::new());
+    assert_eq!(
+        ofpay_api::chain::run_once(&pool, &mock, 1, 10)
+            .await
+            .expect("locked tick"),
+        0,
+        "a row claimed by a live worker must not be picked up again"
+    );
+    assert_eq!(outbox(&pool, &tx_id).await.0, "held");
+    assert_eq!(
+        transaction_state(&pool, &tx_id).await.0,
+        "BLOCKCHAIN_SUBMISSION"
+    );
+}
+
+#[tokio::test]
+async fn an_open_review_does_not_block_polling_a_submitted_row() {
+    let _guard = chain_guard().await;
+    let pool = pool().await;
+    let (sender_user, sender_wallet) = seed_actor(&pool, 495_000, 5_000).await;
+    let (_, recipient_wallet) = seed_actor(&pool, 500_000, 0).await;
+    let tx_id = seed_transaction(&pool, sender_user, sender_wallet, recipient_wallet, 3_000).await;
+
+    // The worker already submitted it, then a review opened against it.
+    sqlx_core::query::query(
+        "UPDATE blockchain_outbox \
+         SET status = 'submitted', next_attempt_at = now() - interval '1 second' \
+         WHERE tx_id = $1",
+    )
+    .bind(&tx_id)
+    .execute(&pool)
+    .await
+    .expect("mark submitted");
+    sqlx_core::query::query(
+        "INSERT INTO blockchain_records (tx_id, chain_id, blockchain_tx_hash, status) \
+         VALUES ($1, 1337, $2, 'submitted')",
+    )
+    .bind(&tx_id)
+    .bind(hash_for(&tx_id))
+    .execute(&pool)
+    .await
+    .expect("record");
+    sqlx_core::query::query(
+        "INSERT INTO reviews (review_id, reason, first_tx_id, other_tx_id) \
+         VALUES ($1, 'COUNTER_REPLAY', $2, $3)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(&tx_id)
+    .bind(random_tx_id())
+    .execute(&pool)
+    .await
+    .expect("review");
+
+    let mock = MockChain::new(Vec::new())
+        .with_receipts(vec![Some(receipt(true, 7))])
+        .with_heads(vec![7]);
+    assert_eq!(
+        ofpay_api::chain::run_once(&pool, &mock, 1, 10)
+            .await
+            .expect("settle tick"),
+        1,
+        "a submitted row keeps polling while a review is open"
+    );
+    assert_eq!(transaction_state(&pool, &tx_id).await.0, "RECONCILED");
+    assert_eq!(outbox(&pool, &tx_id).await.0, "confirmed");
+    assert_eq!(wallet(&pool, sender_wallet).await, (495_000, 2_000));
+    assert_eq!(wallet(&pool, recipient_wallet).await, (503_000, 0));
+}
+
+#[tokio::test]
+async fn a_bad_row_does_not_stall_later_rows() {
+    let _guard = chain_guard().await;
+    let pool = pool().await;
+    // The first row's sender reserve is below its amount, so settlement fails.
+    let (bad_user, bad_wallet) = seed_actor(&pool, 495_000, 100).await;
+    let (_, recipient_wallet) = seed_actor(&pool, 500_000, 0).await;
+    let bad_tx = seed_transaction(&pool, bad_user, bad_wallet, recipient_wallet, 3_000).await;
+
+    let (good_user, good_wallet) = seed_actor(&pool, 495_000, 5_000).await;
+    let (_, good_recipient) = seed_actor(&pool, 500_000, 0).await;
+    let good_tx = seed_transaction(&pool, good_user, good_wallet, good_recipient, 3_000).await;
+
+    let now = chrono::Utc::now().timestamp();
+    sqlx_core::query::query(
+        "UPDATE blockchain_outbox \
+         SET status = 'submitted', held_until = $2, \
+             next_attempt_at = now() - interval '1 second' \
+         WHERE tx_id = $1",
+    )
+    .bind(&bad_tx)
+    .bind(now - 10)
+    .execute(&pool)
+    .await
+    .expect("force bad row first");
+    sqlx_core::query::query("UPDATE blockchain_outbox SET held_until = $2 WHERE tx_id = $1")
+        .bind(&good_tx)
+        .bind(now - 5)
+        .execute(&pool)
+        .await
+        .expect("order good row second");
+    sqlx_core::query::query(
+        "INSERT INTO blockchain_records (tx_id, chain_id, blockchain_tx_hash, status) \
+         VALUES ($1, 1337, $2, 'submitted')",
+    )
+    .bind(&bad_tx)
+    .bind(hash_for(&bad_tx))
+    .execute(&pool)
+    .await
+    .expect("bad record");
+
+    let mock = MockChain::new(Vec::new())
+        .with_receipts(vec![Some(receipt(true, 7))])
+        .with_heads(vec![7]);
+    assert_eq!(
+        ofpay_api::chain::run_once(&pool, &mock, 1, 10)
+            .await
+            .expect("mixed tick"),
+        2,
+        "the failing row must not abort the batch"
+    );
+    assert_eq!(outbox(&pool, &bad_tx).await, ("held".to_owned(), 1));
+    assert_eq!(
+        transaction_state(&pool, &bad_tx).await.0,
+        "BLOCKCHAIN_SUBMISSION"
+    );
+    assert_eq!(outbox(&pool, &good_tx).await.0, "submitted");
 }
 
 async fn call(
