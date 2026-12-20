@@ -173,6 +173,10 @@ class OfpayDatabase {
     );
   }
 
+  Future<List<Map<String, dynamic>>> getOutgoingByState(String state) async {
+    return await _db.query('outgoing', where: 'state = ?', whereArgs: [state]);
+  }
+
   Future<void> insertOutgoing({
     required String txId,
     required String qrB64,

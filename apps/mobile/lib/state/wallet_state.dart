@@ -414,15 +414,17 @@ class WalletState extends ChangeNotifier {
     if (engine != null) {
       try {
         final decoded = engine.decodeQr(qrHex);
-        final senderWallet =
-            hex16ToUuid(decoded['sender_wallet_id_hex'] as String);
+        final senderWallet = hex16ToUuid(
+          decoded['sender_wallet_id_hex'] as String,
+        );
         return PaymentQrPayload(
           transactionId: decoded['tx_id'] as String,
           senderWallet: senderWallet,
           senderDevice: hex16ToUuid(decoded['sender_device_id_hex'] as String),
           senderName: _shortenId(senderWallet),
-          recipientWallet:
-              hex16ToUuid(decoded['recipient_wallet_id_hex'] as String),
+          recipientWallet: hex16ToUuid(
+            decoded['recipient_wallet_id_hex'] as String,
+          ),
           amount: Pesewas(decoded['amount_minor'] as int),
           allowanceId: hex16ToUuid(decoded['allowance_id_hex'] as String),
           counter: decoded['counter'] as int,
@@ -664,9 +666,7 @@ class WalletState extends ChangeNotifier {
     final counter = await database?.incrementCounter() ?? 1;
     final serverNow = serverClock.effectiveServerNow;
     if (serverNow == null) {
-      throw StateError(
-        'Server time unavailable; connect to the network once',
-      );
+      throw StateError('Server time unavailable; connect to the network once');
     }
     final now = serverNow.millisecondsSinceEpoch ~/ 1000;
     final senderKeyId = await _senderKeyIdHex();
@@ -996,5 +996,26 @@ class WalletState extends ChangeNotifier {
       default:
         return PrdTransactionState.pendingSync;
     }
+  }
+
+  // -----------------------------------------------------------------------
+  // Test seams (E7)
+  // -----------------------------------------------------------------------
+
+  /// Test-only: simulate a signed-in session in demo mode.
+  @visibleForTesting
+  void forceSignedInForTest(String userId, String walletId, String deviceId) {
+    _userId = userId;
+    _walletId = walletId;
+    _deviceId = deviceId;
+    _isSignedIn = true;
+  }
+
+  /// Test-only: replace the in-memory transaction list.
+  @visibleForTesting
+  void setTransactionsForTest(List<Transaction> transactions) {
+    _transactions
+      ..clear()
+      ..addAll(transactions);
   }
 }
