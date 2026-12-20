@@ -165,9 +165,7 @@ final class PayEngine {
     Pointer<Int8> Function(Pointer<Int8>) fn,
     String input,
   ) {
-    final inputBytes = utf8.encode(input);
-    final inputPtr = malloc<Int8>(inputBytes.length);
-    inputPtr.asTypedList(inputBytes.length).setAll(0, inputBytes);
+    final inputPtr = allocateCString(input);
     Pointer<Int8> output = nullptr;
     try {
       output = fn(inputPtr);
@@ -206,6 +204,16 @@ final class PayEngine {
   }
 }
 
+/// Allocates a NUL-terminated UTF-8 C string. The caller must free it.
+Pointer<Int8> allocateCString(String input) {
+  final bytes = utf8.encode(input);
+  final ptr = malloc<Int8>(bytes.length + 1);
+  final view = ptr.asTypedList(bytes.length + 1);
+  view.setRange(0, bytes.length, bytes);
+  view[bytes.length] = 0;
+  return ptr;
+}
+
 String _pointerToString(Pointer<Int8> ptr) {
   final bytes = <int>[];
   var i = 0;
@@ -213,5 +221,5 @@ String _pointerToString(Pointer<Int8> ptr) {
     bytes.add(ptr[i]);
     i++;
   }
-  return String.fromCharCodes(bytes);
+  return utf8.decode(bytes, allowMalformed: true);
 }
