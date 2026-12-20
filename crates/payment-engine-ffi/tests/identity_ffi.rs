@@ -113,7 +113,7 @@ fn wallet_id_qr_round_trips_and_verifies() {
     let payload = engine::decode_wallet_id_qr(&bytes).unwrap();
     assert_eq!(payload.wallet, s.wallet_id);
     let recipient_public = engine::public_key_from_seed(&engine::vectors::RECIPIENT_SEED);
-    engine::verify_wallet_id_qr(&payload, &recipient_public).unwrap();
+    engine::verify_wallet_id_qr(&payload, &recipient_public, 1_700_000_000).unwrap();
 
     // The FFI decode returns the same card fields.
     let decoded = call(payment_engine_ffi::ofpay_decode_wallet_id_qr, &qr_hex);
@@ -152,6 +152,7 @@ fn wallet_id_card_verifies_and_rejects_a_wrong_key() {
         &json!({
             "qr_hex": &qr_hex,
             "public_key_hex": hex::encode(recipient_public),
+            "server_now": 1_700_000_000i64,
         })
         .to_string(),
     );
@@ -170,11 +171,25 @@ fn wallet_id_card_verifies_and_rejects_a_wrong_key() {
         &json!({
             "qr_hex": &qr_hex,
             "public_key_hex": hex::encode(wrong),
+            "server_now": 1_700_000_000i64,
         })
         .to_string(),
     );
     assert_eq!(out["ok"], false, "{out}");
     assert_eq!(out["error"]["code"], "SIGNATURE_INVALID");
+
+    // At or after expires_at the card is rejected as expired.
+    let expired = call(
+        payment_engine_ffi::ofpay_verify_wallet_id_qr,
+        &json!({
+            "qr_hex": &qr_hex,
+            "public_key_hex": hex::encode(recipient_public),
+            "server_now": s.wallet_id.expires_at,
+        })
+        .to_string(),
+    );
+    assert_eq!(expired["ok"], false, "{expired}");
+    assert_eq!(expired["error"]["code"], "EXPIRED");
 }
 
 #[test]
@@ -216,5 +231,30 @@ fn identity_entrypoints_reject_bad_input() {
         &wallet.to_string(),
     );
     assert_eq!(out["ok"], false);
+    assert_eq!(out["error"]["code"], "PAYLOAD_MALFORMED");
+}
+
+#[test]
+fn wallet_card_verification_requires_server_now() {
+    let s = engine::vectors::sample_without_qr();
+    let recipient_public = engine::public_key_from_seed(&engine::vectors::RECIPIENT_SEED);
+    let mut input = wallet_input(&s.wallet_id);
+    input["signature_hex"] = json!(hex::encode(s.wallet_id_signature));
+    let encoded = call(
+        payment_engine_ffi::ofpay_encode_wallet_id_qr,
+        &input.to_string(),
+    );
+    assert_eq!(encoded["ok"], true, "{encoded}");
+    let qr_hex = encoded["data"]["qr_hex"].as_str().unwrap().to_string();
+
+    let out = call(
+        payment_engine_ffi::ofpay_verify_wallet_id_qr,
+        &json!({
+            "qr_hex": qr_hex,
+            "public_key_hex": hex::encode(recipient_public),
+        })
+        .to_string(),
+    );
+    assert_eq!(out["ok"], false, "{out}");
     assert_eq!(out["error"]["code"], "PAYLOAD_MALFORMED");
 }

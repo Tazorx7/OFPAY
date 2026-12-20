@@ -372,17 +372,14 @@ class WalletState extends ChangeNotifier {
         _error = 'Unknown recipient device key';
         return null;
       }
+      final now = serverClock.effectiveServerNow ?? DateTime.now();
       final verified = engine.verifyWalletIdQr(
         qrHex: raw,
         publicKeyHex: publicKeyHex,
+        serverNow: now.millisecondsSinceEpoch ~/ 1000,
       );
       if (verified['valid'] != true) return null;
       final expiresAt = verified['expires_at'] as int;
-      final now = serverClock.effectiveServerNow;
-      if (now != null && now.millisecondsSinceEpoch ~/ 1000 > expiresAt) {
-        _error = 'This wallet code has expired';
-        return null;
-      }
       final walletId = hex16ToUuid(verified['wallet_id_hex'] as String);
       return RecipientQrPayload.fromCard(
         walletIdHex: verified['wallet_id_hex'] as String,
@@ -393,6 +390,11 @@ class WalletState extends ChangeNotifier {
         // The signed card carries no display name; show a short wallet label.
         recipientName: 'Wallet ${_shortenId(walletId)}',
       );
+    } on PayEngineException catch (e) {
+      _error = e.code == 'EXPIRED'
+          ? 'This wallet code has expired'
+          : e.toString();
+      return null;
     } catch (e) {
       _error = e.toString();
       return null;

@@ -161,11 +161,12 @@ The maps already use the correct field names (`PaymentDto` / `AllowanceDto` in
 
 ## F. Wallet-card verification symbol — **done**
 
-`ofpay_verify_wallet_id_qr({ "qr_hex", "public_key_hex" }) -> { "valid", "wallet_id_hex",
-"device_id_hex", "key_id_hex", "expires_at" }` wraps the engine `verify_wallet_id_qr` and
-is exported under ABI 2 (additive). It checks the card signature *and* the `key_id`
-binding, so a card cannot be replayed under another device's identity. The Dart side uses
-it from `WalletState.readWalletCard()`.
+`ofpay_verify_wallet_id_qr({ "qr_hex", "public_key_hex", "server_now" }) -> { "valid",
+"wallet_id_hex", "device_id_hex", "key_id_hex", "expires_at" }` wraps the engine
+`verify_wallet_id_qr` and is exported under ABI 2 (additive). It checks the card
+signature, the `key_id` binding and `expires_at <= server_now` (`EXPIRED`), so a card
+cannot be replayed under another device's identity or past its expiry. The Dart side
+uses it from `WalletState.readWalletCard()`.
 
 Also added (additive, same reason): `ofpay_decode_qr` now returns `issuer_key_id_hex` and
 `sender_key_id_hex`, because a receiver has to choose the issuer key out of

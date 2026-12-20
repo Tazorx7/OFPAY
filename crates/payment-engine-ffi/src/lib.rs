@@ -31,7 +31,7 @@
 
 use payment_engine::{self as engine, EngineError};
 use serde::{Deserialize, Serialize};
-use std::ffi::{CStr, CString};
+use std::ffi::CString;
 use std::os::raw::c_char;
 
 #[derive(Serialize)]
@@ -103,16 +103,24 @@ fn read_cstr<'a>(ptr: *const c_char) -> Result<&'a str, *mut c_char> {
     if ptr.is_null() {
         return Err(err("PAYLOAD_MALFORMED", "null pointer"));
     }
-    let s = unsafe { CStr::from_ptr(ptr) }
-        .to_str()
-        .map_err(|e| err("PAYLOAD_MALFORMED", e.to_string()))?;
-    if s.len() > MAX_INPUT_BYTES {
-        return Err(err(
-            "PAYLOAD_MALFORMED",
-            format!("input exceeds {MAX_INPUT_BYTES} bytes"),
-        ));
+    // Bound the scan to one byte past the cap so an unterminated or oversized
+    // C string is rejected without traversing it without limit.
+    let mut len = 0usize;
+    while len <= MAX_INPUT_BYTES {
+        // SAFETY: the caller guarantees `ptr` is NUL-terminated; each read is
+        // within the bounded prefix up to and including the terminator.
+        let byte = unsafe { *ptr.add(len) } as u8;
+        if byte == 0 {
+            // SAFETY: bytes `0..len` are initialized and contain no NUL.
+            let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
+            return std::str::from_utf8(bytes).map_err(|e| err("PAYLOAD_MALFORMED", e.to_string()));
+        }
+        len += 1;
     }
-    Ok(s)
+    Err(err(
+        "PAYLOAD_MALFORMED",
+        format!("input exceeds {MAX_INPUT_BYTES} bytes"),
+    ))
 }
 
 /// # Safety
@@ -143,10 +151,14 @@ pub extern "C" fn ofpay_tx_id_from_payment_cbor_hex(
         Ok(b) => b,
         Err(e) => return err("PAYLOAD_MALFORMED", e.to_string()),
     };
-    let payment: engine::Payment = match ciborium::de::from_reader(bytes.as_slice()) {
+    let mut rest = bytes.as_slice();
+    let payment: engine::Payment = match ciborium::de::from_reader(&mut rest) {
         Ok(p) => p,
         Err(e) => return err("PAYLOAD_MALFORMED", e.to_string()),
     };
+    if !rest.is_empty() {
+        return err("PAYLOAD_MALFORMED", "trailing bytes after payment CBOR");
+    }
     match engine::tx_id(&payment) {
         Ok(tx_id) => ok(TxIdOut { tx_id }),
         Err(e) => engine_err(e),
@@ -353,13 +365,13 @@ impl PaymentDto {
     fn into_payment(self) -> Result<engine::Payment, *mut c_char> {
         Ok(engine::Payment {
             schema_version: self.schema_version,
-            allowance_id: hex_vec(&self.allowance_id)?,
-            allowance_nonce: hex_vec(&self.allowance_nonce)?,
-            allowance_hash: hex_vec(&self.allowance_hash)?,
-            sender_wallet_id: hex_vec(&self.sender_wallet_id)?,
-            sender_device_id: hex_vec(&self.sender_device_id)?,
-            sender_key_id: hex_vec(&self.sender_key_id)?,
-            recipient_wallet_id: hex_vec(&self.recipient_wallet_id)?,
+            allowance_id: hex_exact(&self.allowance_id, 16, "allowance_id")?,
+            allowance_nonce: hex_exact(&self.allowance_nonce, 32, "allowance_nonce")?,
+            allowance_hash: hex_exact(&self.allowance_hash, 32, "allowance_hash")?,
+            sender_wallet_id: hex_exact(&self.sender_wallet_id, 16, "sender_wallet_id")?,
+            sender_device_id: hex_exact(&self.sender_device_id, 16, "sender_device_id")?,
+            sender_key_id: hex_exact(&self.sender_key_id, 8, "sender_key_id")?,
+            recipient_wallet_id: hex_exact(&self.recipient_wallet_id, 16, "recipient_wallet_id")?,
             amount_minor: self.amount_minor,
             currency: self.currency,
             counter: self.counter,
@@ -403,12 +415,12 @@ impl AllowanceDto {
         };
         Ok(engine::Allowance {
             schema_version: self.schema_version,
-            issuer_key_id: hex_vec(&self.issuer_key_id)?,
-            allowance_id: hex_vec(&self.allowance_id)?,
-            nonce: hex_vec(&self.nonce)?,
-            wallet_id: hex_vec(&self.wallet_id)?,
-            device_id: hex_vec(&self.device_id)?,
-            key_id: hex_vec(&self.key_id)?,
+            issuer_key_id: hex_exact(&self.issuer_key_id, 8, "issuer_key_id")?,
+            allowance_id: hex_exact(&self.allowance_id, 16, "allowance_id")?,
+            nonce: hex_exact(&self.nonce, 32, "nonce")?,
+            wallet_id: hex_exact(&self.wallet_id, 16, "wallet_id")?,
+            device_id: hex_exact(&self.device_id, 16, "device_id")?,
+            key_id: hex_exact(&self.key_id, 8, "key_id")?,
             max_amount_minor: self.max_amount_minor,
             currency: self.currency,
             not_before: self.not_before,
@@ -768,6 +780,7 @@ pub extern "C" fn ofpay_decode_wallet_id_qr(qr_hex: *const c_char) -> *mut c_cha
 struct VerifyWalletIdInput {
     qr_hex: String,
     public_key_hex: String,
+    server_now: i64,
 }
 
 #[derive(Serialize)]
@@ -780,9 +793,10 @@ struct VerifyWalletIdOut {
 }
 
 /// Verifies an `OFPAYW1` wallet card against the recipient device's Ed25519 key,
-/// including the `key_id` binding. Returns the decoded card fields on success so
-/// a sender can trust the wallet/device/key it just scanned. A sender fetches the
-/// 32-byte device key from `GET /devices/keys/{key_id}` while online.
+/// including the `key_id` binding and `expires_at > server_now`. Returns the
+/// decoded card fields on success so a sender can trust the wallet/device/key it
+/// just scanned. A sender fetches the 32-byte device key from
+/// `GET /devices/keys/{key_id}` while online.
 #[no_mangle]
 pub extern "C" fn ofpay_verify_wallet_id_qr(input_json: *const c_char) -> *mut c_char {
     let s = match read_cstr(input_json) {
@@ -805,7 +819,7 @@ pub extern "C" fn ofpay_verify_wallet_id_qr(input_json: *const c_char) -> *mut c
         Ok(p) => p,
         Err(e) => return engine_err(e),
     };
-    match engine::verify_wallet_id_qr(&payload, &public_key) {
+    match engine::verify_wallet_id_qr(&payload, &public_key, input.server_now) {
         Ok(()) => ok(VerifyWalletIdOut {
             valid: true,
             wallet_id_hex: hex::encode(&payload.wallet.wallet_id),

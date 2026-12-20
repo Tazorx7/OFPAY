@@ -77,10 +77,9 @@ Every string-returning function uses one of exactly two shapes:
   `SCHEMA_VERSION` (`1`).
 - Money is integer **pesewas** (`u64`); `currency` is `"GHS"`.
 - Timestamps are **Unix seconds** (`i64`) inside signed payloads.
-- Expected raw lengths: ids/nonce **16 B**, `key_id` **8 B**, hashes/public keys **32 B**,
-  signatures **64 B**. The engine enforces the fixed lengths it depends on (public keys,
-  signatures) and returns `PAYLOAD_MALFORMED` otherwise; the 16-byte UUID lengths are a
-  contract convention checked by the backend and vectors.
+- Expected raw lengths: ids **16 B**, nonce **32 B**, `key_id` **8 B**, hashes/public keys
+  **32 B**, signatures **64 B**. The FFI `Payment`/`Allowance` DTOs and the engine enforce
+  these fixed lengths and return `PAYLOAD_MALFORMED` otherwise.
 - QR payloads are raw binary CBOR with an `OFPAY1` header; hex is only the transport
   across this ABI. Budget is 600 B target / 800 B hard cap at ECC M.
 
@@ -135,8 +134,9 @@ signed allowance and payment. A receiver uses them to select the issuer key from
 `GET /devices/keys/{key_id}` before calling `ofpay_verify_qr`.
 
 `tx_id` is recomputed as `hex(SHA-256(domain ‖ canonical_payment_bytes))`; it is not a
-signed field. Malformed CBOR, wrong header, wrong array length, non-canonical bytes or
-an unsupported `schema_version` return `PAYLOAD_MALFORMED` / `SCHEMA_UNSUPPORTED`.
+signed field. Malformed CBOR, wrong header, wrong array length, trailing bytes after
+the CBOR envelope, non-canonical bytes or an unsupported `schema_version` return
+`PAYLOAD_MALFORMED` / `SCHEMA_UNSUPPORTED`.
 
 ### 5.2 `ofpay_verify_qr(json)` — stable
 
@@ -164,18 +164,19 @@ Offline verification performed by the recipient before showing `LOCALLY_VERIFIED
 ```
 
 Checks, in order: issuer signature over the allowance; sender signature over the
-payment; both `key_id`s equal `key_id(device_public)`; payment↔allowance binding
-(ids, nonce, wallet/device); `allowance_hash`; amount/currency/cap; `chain_context`;
-expiry. Failures map to `SIGNATURE_INVALID`, `ALLOWANCE_MISMATCH`, `AMOUNT_INVALID`,
-`PAYLOAD_MALFORMED` (chain context) or `EXPIRED`. `server_now` is advisory — the backend
-remains the authority on expiry.
+payment; `allowance.issuer_key_id == key_id(issuer_public)`; both sender `key_id`s equal
+`key_id(device_public)`; payment↔allowance binding (ids, nonce, wallet/device);
+`allowance_hash`; amount/currency/cap; `chain_context`; validity window
+(`not_before <= server_now < expires_at`, no grace). Failures map to `SIGNATURE_INVALID`,
+`ALLOWANCE_MISMATCH`, `AMOUNT_INVALID`, `PAYLOAD_MALFORMED` (chain context) or `EXPIRED`.
+`server_now` is advisory — the backend remains the authority on expiry.
 
 ### 5.3 `ofpay_tx_id_from_payment_cbor_hex(hex)` — stable
 
 Takes the **plain struct CBOR** of a `Payment` (short keys such as `v`/`ai`/`a`), not the
-domain-prefixed signed bytes. The engine re-encodes it canonically and hashes
-`domain ‖ canonical_bytes`. Prefer `ofpay_tx_id_from_payment_json` when you have
-field values rather than CBOR.
+domain-prefixed signed bytes, with no trailing bytes after the CBOR map. The engine
+re-encodes it canonically and hashes `domain ‖ canonical_bytes`. Prefer
+`ofpay_tx_id_from_payment_json` when you have field values rather than CBOR.
 
 ### 5.4 Creation/preflight functions
 
@@ -242,7 +243,7 @@ shown for reference only — Dart sends the long names.
 | --- | --- | --- | --- |
 | `schema_version` | u16 | `v` | defaults to `1` |
 | `allowance_id` | hex 16 B | `ai` | |
-| `allowance_nonce` | hex 16 B | `an` | |
+| `allowance_nonce` | hex 32 B | `an` | |
 | `allowance_hash` | hex 32 B | `ah` | from `ofpay_allowance_hash` |
 | `sender_wallet_id` | hex 16 B | `sw` | |
 | `sender_device_id` | hex 16 B | `sd` | |
@@ -262,7 +263,7 @@ shown for reference only — Dart sends the long names.
 | `schema_version` | u16 | `v` | defaults to `1` |
 | `issuer_key_id` | hex 8 B | `ik` | |
 | `allowance_id` | hex 16 B | `ai` | |
-| `nonce` | hex 16 B | `n` | |
+| `nonce` | hex 32 B | `n` | |
 | `wallet_id` | hex 16 B | `w` | |
 | `device_id` | hex 16 B | `di` | |
 | `key_id` | hex 8 B | `k` | |
@@ -333,14 +334,18 @@ from the payment `OFPAY1` header so a scanner cannot confuse the two.
 }
 ```
 
-It rejects a non-`OFPAYW1` header, non-canonical bytes and an unsupported
-`schema_version` with `PAYLOAD_MALFORMED` / `SCHEMA_UNSUPPORTED`.
+It rejects a non-`OFPAYW1` header, trailing bytes after the CBOR envelope, non-canonical
+bytes and an unsupported `schema_version` with `PAYLOAD_MALFORMED` / `SCHEMA_UNSUPPORTED`.
 
-**`ofpay_verify_wallet_id_qr(json)`** verifies the card signature offline:
+**`ofpay_verify_wallet_id_qr(json)`** verifies the card signature and expiry offline:
 
 ```json
 // input
-{ "qr_hex": "4f465041595731…", "public_key_hex": "<hex 32 B>" }
+{
+  "qr_hex": "4f465041595731…",
+  "public_key_hex": "<hex 32 B>",
+  "server_now": 1700000000             // Unix seconds; rejects expires_at <= server_now
+}
 // data on success
 {
   "valid": true,
@@ -354,7 +359,8 @@ It rejects a non-`OFPAYW1` header, non-canonical bytes and an unsupported
 `public_key_hex` is the recipient device key fetched from
 `GET /devices/keys/{key_id}` while online, then cached. A wrong key returns
 `SIGNATURE_INVALID`; the `key_id` carried in the card is checked against the key, so a
-card cannot be replayed under another device's identity.
+card cannot be replayed under another device's identity. A card at or past `expires_at`
+(`expires_at <= server_now`) returns `EXPIRED`.
 
 ## 6. Error codes
 
@@ -369,7 +375,7 @@ hex-length and pointer failures. Codes seen at this boundary:
 | `TX_ID_MISMATCH` | Recomputed `tx_id` ≠ submitted |
 | `AMOUNT_INVALID` | Zero amount, wrong currency, or exceeds allowance cap |
 | `ALLOWANCE_MISMATCH` | Field binding / `key_id` / `allowance_hash` mismatch |
-| `EXPIRED` | Payment or allowance expired (strict, no grace) |
+| `EXPIRED` | Payment or allowance outside its validity window (before `not_before` or at/past `expires_at`; strict, no grace) |
 | `RECIPIENT_UNKNOWN` | Reserved; recipient resolution is a server concern |
 | `DUPLICATE_TX`, `DUPLICATE_TX_DIFFERENT_PAYLOAD` | Stateful; server/DB layer |
 | `COUNTER_REPLAY`, `ALLOWANCE_EXHAUSTED` | Stateful; `validate_payment`/server layer |
