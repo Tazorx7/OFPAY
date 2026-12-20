@@ -372,7 +372,11 @@ class WalletState extends ChangeNotifier {
         _error = 'Unknown recipient device key';
         return null;
       }
-      final now = serverClock.effectiveServerNow ?? DateTime.now();
+      final now = serverClock.effectiveServerNow;
+      if (now == null) {
+        _error = 'Server time unavailable; connect to the network once';
+        return null;
+      }
       final verified = engine.verifyWalletIdQr(
         qrHex: raw,
         publicKeyHex: publicKeyHex,
