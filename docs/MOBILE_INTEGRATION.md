@@ -753,7 +753,7 @@ Minimum tables (SQLite, not Postgres):
 | `allowances` | signed allowance JSON, hash, expiry, consumed (best effort) |
 | `outgoing` | `tx_id`, QR bytes, payment JSON, state, created_at, attempts |
 | `incoming` | `tx_id`, QR bytes, amount, sender wallet, state, seen_at |
-| `meta` | `server_time`, `chain_context`, token expiry (token in secure storage) |
+| `meta` | `server_time`, `chain_context`, `issuer_keys`, `wallet_balance_minor` (token in secure storage) |
 
 Use WAL; wrap mutations in transactions; never store the private key or session
 token in SQLite.
@@ -762,6 +762,15 @@ token in SQLite.
 
 - `POST /auth/register` / `/auth/login`; store the opaque token in
   `flutter_secure_storage` (Keychain/Keystore-backed), never in SQLite/logs.
+  Legacy plaintext `SharedPreferences` auth keys are migrated and removed.
+- On startup restore the token, `user_id` and `wallet_id` from secure storage,
+  then hydrate the device, local allowance, cached issuer keys/`chain_context`
+  and last balance from secure storage/SQLite before showing the signed-in UI.
+  Refresh from the network when reachable without blocking offline startup.
+- Logout clears the token and device seed from secure storage, deletes local
+  SQLite rows (`device`, `allowances`, `outgoing`, `incoming`, `meta`) and
+  clears in-memory caches. Android backup is disabled (`allowBackup="false"`
+  plus data-extraction rules) so wallet state cannot be restored elsewhere.
 - Every response: parse `{data, meta}` or `{error, meta}`; branch on
   `error.code`; keep `meta.server_time` as the trusted clock.
 - On 401: clear the token and return to login. On `PAYLOAD_MALFORMED` /

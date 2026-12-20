@@ -308,6 +308,17 @@ class OfpayDatabase {
         conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
+  /// Deletes all locally persisted wallet data (logout / device reset).
+  Future<void> clearUserData() async {
+    await _db.transaction((txn) async {
+      await txn.delete('allowances');
+      await txn.delete('outgoing');
+      await txn.delete('incoming');
+      await txn.delete('device');
+      await txn.delete('meta');
+    });
+  }
+
   Future<void> close() async {
     await _db.close();
   }

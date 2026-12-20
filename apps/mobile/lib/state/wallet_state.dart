@@ -114,6 +114,10 @@ class WalletState extends ChangeNotifier {
   }
 
   // --- Server config (issuer keys + chain context) ------------------------
+  static const String _metaChainContext = 'chain_context';
+  static const String _metaIssuerKeys = 'issuer_keys';
+  static const String _metaWalletBalance = 'wallet_balance_minor';
+
   List<IssuerKey> _issuerKeys = const [];
   String _chainContext = '';
 
@@ -166,7 +170,50 @@ class WalletState extends ChangeNotifier {
   Future<bool> restoreSession() async {
     if (!_useApi) return false;
     await serverClock.load();
-    return authService!.restoreSession();
+    final auth = authService!;
+    final restored = await auth.restoreSession();
+    if (!restored) return false;
+
+    _userId = auth.storage.userId;
+    _walletId = auth.storage.walletId;
+    _isSignedIn = true;
+    await _restoreLocalState();
+
+    // Hydrate from the backend before the UI treats startup as complete, but
+    // never block a returning user on a slow or missing network: the local
+    // snapshot above is already usable offline.
+    try {
+      await refresh().timeout(const Duration(seconds: 3));
+    } catch (_) {
+      // Offline or slow network: keep the restored local snapshot.
+    }
+    notifyListeners();
+    return true;
+  }
+
+  /// Loads the persisted local snapshot (device, config, allowance, balance)
+  /// so a restored session works before (or without) the first network call.
+  Future<void> _restoreLocalState() async {
+    final signer = deviceSigner;
+    if (signer != null && await signer.isEnrolled) {
+      _deviceId = await signer.deviceId;
+      final keyId = await signer.enrolledKeyId;
+      final publicKeyHex = await signer.readPublicKeyHex();
+      if (keyId != null && keyId.isNotEmpty && publicKeyHex != null) {
+        _deviceKeyHex[keyId] = publicKeyHex;
+      }
+    } else if (_deviceId.isEmpty) {
+      final row = await database?.getDevice();
+      final storedId = row?['device_id'] as String?;
+      if (storedId != null && storedId.isNotEmpty) _deviceId = storedId;
+    }
+    await _restoreLocalConfig();
+    await _restoreLocalAllowance();
+    final balanceRaw = await database?.getMeta(_metaWalletBalance);
+    if (balanceRaw != null) {
+      final minor = int.tryParse(balanceRaw);
+      if (minor != null && minor >= 0) _walletBalance = Pesewas(minor);
+    }
   }
 
   Future<void> register({
@@ -253,12 +300,15 @@ class WalletState extends ChangeNotifier {
     if (_useApi) {
       await authService!.logout();
     }
+    await deviceSigner?.delete();
+    await database?.clearUserData();
     _userId = null;
     _walletId = null;
     _userName = 'Kwame Mensah';
     _userEmail = 'kwame@example.com';
     _deviceId = '';
     _isSignedIn = false;
+    _error = null;
     _walletBalance = Pesewas.zero;
     _allowance = OfflineAllowance(
       id: '',
@@ -268,6 +318,13 @@ class WalletState extends ChangeNotifier {
       deviceId: '',
     );
     _transactions.clear();
+    _seenTransactionIds.clear();
+    _issuerKeys = const [];
+    _chainContext = '';
+    _issuerKeyHex.clear();
+    _deviceKeyHex.clear();
+    _walletCard = null;
+    _walletCardError = null;
     notifyListeners();
   }
 
@@ -499,13 +556,25 @@ class WalletState extends ChangeNotifier {
     if (!_useApi) return;
     try {
       final wallet = await walletService!.getWallet();
+      if (_walletId == null || _walletId!.isEmpty) {
+        _walletId = wallet.walletId;
+      }
       _walletBalance = Pesewas(wallet.availableMinor);
+      await _persistMeta(_metaWalletBalance, '${wallet.availableMinor}');
       await _loadConfig();
       await _ensureDeviceReady();
       await _loadAllowances();
       await _loadTransactions();
     } catch (e) {
       _error = e.toString();
+    }
+  }
+
+  Future<void> _persistMeta(String key, String value) async {
+    try {
+      await database?.setMeta(key, value);
+    } catch (_) {
+      // Local cache write failures must not break online operations.
     }
   }
 
@@ -517,11 +586,49 @@ class WalletState extends ChangeNotifier {
       final config = await walletService!.getConfigKeys();
       _issuerKeys = config.keys;
       _chainContext = config.chainContext;
+      _issuerKeyHex.clear();
       for (final key in config.keys) {
         _issuerKeyHex[key.keyId] = base64ToHex(key.publicKeyB64);
       }
+      // Persist for offline verification after a relaunch.
+      await _persistMeta(_metaChainContext, _chainContext);
+      await _persistMeta(
+        _metaIssuerKeys,
+        jsonEncode(config.keys
+            .map((k) => {
+                  'key_id': k.keyId,
+                  'public_key_b64': k.publicKeyB64,
+                  'algorithm': k.algorithm,
+                })
+            .toList()),
+      );
     } catch (_) {
       // Leave the cache empty; verification reports a clear error instead.
+    }
+  }
+
+  /// Loads the persisted chain context and issuer keys for offline verification
+  /// after a relaunch.
+  Future<void> _restoreLocalConfig() async {
+    final db = database;
+    if (db == null) return;
+    final storedContext = await db.getMeta(_metaChainContext);
+    if (storedContext != null && storedContext.isNotEmpty) {
+      _chainContext = storedContext;
+    }
+    final rawKeys = await db.getMeta(_metaIssuerKeys);
+    if (rawKeys == null || rawKeys.isEmpty) return;
+    try {
+      final decoded = jsonDecode(rawKeys) as List<dynamic>;
+      final keys = decoded
+          .map((k) => IssuerKey.fromJson(k as Map<String, dynamic>))
+          .toList();
+      _issuerKeys = keys;
+      for (final key in keys) {
+        _issuerKeyHex[key.keyId] = base64ToHex(key.publicKeyB64);
+      }
+    } catch (_) {
+      // Corrupt cache: fetched again on the next successful config call.
     }
   }
 
@@ -712,6 +819,7 @@ class WalletState extends ChangeNotifier {
       );
       _walletBalance = Pesewas(_walletBalance.amount - response.maxAmountMinor);
       await database?.upsertAllowance(_allowance);
+      await _persistMeta(_metaWalletBalance, '${_walletBalance.amount}');
       notifyListeners();
     } on ApiException catch (e) {
       _error = e.message;
