@@ -782,3 +782,269 @@ async fn conflicting_claims_on_the_same_counter_but_different_allowances_review(
     );
     assert_eq!(second_consumed, 2_000, "the awarded claim is charged");
 }
+
+struct SharedFirstFixture {
+    first_tx: String,
+    other_txs: [String; 2],
+    allowance_id: Uuid,
+    review_ids: [Uuid; 2],
+}
+
+async fn consumed_minor(pool: &PgPool, allowance_id: Uuid) -> i64 {
+    sqlx_core::query::query("SELECT consumed_minor FROM offline_allowances WHERE allowance_id = $1")
+        .bind(allowance_id)
+        .fetch_one(pool)
+        .await
+        .expect("allowance")
+        .get("consumed_minor")
+}
+
+/// Opens two reviews that both point at the same accepted `first_tx_id`. A
+/// later accepted spend keeps the allowance's `consumed_minor` high enough that
+/// a second reversal of the first claim would be observable.
+async fn two_reviews_sharing_first_tx(app: &Router, pool: &PgPool) -> SharedFirstFixture {
+    let (sender_user, sender_wallet, sender_token) = register(app, &phone()).await;
+    let (_, recipient_wallet, _) = register(app, &phone()).await;
+    let (device_id, device_seed) = enrol_device(app, sender_user, &sender_token).await;
+    let allowance = issue_allowance(
+        app,
+        &sender_token,
+        device_id,
+        sender_wallet,
+        device_seed,
+        5_000,
+    )
+    .await;
+    let allowance_id = Uuid::from_slice(&allowance.allowance_id).expect("allowance uuid");
+
+    let first = payment_for(&allowance, recipient_wallet, 1_000, 1);
+    let (first_tx, first_qr) = signed_qr(&allowance, device_seed, &first);
+    let (status, body) = sync(app, &sender_token, vec![item(&first_tx, &first_qr)]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        item_status(&body, &first_tx)["status"],
+        "BLOCKCHAIN_SUBMISSION"
+    );
+
+    let later = payment_for(&allowance, recipient_wallet, 3_000, 2);
+    let (later_tx, later_qr) = signed_qr(&allowance, device_seed, &later);
+    let (status, body) = sync(app, &sender_token, vec![item(&later_tx, &later_qr)]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        item_status(&body, &later_tx)["status"],
+        "BLOCKCHAIN_SUBMISSION"
+    );
+
+    let mut review_ids = [Uuid::nil(); 2];
+    let mut other_txs = [String::new(), String::new()];
+    for (index, amount) in [2_000u64, 2_500u64].into_iter().enumerate() {
+        let conflict = payment_for(&allowance, recipient_wallet, amount, 1);
+        let (other_tx, other_qr) = signed_qr(&allowance, device_seed, &conflict);
+        let (status, body) = sync(app, &sender_token, vec![item(&other_tx, &other_qr)]).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let result = item_status(&body, &other_tx);
+        assert_eq!(result["status"], "REVIEW_REQUIRED", "{body}");
+        assert_eq!(result["code"], "COUNTER_REPLAY", "{body}");
+        review_ids[index] = result["review_id"]
+            .as_str()
+            .expect("review id")
+            .parse()
+            .expect("uuid");
+        other_txs[index] = other_tx;
+    }
+
+    assert_ne!(review_ids[0], review_ids[1]);
+    assert_ne!(other_txs[0], other_txs[1]);
+
+    let rows = sqlx_core::query::query(
+        "SELECT review_id, first_tx_id FROM reviews WHERE review_id IN ($1, $2)",
+    )
+    .bind(review_ids[0])
+    .bind(review_ids[1])
+    .fetch_all(pool)
+    .await
+    .expect("reviews");
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row.get::<String, _>("first_tx_id"), first_tx);
+    }
+
+    SharedFirstFixture {
+        first_tx,
+        other_txs,
+        allowance_id,
+        review_ids,
+    }
+}
+
+#[tokio::test]
+async fn reviews_sharing_a_first_claim_reverse_consumption_only_once() {
+    let pool = pool().await;
+    let app = app(AppState::new(pool.clone(), test_config()));
+    let fx = two_reviews_sharing_first_tx(&app, &pool).await;
+    let admins = admin_tokens(&app, &pool, 2).await;
+    assert_eq!(consumed_minor(&pool, fx.allowance_id).await, 4_000);
+
+    for admin in &admins {
+        let (status, body) = decide(&app, &admin.1, fx.review_ids[0], "REJECT_BOTH").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    assert_eq!(
+        consumed_minor(&pool, fx.allowance_id).await,
+        3_000,
+        "the first review returns only the first claim's 1,000"
+    );
+
+    let mut second_body = None;
+    for admin in &admins {
+        let (status, body) = decide(&app, &admin.1, fx.review_ids[1], "REJECT_BOTH").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        second_body = Some(body);
+    }
+    let second_body = second_body.expect("second review decision");
+    assert_eq!(second_body["data"]["state"], "resolved");
+    assert_eq!(second_body["data"]["decision"], "REJECT_BOTH");
+
+    let consumed = consumed_minor(&pool, fx.allowance_id).await;
+    assert_eq!(
+        consumed, 3_000,
+        "the second review must not reverse the shared first claim again"
+    );
+    assert!(consumed >= 0);
+
+    let first =
+        sqlx_core::query::query("SELECT state, failure_code FROM transactions WHERE tx_id = $1")
+            .bind(&fx.first_tx)
+            .fetch_one(&pool)
+            .await
+            .expect("first transaction");
+    assert_eq!(first.get::<String, _>("state"), "CONFLICT");
+    assert_eq!(
+        first.get::<Option<String>, _>("failure_code").as_deref(),
+        Some("REJECTED_BOTH")
+    );
+
+    let second_claim: String =
+        sqlx_core::query::query("SELECT state FROM review_claims WHERE review_id = $1")
+            .bind(fx.review_ids[1])
+            .fetch_one(&pool)
+            .await
+            .expect("second review claim")
+            .get("state");
+    assert_eq!(second_claim, "rejected");
+}
+
+#[tokio::test]
+async fn awarding_other_then_rejecting_both_across_a_shared_first_claim_reverses_once() {
+    let pool = pool().await;
+    let app = app(AppState::new(pool.clone(), test_config()));
+    let fx = two_reviews_sharing_first_tx(&app, &pool).await;
+    let admins = admin_tokens(&app, &pool, 2).await;
+
+    for admin in &admins {
+        let (status, body) = decide(&app, &admin.1, fx.review_ids[0], "AWARD_OTHER").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    assert_eq!(
+        consumed_minor(&pool, fx.allowance_id).await,
+        5_000,
+        "the first claim's 1,000 is returned and the awarded claim's 2,000 is charged"
+    );
+
+    let mut second_body = None;
+    for admin in &admins {
+        let (status, body) = decide(&app, &admin.1, fx.review_ids[1], "REJECT_BOTH").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        second_body = Some(body);
+    }
+    let second_body = second_body.expect("second review decision");
+    assert_eq!(second_body["data"]["state"], "resolved");
+    assert_eq!(second_body["data"]["decision"], "REJECT_BOTH");
+
+    let consumed = consumed_minor(&pool, fx.allowance_id).await;
+    assert_eq!(
+        consumed, 5_000,
+        "the second review must not reverse an already awarded first claim"
+    );
+    assert!(consumed >= 0);
+
+    let first = sqlx_core::query::query(
+        "SELECT t.state, t.failure_code, o.status AS outbox_status, \
+                o.decision AS outbox_decision \
+         FROM transactions t JOIN blockchain_outbox o ON o.tx_id = t.tx_id \
+         WHERE t.tx_id = $1",
+    )
+    .bind(&fx.first_tx)
+    .fetch_one(&pool)
+    .await
+    .expect("first transaction");
+    assert_eq!(first.get::<String, _>("state"), "CONFLICT");
+    assert_eq!(
+        first.get::<Option<String>, _>("failure_code").as_deref(),
+        Some("AWARDED_OTHER")
+    );
+    assert_eq!(first.get::<String, _>("outbox_status"), "failed");
+    assert_eq!(
+        first.get::<Option<String>, _>("outbox_decision").as_deref(),
+        Some("AWARD_OTHER")
+    );
+
+    let awarded_state: String =
+        sqlx_core::query::query("SELECT state FROM transactions WHERE tx_id = $1")
+            .bind(&fx.other_txs[0])
+            .fetch_one(&pool)
+            .await
+            .expect("awarded transaction")
+            .get("state");
+    assert_eq!(awarded_state, "BLOCKCHAIN_SUBMISSION");
+
+    let second_claim: String =
+        sqlx_core::query::query("SELECT state FROM review_claims WHERE review_id = $1")
+            .bind(fx.review_ids[1])
+            .fetch_one(&pool)
+            .await
+            .expect("second review claim")
+            .get("state");
+    assert_eq!(second_claim, "rejected");
+}
+
+#[tokio::test]
+async fn confirm_first_refuses_a_review_whose_first_claim_is_already_closed() {
+    let pool = pool().await;
+    let app = app(AppState::new(pool.clone(), test_config()));
+    let fx = two_reviews_sharing_first_tx(&app, &pool).await;
+    let admins = admin_tokens(&app, &pool, 2).await;
+
+    for admin in &admins {
+        let (status, body) = decide(&app, &admin.1, fx.review_ids[0], "AWARD_OTHER").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    let (status, body) = decide(&app, &admins[0].1, fx.review_ids[1], "CONFIRM_FIRST").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["state"], "open");
+
+    let (status, body) = decide(&app, &admins[1].1, fx.review_ids[1], "CONFIRM_FIRST").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "CONFLICT");
+
+    let review_state: String =
+        sqlx_core::query::query("SELECT state FROM reviews WHERE review_id = $1")
+            .bind(fx.review_ids[1])
+            .fetch_one(&pool)
+            .await
+            .expect("review")
+            .get("state");
+    assert_eq!(review_state, "open");
+
+    let claim_state: String =
+        sqlx_core::query::query("SELECT state FROM review_claims WHERE review_id = $1")
+            .bind(fx.review_ids[1])
+            .fetch_one(&pool)
+            .await
+            .expect("claim")
+            .get("state");
+    assert_eq!(claim_state, "frozen");
+
+    assert_eq!(consumed_minor(&pool, fx.allowance_id).await, 5_000);
+}

@@ -540,6 +540,13 @@ async fn execute_decision(
 
     match decision {
         Decision::ConfirmFirst => {
+            if first_state == "CONFLICT" || first_state == "REJECTED" {
+                return Err(ApiError::new(
+                    ErrorCode::Conflict,
+                    "the first claim is already closed",
+                )
+                .with_details(json!({ "tx_id": first_tx_id, "state": first_state })));
+            }
             sqlx_core::query::query(
                 "UPDATE review_claims SET state = 'rejected' WHERE review_id = $1",
             )
@@ -549,26 +556,20 @@ async fn execute_decision(
             .map_err(|error| ApiError::from_db(error, "reject the other claim"))?;
         }
         Decision::AwardOther => {
-            reverse_consumption(conn, first_allowance, first_amount, first_tx_id).await?;
-
-            // Move the first claim out of the live states before inserting the
-            // awarded claim; the partial unique indexes only cover live claims.
-            sqlx_core::query::query(
-                "UPDATE transactions SET state = 'CONFLICT', failure_code = 'AWARDED_OTHER' \
-                 WHERE tx_id = $1",
-            )
-            .bind(first_tx_id)
-            .execute(&mut *conn)
-            .await
-            .map_err(|error| ApiError::from_db(error, "close the first claim"))?;
-            sqlx_core::query::query(
-                "UPDATE blockchain_outbox SET status = 'failed', decision = 'AWARD_OTHER', \
-                 updated_at = now() WHERE tx_id = $1",
-            )
-            .bind(first_tx_id)
-            .execute(&mut *conn)
-            .await
-            .map_err(|error| ApiError::from_db(error, "cancel the first outbox row"))?;
+            // Only the review that moves the first claim out of a live state
+            // returns its consumption; a second review sharing `first_tx_id`
+            // must not credit the allowance again.
+            if close_first_claim(conn, first_tx_id, "AWARDED_OTHER").await? {
+                reverse_consumption(conn, first_allowance, first_amount, first_tx_id).await?;
+                sqlx_core::query::query(
+                    "UPDATE blockchain_outbox SET status = 'failed', decision = 'AWARD_OTHER', \
+                     updated_at = now() WHERE tx_id = $1",
+                )
+                .bind(first_tx_id)
+                .execute(&mut *conn)
+                .await
+                .map_err(|error| ApiError::from_db(error, "cancel the first outbox row"))?;
+            }
 
             let other_allowance: Uuid = other
                 .try_get("allowance_id")
@@ -677,24 +678,17 @@ async fn execute_decision(
             .await?;
         }
         Decision::RejectBoth => {
-            reverse_consumption(conn, first_allowance, first_amount, first_tx_id).await?;
-
-            sqlx_core::query::query(
-                "UPDATE transactions SET state = 'CONFLICT', failure_code = 'REJECTED_BOTH' \
-                 WHERE tx_id = $1",
-            )
-            .bind(first_tx_id)
-            .execute(&mut *conn)
-            .await
-            .map_err(|error| ApiError::from_db(error, "close the first claim"))?;
-            sqlx_core::query::query(
-                "UPDATE blockchain_outbox SET status = 'failed', decision = 'REJECT_BOTH', \
-                 updated_at = now() WHERE tx_id = $1",
-            )
-            .bind(first_tx_id)
-            .execute(&mut *conn)
-            .await
-            .map_err(|error| ApiError::from_db(error, "cancel the first outbox row"))?;
+            if close_first_claim(conn, first_tx_id, "REJECTED_BOTH").await? {
+                reverse_consumption(conn, first_allowance, first_amount, first_tx_id).await?;
+                sqlx_core::query::query(
+                    "UPDATE blockchain_outbox SET status = 'failed', decision = 'REJECT_BOTH', \
+                     updated_at = now() WHERE tx_id = $1",
+                )
+                .bind(first_tx_id)
+                .execute(&mut *conn)
+                .await
+                .map_err(|error| ApiError::from_db(error, "cancel the first outbox row"))?;
+            }
 
             sqlx_core::query::query(
                 "UPDATE review_claims SET state = 'rejected' WHERE review_id = $1",
@@ -743,6 +737,27 @@ async fn execute_decision(
     .map_err(|error| ApiError::from_db(error, "resolve the review"))?;
 
     Ok(())
+}
+
+/// Moves the first claim out of the live states before a decision inserts the
+/// awarded claim (the partial unique indexes only cover live claims). Returns
+/// `false` when another review already closed the same `first_tx_id`, which
+/// must not reverse its consumption again.
+async fn close_first_claim(
+    conn: &mut sqlx_postgres::PgConnection,
+    first_tx_id: &str,
+    failure_code: &'static str,
+) -> Result<bool, ApiError> {
+    let updated = sqlx_core::query::query(
+        "UPDATE transactions SET state = 'CONFLICT', failure_code = $2 \
+         WHERE tx_id = $1 AND state NOT IN ('CONFLICT', 'REJECTED')",
+    )
+    .bind(first_tx_id)
+    .bind(failure_code)
+    .execute(&mut *conn)
+    .await
+    .map_err(|error| ApiError::from_db(error, "close the first claim"))?;
+    Ok(updated.rows_affected() == 1)
 }
 
 /// Returns the claim's amount to the allowance's unused cap. The reserve itself
