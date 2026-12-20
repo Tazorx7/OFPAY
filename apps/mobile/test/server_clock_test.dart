@@ -6,16 +6,12 @@ import 'package:ofpay_mobile/state/wallet_state.dart';
 
 void main() {
   group('ServerClock (A4)', () {
-    test('advances monotonically even if the device clock is rolled back', () {
-      var wall = DateTime.utc(2026, 12, 10, 12);
+    test('advances monotonically', () {
       var monotonic = 1000;
-      final clock = ServerClock(
-        wallClock: () => wall,
-        monotonicMs: () => monotonic,
-      );
+      final clock = ServerClock(monotonicMs: () => monotonic);
+      final syncedAt = DateTime.utc(2026, 12, 10, 12);
 
-      clock.record(wall);
-      wall = wall.subtract(const Duration(days: 30));
+      clock.record(syncedAt);
       monotonic = 2000;
 
       expect(
@@ -28,43 +24,35 @@ void main() {
       expect(ServerClock().effectiveServerNow, isNull);
     });
 
-    test('rejects a rolled-back wall clock after a relaunch', () {
+    test('discards a persisted anchor from a previous process', () {
       final syncedAt = DateTime.utc(2026, 12, 10, 12);
-      final syncWallMs = syncedAt.millisecondsSinceEpoch;
-      final clock = ServerClock(
-        wallClock: () => syncedAt.subtract(const Duration(days: 30)),
-        monotonicMs: () => 250,
-      );
+      final clock = ServerClock(monotonicMs: () => 250);
 
-      // The monotonic reading came from a previous process, so it is ignored.
+      // The monotonic reading came from a previous process, so the wall clock
+      // must not be used to advance the anchor.
       clock.restore(
         serverTime: syncedAt,
         monotonicMs: 5000,
-        wallMs: syncWallMs,
         sessionId: 'previous-process',
       );
 
       expect(clock.effectiveServerNow, isNull);
     });
 
-    test('trusts forward wall-clock movement after a relaunch', () {
+    test('requires a fresh server time after a relaunch', () {
       final syncedAt = DateTime.utc(2026, 12, 10, 12);
-      final clock = ServerClock(
-        wallClock: () => syncedAt.add(const Duration(hours: 2)),
-        monotonicMs: () => 250,
-      );
+      final clock = ServerClock(monotonicMs: () => 250);
 
       clock.restore(
         serverTime: syncedAt,
         monotonicMs: 5000,
-        wallMs: syncedAt.millisecondsSinceEpoch,
         sessionId: 'previous-process',
       );
+      expect(clock.effectiveServerNow, isNull);
 
-      expect(
-        clock.effectiveServerNow,
-        syncedAt.add(const Duration(hours: 2)),
-      );
+      // A fresh API response re-anchors the clock in this process.
+      clock.record(DateTime.utc(2026, 12, 10, 14));
+      expect(clock.effectiveServerNow, DateTime.utc(2026, 12, 10, 14));
     });
   });
 
@@ -72,11 +60,7 @@ void main() {
     test('an expired payment is rejected when the device clock is rolled back',
         () async {
       final serverNow = DateTime.utc(2026, 12, 10, 12);
-      var wall = serverNow;
-      final clock = ServerClock(
-        wallClock: () => wall,
-        monotonicMs: () => 1000,
-      );
+      final clock = ServerClock(monotonicMs: () => 1000);
       final walletState = WalletState(serverClock: clock);
       walletState.recordServerTime(serverNow);
 
@@ -94,9 +78,7 @@ void main() {
         signature: 'ed25519_sig_valid',
       );
 
-      // The attacker winds the device clock back so the old payment looks new.
-      wall = serverNow.subtract(const Duration(days: 30));
-
+      // The device wall clock cannot influence the server-time check.
       expect(
         clock.effectiveServerNow!
             .isBefore(payload.timestamp.add(const Duration(days: 7))),
