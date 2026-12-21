@@ -14,6 +14,13 @@ class OfpayDatabase {
 
   final Database _db;
 
+  /// States whose locally reserved spend must be released once.
+  static const Set<String> _terminalFailureStates = {
+    'REJECTED',
+    'CONFLICT',
+    'EXPIRED',
+  };
+
   factory OfpayDatabase() {
     if (_instance == null) {
       throw StateError(
@@ -28,7 +35,7 @@ class OfpayDatabase {
     final path = join(dbPath, 'ofpay.db');
     final db = await openDatabase(
       path,
-      version: 2,
+      version: 3,
       onCreate: _onCreate,
       onUpgrade: _onUpgrade,
     );
@@ -68,7 +75,12 @@ class OfpayDatabase {
         payment_json TEXT NOT NULL,
         state TEXT NOT NULL,
         created_at INTEGER NOT NULL,
-        attempts INTEGER NOT NULL DEFAULT 0
+        attempts INTEGER NOT NULL DEFAULT 0,
+        batch_id TEXT NOT NULL DEFAULT '',
+        amount_minor INTEGER NOT NULL DEFAULT 0,
+        allowance_id TEXT NOT NULL DEFAULT '',
+        next_attempt_at INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT NOT NULL DEFAULT ''
       )
     ''');
     await db.execute('''
@@ -97,6 +109,20 @@ class OfpayDatabase {
       // Persist which device holds each allowance so it survives restarts.
       await db.execute(
           "ALTER TABLE allowances ADD COLUMN device_id TEXT NOT NULL DEFAULT ''");
+    }
+    if (oldVersion < 3) {
+      // Durable outgoing outbox: stable batch id + idempotency key, amount and
+      // allowance for honest state/refunds, and retry scheduling metadata.
+      await db.execute(
+          "ALTER TABLE outgoing ADD COLUMN batch_id TEXT NOT NULL DEFAULT ''");
+      await db.execute(
+          'ALTER TABLE outgoing ADD COLUMN amount_minor INTEGER NOT NULL DEFAULT 0');
+      await db.execute(
+          "ALTER TABLE outgoing ADD COLUMN allowance_id TEXT NOT NULL DEFAULT ''");
+      await db.execute(
+          'ALTER TABLE outgoing ADD COLUMN next_attempt_at INTEGER NOT NULL DEFAULT 0');
+      await db.execute(
+          "ALTER TABLE outgoing ADD COLUMN last_error TEXT NOT NULL DEFAULT ''");
     }
   }
 
@@ -202,12 +228,25 @@ class OfpayDatabase {
   // ------------------------------------------------------------------
   // Outgoing payments
   // ------------------------------------------------------------------
-  Future<List<Map<String, dynamic>>> getOutgoingPending() async {
+  Future<List<Map<String, dynamic>>> getOutgoingPending({int? nowMs}) async {
+    final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
     return await _db.query(
       'outgoing',
-      where: 'state = ?',
-      whereArgs: ['PENDING_SYNC'],
+      where: 'state = ? AND (next_attempt_at = 0 OR next_attempt_at <= ?)',
+      whereArgs: ['PENDING_SYNC', now],
+      orderBy: 'created_at ASC',
     );
+  }
+
+  Future<Map<String, dynamic>?> getOutgoing(String txId) async {
+    final rows = await _db.query(
+      'outgoing',
+      where: 'tx_id = ?',
+      whereArgs: [txId],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    return rows.first;
   }
 
   Future<List<Map<String, dynamic>>> getOutgoingByState(String state) async {
@@ -218,6 +257,9 @@ class OfpayDatabase {
     required String txId,
     required String qrB64,
     required String paymentJson,
+    String batchId = '',
+    int amountMinor = 0,
+    String allowanceId = '',
   }) async {
     await _db.insert(
         'outgoing',
@@ -228,16 +270,82 @@ class OfpayDatabase {
           'state': 'PENDING_SYNC',
           'created_at': DateTime.now().millisecondsSinceEpoch,
           'attempts': 0,
+          'batch_id': batchId,
+          'amount_minor': amountMinor,
+          'allowance_id': allowanceId,
+          'next_attempt_at': 0,
+          'last_error': '',
         },
         conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
-  Future<void> updateOutgoingState(String txId, String state) async {
+  Future<void> updateOutgoingBatchId(String txId, String batchId) async {
     await _db.update(
       'outgoing',
-      {'state': state},
+      {'batch_id': batchId},
       where: 'tx_id = ?',
       whereArgs: [txId],
+    );
+  }
+
+  /// Moves an outgoing payment to [state] and returns the previous state, or
+  /// null when the row was missing or already in [state].
+  ///
+  /// With [refundSpend], a transition into a terminal failure state from a
+  /// non-terminal state also releases the locally reserved allowance spend in
+  /// the same transaction, so retries cannot refund twice.
+  Future<String?> transitionOutgoingState(
+    String txId,
+    String state, {
+    bool refundSpend = false,
+  }) async {
+    return _db.transaction((txn) async {
+      final rows = await txn.query(
+        'outgoing',
+        columns: ['state', 'amount_minor', 'allowance_id'],
+        where: 'tx_id = ?',
+        whereArgs: [txId],
+        limit: 1,
+      );
+      if (rows.isEmpty) return null;
+      final previous = (rows.first['state'] as String?) ?? '';
+      if (previous == state) return null;
+      await txn.update(
+        'outgoing',
+        {
+          'state': state,
+          'next_attempt_at': 0,
+          'last_error': '',
+        },
+        where: 'tx_id = ?',
+        whereArgs: [txId],
+      );
+      if (refundSpend && !_terminalFailureStates.contains(previous)) {
+        final amount = (rows.first['amount_minor'] as int?) ?? 0;
+        final allowanceId = (rows.first['allowance_id'] as String?) ?? '';
+        if (amount > 0 && allowanceId.isNotEmpty) {
+          await txn.rawUpdate(
+            'UPDATE allowances SET consumed_minor = '
+            'CASE WHEN consumed_minor >= ? THEN consumed_minor - ? ELSE 0 END '
+            'WHERE allowance_id = ?',
+            [amount, amount, allowanceId],
+          );
+        }
+      }
+      return previous;
+    });
+  }
+
+  /// Records a transient sync failure and schedules the next retry.
+  Future<void> markOutgoingAttempt(
+    String txId, {
+    required String error,
+    required int nextAttemptAtMs,
+  }) async {
+    await _db.rawUpdate(
+      'UPDATE outgoing SET attempts = attempts + 1, last_error = ?, '
+      'next_attempt_at = ? WHERE tx_id = ?',
+      [error, nextAttemptAtMs, txId],
     );
   }
 
@@ -250,6 +358,42 @@ class OfpayDatabase {
       where: 'state = ?',
       whereArgs: ['LOCALLY_VERIFIED'],
     );
+  }
+
+  /// Incoming rows still awaiting settlement or review resolution.
+  Future<List<Map<String, dynamic>>> getIncomingInFlight() async {
+    return await _db.query(
+      'incoming',
+      where: 'state IN (?, ?)',
+      whereArgs: ['LOCALLY_VERIFIED', 'REVIEW_REQUIRED'],
+    );
+  }
+
+  /// Moves an incoming payment to [state] and returns the previous state, or
+  /// null when the row was missing or already in [state].
+  Future<String?> transitionIncomingState(
+    String txId,
+    String state,
+  ) async {
+    return _db.transaction((txn) async {
+      final rows = await txn.query(
+        'incoming',
+        columns: ['state'],
+        where: 'tx_id = ?',
+        whereArgs: [txId],
+        limit: 1,
+      );
+      if (rows.isEmpty) return null;
+      final previous = (rows.first['state'] as String?) ?? '';
+      if (previous == state) return null;
+      await txn.update(
+        'incoming',
+        {'state': state},
+        where: 'tx_id = ?',
+        whereArgs: [txId],
+      );
+      return previous;
+    });
   }
 
   Future<bool> hasIncoming(String txId) async {
@@ -306,6 +450,10 @@ class OfpayDatabase {
           'value': value,
         },
         conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  Future<void> deleteMeta(String key) async {
+    await _db.delete('meta', where: 'key = ?', whereArgs: [key]);
   }
 
   /// Deletes all locally persisted wallet data (logout / device reset).

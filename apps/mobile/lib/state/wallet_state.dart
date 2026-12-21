@@ -2,6 +2,7 @@
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:uuid/uuid.dart';
 
 import '../core/api_client.dart';
 import '../core/currency.dart';
@@ -10,6 +11,7 @@ import '../engine/pay_engine.dart';
 import '../models/allowance.dart';
 import '../models/api_models.dart';
 import '../models/qr_payload.dart';
+import '../models/sync_outcome.dart';
 import '../models/transaction.dart';
 import '../services/auth_service.dart';
 import '../services/database.dart';
@@ -117,6 +119,9 @@ class WalletState extends ChangeNotifier {
   static const String _metaChainContext = 'chain_context';
   static const String _metaIssuerKeys = 'issuer_keys';
   static const String _metaWalletBalance = 'wallet_balance_minor';
+  static const String _metaPendingAllowanceKey = 'pending_allowance_key';
+  static const String _metaPendingAllowanceFingerprint =
+      'pending_allowance_fingerprint';
 
   List<IssuerKey> _issuerKeys = const [];
   String _chainContext = '';
@@ -801,9 +806,11 @@ class WalletState extends ChangeNotifier {
     _setLoading(true);
     _error = null;
     try {
+      final idempotencyKey = await _allowanceIdempotencyKey(amountMinor);
       final response = await walletService!.requestAllowance(
         deviceId: _deviceId,
         amountMinor: amountMinor,
+        idempotencyKey: idempotencyKey,
       );
       _allowance = OfflineAllowance(
         id: response.allowanceId,
@@ -820,6 +827,7 @@ class WalletState extends ChangeNotifier {
       _walletBalance = Pesewas(_walletBalance.amount - response.maxAmountMinor);
       await database?.upsertAllowance(_allowance);
       await _persistMeta(_metaWalletBalance, '${_walletBalance.amount}');
+      await _clearAllowanceIdempotencyKey();
       notifyListeners();
     } on ApiException catch (e) {
       _error = e.message;
@@ -948,11 +956,15 @@ class WalletState extends ChangeNotifier {
       qrHex: qrHex,
     );
 
-    // Persist the outgoing payment (the API wants base64 of the QR bytes).
+    // Persist the outgoing payment before it can be shown or synced. The
+    // stable batch id doubles as the Idempotency-Key for every retry.
     await database?.insertOutgoing(
       txId: txId,
       qrB64: _qrB64(payload),
       paymentJson: jsonEncode(paymentJson),
+      batchId: const Uuid().v4(),
+      amountMinor: amount.amount,
+      allowanceId: _allowance.id,
     );
 
     return payload;
@@ -1142,6 +1154,31 @@ class WalletState extends ChangeNotifier {
       );
       if (spendError != null) throw StateError(spendError);
     }
+    // Guarantee a durable outbox row even when the caller did not come from
+    // `createPaymentPayload` (e.g. tests or legacy payloads).
+    final db = database;
+    if (db != null) {
+      final existing = await db.getOutgoing(payload.transactionId);
+      if (existing == null) {
+        await db.insertOutgoing(
+          txId: payload.transactionId,
+          qrB64: _qrB64(payload),
+          paymentJson: jsonEncode({
+            'tx_id': payload.transactionId,
+            'allowance_id': payload.allowanceId.isNotEmpty
+                ? payload.allowanceId
+                : _allowance.id,
+            'amount_minor': payload.amount.amount,
+            'counter': payload.counter,
+          }),
+          batchId: const Uuid().v4(),
+          amountMinor: payload.amount.amount,
+          allowanceId: payload.allowanceId.isNotEmpty
+              ? payload.allowanceId
+              : _allowance.id,
+        );
+      }
+    }
     _allowance = _allowance.copyWith(
       spentAmount: _allowance.spentAmount + payload.amount,
     );
@@ -1173,22 +1210,91 @@ class WalletState extends ChangeNotifier {
     );
     notifyListeners();
 
-    // Sync to backend
+    // Sync to backend. Only the per-item results say whether the payment was
+    // accepted, needs review, or was rejected; HTTP 200 alone means nothing.
     if (_useApi) {
       try {
-        await walletService!.syncTransactions(
+        final txId = payload.transactionId;
+        final row = await database?.getOutgoing(txId);
+        var batchId = (row?['batch_id'] as String?) ?? '';
+        if (batchId.isEmpty) {
+          batchId = const Uuid().v4();
+          await database?.updateOutgoingBatchId(txId, batchId);
+        }
+        final response = await walletService!.syncTransactions(
           items: [
-            {'tx_id': payload.transactionId, 'qr_b64': _qrB64(payload)},
+            {'tx_id': txId, 'qr_b64': _qrB64(payload)},
           ],
+          batchId: batchId,
         );
-        await database?.updateOutgoingState(
-          payload.transactionId,
-          'BLOCKCHAIN_SUBMISSION',
-        );
+        final outcome = interpretSyncResponse(response, txId);
+        if (outcome.transient) {
+          final nowMs = DateTime.now().millisecondsSinceEpoch;
+          await database?.markOutgoingAttempt(
+            txId,
+            error: outcome.error ?? 'TRANSIENT',
+            nextAttemptAtMs: nowMs + retryDelayMs(0),
+          );
+          _error = 'Payment saved locally. Sync will retry when online.';
+          notifyListeners();
+        } else {
+          await applyOutgoingOutcome(txId, outcome.state);
+        }
       } catch (e) {
         _error = 'Payment saved locally. Sync will retry when online.';
       }
     }
+  }
+
+  /// Applies a definitive server sync/chain outcome to a persisted outgoing
+  /// payment.
+  ///
+  /// Honors the exact server state instead of assuming success. Terminal
+  /// failures refund the locally reserved allowance spend once, guarded by the
+  /// atomic row transition so retries cannot double-refund.
+  Future<bool> applyOutgoingOutcome(String txId, String state) async {
+    final normalized = normalizeServerTransactionState(state) ?? state;
+    final db = database;
+    var changed = false;
+    if (db != null) {
+      try {
+        final previous = await db.transitionOutgoingState(
+          txId,
+          normalized,
+          refundSpend: isTerminalFailureState(normalized),
+        );
+        if (previous != null) {
+          changed = true;
+          if (isTerminalFailureState(normalized) &&
+              !isTerminalFailureState(previous)) {
+            await _reloadCurrentAllowanceSpend();
+          }
+        }
+      } catch (_) {
+        // Local persistence failed; still show the honest server state.
+      }
+    }
+    _updateTransactionState(txId, prdStateFromStatus(normalized));
+    notifyListeners();
+    return changed;
+  }
+
+  /// Applies a server chain outcome to a locally accepted incoming payment.
+  Future<bool> applyIncomingOutcome(String txId, String state) async {
+    final normalized = normalizeServerTransactionState(state) ?? state;
+    final db = database;
+    var changed = false;
+    if (db != null) {
+      try {
+        final previous = await db.transitionIncomingState(txId, normalized);
+        changed = previous != null;
+      } catch (_) {
+        // Local persistence failed; still show the honest server state.
+      }
+    }
+    _updateTransactionState(txId, prdStateFromStatus(normalized));
+    notifyListeners();
+    return changed;
   }
 
   /// Accept an incoming payment: verify, store locally as `LOCALLY_VERIFIED`.
@@ -1285,25 +1391,53 @@ class WalletState extends ChangeNotifier {
       amount: Pesewas(s.amountMinor),
       isOutgoing: isOutgoing,
       timestamp: s.serverReceivedAt ?? DateTime.now(),
-      prdState: _prdStateFromStatus(s.status),
+      prdState: prdStateFromStatus(s.status),
     );
   }
 
-  PrdTransactionState _prdStateFromStatus(String status) {
-    switch (status) {
-      case 'RECONCILED':
-        return PrdTransactionState.reconciled;
-      case 'REJECTED':
-        return PrdTransactionState.rejected;
-      case 'CONFLICT':
-        return PrdTransactionState.conflict;
-      case 'EXPIRED':
-        return PrdTransactionState.expired;
-      case 'REVIEW_REQUIRED':
-        return PrdTransactionState.reviewRequired;
-      default:
-        return PrdTransactionState.pendingSync;
+  void _updateTransactionState(String txId, PrdTransactionState state) {
+    final index = _transactions.indexWhere((t) => t.id == txId);
+    if (index == -1) return;
+    final current = _transactions[index];
+    if (current.prdState == state) return;
+    _transactions[index] = current.copyWith(prdState: state);
+  }
+
+  Future<void> _reloadCurrentAllowanceSpend() async {
+    final db = database;
+    if (db == null) return;
+    final rows = await db.getAllowances();
+    for (final row in rows) {
+      if (row.id == _allowance.id) {
+        _allowance = _allowance.copyWith(spentAmount: row.spentAmount);
+        return;
+      }
     }
+  }
+
+  Future<String> _allowanceIdempotencyKey(int amountMinor) async {
+    final db = database;
+    final fingerprint = '$_deviceId:$amountMinor';
+    if (db != null) {
+      final storedKey = await db.getMeta(_metaPendingAllowanceKey);
+      const fingerprintKey = _metaPendingAllowanceFingerprint;
+      final storedFingerprint = await db.getMeta(fingerprintKey);
+      if (storedKey != null &&
+          storedKey.isNotEmpty &&
+          storedFingerprint == fingerprint) {
+        return storedKey;
+      }
+      final key = const Uuid().v4();
+      await _persistMeta(_metaPendingAllowanceKey, key);
+      await _persistMeta(_metaPendingAllowanceFingerprint, fingerprint);
+      return key;
+    }
+    return const Uuid().v4();
+  }
+
+  Future<void> _clearAllowanceIdempotencyKey() async {
+    await database?.deleteMeta(_metaPendingAllowanceKey);
+    await database?.deleteMeta(_metaPendingAllowanceFingerprint);
   }
 
   // -----------------------------------------------------------------------
