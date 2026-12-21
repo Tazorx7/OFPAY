@@ -14,6 +14,7 @@ use chrono::{Duration, Utc};
 use serde_json::Value;
 use sqlx_core::row::Row;
 use sqlx_postgres::{PgConnection, PgPool};
+use tokio::sync::watch;
 use uuid::{Uuid, Version};
 
 use crate::envelope::with_status;
@@ -187,14 +188,26 @@ pub async fn cleanup_expired(pool: &PgPool) -> Result<u64, sqlx_core::Error> {
 
 /// Background sweep started by the service binary. The first pass runs at
 /// startup, then once per [`CLEANUP_INTERVAL_SECS`].
-pub async fn run_cleanup(pool: PgPool) {
+pub async fn run_cleanup(pool: PgPool, mut shutdown: watch::Receiver<bool>) {
     let mut ticker = tokio::time::interval(StdDuration::from_secs(CLEANUP_INTERVAL_SECS));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        ticker.tick().await;
-        match cleanup_expired(&pool).await {
-            Ok(0) => {}
-            Ok(rows) => tracing::info!(rows, "deleted expired idempotency records"),
-            Err(error) => tracing::warn!(%error, "idempotency cleanup failed"),
+        if *shutdown.borrow() {
+            break;
+        }
+        tokio::select! {
+            _ = ticker.tick() => {
+                match cleanup_expired(&pool).await {
+                    Ok(0) => {}
+                    Ok(rows) => tracing::info!(rows, "deleted expired idempotency records"),
+                    Err(error) => tracing::warn!(%error, "idempotency cleanup failed"),
+                }
+            }
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
         }
     }
 }

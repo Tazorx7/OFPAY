@@ -689,6 +689,103 @@ async fn release_skips_review_and_not_yet_due_allowances() {
 }
 
 #[tokio::test]
+async fn release_quarantines_a_bad_row_and_still_releases_later_rows() {
+    let _guard = release_guard().await;
+    let pool = pool().await;
+    let app = test_app(pool.clone(), test_config(500_000, 10_000));
+    let (bad_user, bad_token, bad_device, _) = user_with_device(&app).await;
+    let (good_user, good_token, good_device, _) = user_with_device(&app).await;
+
+    let (status, bad_body) = issue(&app, &bad_token, bad_device, 5_000, None).await;
+    assert_eq!(status, StatusCode::CREATED, "{bad_body}");
+    let bad_id = allowance_id_from(&bad_body).await;
+    let (status, good_body) = issue(&app, &good_token, good_device, 2_000, None).await;
+    assert_eq!(status, StatusCode::CREATED, "{good_body}");
+    let good_id = allowance_id_from(&good_body).await;
+
+    // Make the first row fail validation (`ReservedUnderflow`) and give it an
+    // earlier expiry so the scan sees it before the healthy row.
+    expire_allowance(
+        &pool,
+        bad_id,
+        0,
+        "active",
+        chrono::Utc::now().timestamp() - 800,
+    )
+    .await;
+    expire_allowance(
+        &pool,
+        good_id,
+        0,
+        "active",
+        chrono::Utc::now().timestamp() - 400,
+    )
+    .await;
+    sqlx_core::query::query("UPDATE wallets SET reserved_minor = 0 WHERE user_id = $1")
+        .bind(bad_user)
+        .execute(&pool)
+        .await
+        .expect("break reserved balance");
+
+    let released = run_release(&pool).await;
+    assert!(released >= 1, "the healthy row must still be released");
+
+    let bad = sqlx_core::query::query(
+        "SELECT status, release_failed_at, release_error FROM offline_allowances \
+         WHERE allowance_id = $1",
+    )
+    .bind(bad_id)
+    .fetch_one(&pool)
+    .await
+    .expect("bad allowance");
+    assert_eq!(bad.get::<String, _>("status"), "active");
+    assert!(bad
+        .try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("release_failed_at")
+        .unwrap()
+        .is_some());
+    assert!(bad
+        .get::<Option<String>, _>("release_error")
+        .as_deref()
+        .is_some_and(|message| message.contains("reserved balance is below")));
+
+    let event = sqlx_core::query::query(
+        "SELECT detail FROM reconciliation_events \
+         WHERE event_type = 'allowance_release_failed' \
+           AND detail->>'allowance_id' = $1 \
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(bad_id.to_string())
+    .fetch_one(&pool)
+    .await
+    .expect("quarantine event");
+    let detail: Value = event.get("detail");
+    assert_eq!(detail["max_amount_minor"], 5_000);
+
+    // The quarantined row is skipped on later scans and does not duplicate the
+    // audit event.
+    let _ = run_release(&pool).await;
+    let events: i64 = sqlx_core::query::query(
+        "SELECT count(*) AS n FROM reconciliation_events \
+         WHERE event_type = 'allowance_release_failed' \
+           AND detail->>'allowance_id' = $1",
+    )
+    .bind(bad_id.to_string())
+    .fetch_one(&pool)
+    .await
+    .expect("event count")
+    .get("n");
+    assert_eq!(events, 1);
+
+    // The healthy allowance was released despite the earlier bad row.
+    let (_, available, _, _) = wallet(&pool, good_user).await;
+    assert_eq!(available, 500_000);
+
+    // The broken wallet itself was not modified by the failed release.
+    let (_, bad_available, bad_reserved, _) = wallet(&pool, bad_user).await;
+    assert_eq!((bad_available, bad_reserved), (495_000, 0));
+}
+
+#[tokio::test]
 async fn fully_consumed_allowance_is_closed_without_returning_money() {
     let _guard = release_guard().await;
     let pool = pool().await;

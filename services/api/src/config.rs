@@ -113,6 +113,9 @@ pub struct VaultSignerConfig {
     pub secret_id: Option<Zeroizing<String>>,
     pub path: String,
     pub field: String,
+    /// Explicit opt-in for plaintext HTTP to a non-loopback Vault host. HTTPS
+    /// and loopback HTTP need no opt-in.
+    pub allow_insecure_http: bool,
 }
 
 impl std::fmt::Debug for VaultSignerConfig {
@@ -125,6 +128,7 @@ impl std::fmt::Debug for VaultSignerConfig {
             .field("secret_id", &self.secret_id.as_ref().map(|_| "redacted"))
             .field("path", &self.path)
             .field("field", &self.field)
+            .field("allow_insecure_http", &self.allow_insecure_http)
             .finish()
     }
 }
@@ -471,9 +475,12 @@ fn parse_chain_config(
             "BESU_RPC_URL and OFPAY_NOTARY_ADDRESS must be set together".to_owned(),
         ));
     };
-    if !(rpc_url.starts_with("http://") || rpc_url.starts_with("https://")) {
+    let rpc_uri = parse_endpoint(&rpc_url, "BESU_RPC_URL").map_err(ConfigError::InvalidChain)?;
+    if rpc_uri.scheme_str() == Some("http") && !crate::transport::is_loopback(&rpc_uri) {
         return Err(ConfigError::InvalidChain(
-            "BESU_RPC_URL must be an http(s) URL".to_owned(),
+            "BESU_RPC_URL must use https:// or loopback http://; remote plaintext HTTP is \
+             refused"
+                .to_owned(),
         ));
     }
     let notary =
@@ -515,13 +522,14 @@ fn parse_chain_config(
 }
 
 /// Settings that only make sense together with `OFPAY_VAULT_ADDR`.
-const VAULT_DEPENDENT_SETTINGS: [&str; 6] = [
+const VAULT_DEPENDENT_SETTINGS: [&str; 7] = [
     "OFPAY_VAULT_TOKEN",
     "OFPAY_VAULT_TOKEN_FILE",
     "OFPAY_VAULT_ROLE_ID",
     "OFPAY_VAULT_SECRET_ID",
     "OFPAY_VAULT_SIGNER_PATH",
     "OFPAY_VAULT_SIGNER_FIELD",
+    "OFPAY_VAULT_ALLOW_INSECURE_HTTP",
 ];
 
 /// Parses the Vault signer settings. `None` means "no Vault configured"; a
@@ -540,12 +548,18 @@ where
         }
         return Ok(None);
     };
-    // The API has no TLS client for Vault; a TLS terminator or Vault Agent in
-    // front of it must expose plain HTTP on loopback or the pod network.
-    if !addr.starts_with("http://") {
+    let allow_insecure_http = parse_flag(
+        lookup("OFPAY_VAULT_ALLOW_INSECURE_HTTP"),
+        "OFPAY_VAULT_ALLOW_INSECURE_HTTP",
+    )?;
+    let uri = parse_endpoint(&addr, "OFPAY_VAULT_ADDR").map_err(ConfigError::InvalidChain)?;
+    if uri.scheme_str() == Some("http")
+        && !crate::transport::is_loopback(&uri)
+        && !allow_insecure_http
+    {
         return Err(ConfigError::InvalidChain(
-            "OFPAY_VAULT_ADDR must be an http:// URL; reach Vault through a Vault Agent or \
-             a proxy that terminates TLS"
+            "OFPAY_VAULT_ADDR must use https:// or loopback http://; set \
+             OFPAY_VAULT_ALLOW_INSECURE_HTTP=true to opt in to plaintext HTTP to a remote Vault"
                 .to_owned(),
         ));
     }
@@ -584,6 +598,7 @@ where
             .unwrap_or_else(|| DEFAULT_VAULT_SIGNER_PATH.to_owned()),
         field: non_empty(lookup("OFPAY_VAULT_SIGNER_FIELD"))
             .unwrap_or_else(|| DEFAULT_VAULT_SIGNER_FIELD.to_owned()),
+        allow_insecure_http,
     }))
 }
 
@@ -606,6 +621,35 @@ fn non_empty(value: Option<String>) -> Option<String> {
     value
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
+}
+
+/// Parses an omitted/blank/true/false flag, rejecting anything ambiguous.
+fn parse_flag(raw: Option<String>, name: &'static str) -> Result<bool, ConfigError> {
+    match non_empty(raw)
+        .map(|value| value.to_ascii_lowercase())
+        .as_deref()
+    {
+        None => Ok(false),
+        Some("1" | "true" | "yes" | "on") => Ok(true),
+        Some("0" | "false" | "no" | "off") => Ok(false),
+        Some(_) => Err(ConfigError::InvalidChain(format!(
+            "{name} must be true or false"
+        ))),
+    }
+}
+
+/// Parses an absolute http(s) URL with a host.
+fn parse_endpoint(raw: &str, label: &str) -> Result<hyper::Uri, String> {
+    let uri: hyper::Uri = raw
+        .parse()
+        .map_err(|_| format!("{label} is not a valid URL"))?;
+    if uri.authority().is_none() || uri.host().is_none() {
+        return Err(format!("{label} must be an absolute URL with a host"));
+    }
+    if !matches!(uri.scheme_str(), Some("http" | "https")) {
+        return Err(format!("{label} must be an http:// or https:// URL"));
+    }
+    Ok(uri)
 }
 
 fn parse_fixed_hex<const N: usize>(raw: &str, label: &str) -> Result<[u8; N], String> {
@@ -884,7 +928,10 @@ mod tests {
     }
 
     fn with_chain(pairs: &[(&str, &str)]) -> Result<Config, ConfigError> {
-        let mut all = chain_settings();
+        let mut all: Vec<(&str, &str)> = chain_settings()
+            .into_iter()
+            .filter(|(key, _)| !pairs.iter().any(|(override_key, _)| override_key == key))
+            .collect();
         all.extend_from_slice(pairs);
         Config::from_lookup(lookup(&all))
     }
@@ -922,6 +969,7 @@ mod tests {
         assert_eq!(vault.addr, "http://127.0.0.1:8200");
         assert_eq!(vault.path, DEFAULT_VAULT_SIGNER_PATH);
         assert_eq!(vault.field, DEFAULT_VAULT_SIGNER_FIELD);
+        assert!(!vault.allow_insecure_http);
         assert_eq!(vault.token.as_ref().expect("token").as_str(), "s.token");
         assert!(!format!("{config:?}").contains("s.token"));
     }
@@ -1011,12 +1059,109 @@ mod tests {
         .expect_err("role without secret");
         assert!(half_approle.to_string().contains("OFPAY_VAULT_SECRET_ID"));
 
-        let https = with_chain(&[
+        let bad_flag = with_chain(&[
+            ("OFPAY_VAULT_ADDR", "http://127.0.0.1:8200"),
+            ("OFPAY_VAULT_TOKEN", "s.token"),
+            ("OFPAY_VAULT_ALLOW_INSECURE_HTTP", "sometimes"),
+        ])
+        .expect_err("ambiguous flag");
+        assert!(bad_flag.to_string().contains("true or false"), "{bad_flag}");
+    }
+
+    #[test]
+    fn vault_uses_https_or_loopback_http_unless_explicitly_opted_in() {
+        let https = chain(&[
             ("OFPAY_VAULT_ADDR", "https://vault.example:8200"),
             ("OFPAY_VAULT_TOKEN", "s.token"),
+        ]);
+        let SignerKeySource::Vault(vault) = &https.signer else {
+            panic!("expected Vault");
+        };
+        assert_eq!(vault.addr, "https://vault.example:8200");
+        assert!(!vault.allow_insecure_http);
+
+        let remote_http = with_chain(&[
+            ("OFPAY_VAULT_ADDR", "http://vault.example:8200"),
+            ("OFPAY_VAULT_TOKEN", "s.token"),
         ])
-        .expect_err("https needs an agent");
-        assert!(https.to_string().contains("Vault Agent"), "{https}");
+        .expect_err("remote plaintext vault");
+        assert!(
+            remote_http
+                .to_string()
+                .contains("OFPAY_VAULT_ALLOW_INSECURE_HTTP"),
+            "{remote_http}"
+        );
+
+        let opted_in = chain(&[
+            ("OFPAY_VAULT_ADDR", "http://vault.internal:8200"),
+            ("OFPAY_VAULT_TOKEN", "s.token"),
+            ("OFPAY_VAULT_ALLOW_INSECURE_HTTP", "true"),
+        ]);
+        let SignerKeySource::Vault(vault) = &opted_in.signer else {
+            panic!("expected Vault");
+        };
+        assert!(vault.allow_insecure_http);
+
+        for loopback in ["http://localhost:8200", "http://[::1]:8200"] {
+            let config = chain(&[
+                ("OFPAY_VAULT_ADDR", loopback),
+                ("OFPAY_VAULT_TOKEN", "s.token"),
+            ]);
+            let SignerKeySource::Vault(vault) = &config.signer else {
+                panic!("expected Vault");
+            };
+            assert!(!vault.allow_insecure_http, "{loopback} needs no opt-in");
+        }
+
+        let bad_url = with_chain(&[
+            ("OFPAY_VAULT_ADDR", "vault.example:8200"),
+            ("OFPAY_VAULT_TOKEN", "s.token"),
+        ])
+        .expect_err("relative URL");
+        assert!(
+            bad_url.to_string().contains("OFPAY_VAULT_ADDR"),
+            "{bad_url}"
+        );
+    }
+
+    #[test]
+    fn chain_rpc_requires_tls_off_loopback() {
+        let key = "11".repeat(32);
+
+        let remote = with_chain(&[
+            ("BESU_RPC_URL", "http://rpc.example:8545"),
+            ("BACKEND_SIGNER_PRIVATE_KEY", key.as_str()),
+        ])
+        .expect_err("remote plaintext rpc");
+        assert!(remote.to_string().contains("https://"), "{remote}");
+
+        let https = chain(&[
+            ("BESU_RPC_URL", "https://rpc.example:8545"),
+            ("BACKEND_SIGNER_PRIVATE_KEY", key.as_str()),
+        ]);
+        assert_eq!(https.rpc_url, "https://rpc.example:8545");
+
+        for loopback in [
+            "http://127.0.0.1:8545",
+            "http://localhost:8545",
+            "http://[::1]:8545",
+        ] {
+            let config = chain(&[
+                ("BESU_RPC_URL", loopback),
+                ("BACKEND_SIGNER_PRIVATE_KEY", key.as_str()),
+            ]);
+            assert_eq!(config.rpc_url, loopback);
+        }
+
+        let bad_scheme = with_chain(&[
+            ("BESU_RPC_URL", "ws://127.0.0.1:8545"),
+            ("BACKEND_SIGNER_PRIVATE_KEY", key.as_str()),
+        ])
+        .expect_err("websocket scheme");
+        assert!(
+            bad_scheme.to_string().contains("BESU_RPC_URL"),
+            "{bad_scheme}"
+        );
     }
 
     #[test]

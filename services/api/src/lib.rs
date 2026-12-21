@@ -9,6 +9,7 @@ pub mod audit;
 pub mod auth;
 pub mod chain;
 pub mod checkpoint;
+pub mod cleanup;
 pub mod config;
 pub mod db;
 pub mod envelope;
@@ -18,6 +19,7 @@ pub mod rate_limit;
 pub mod release;
 pub mod routes;
 pub mod state;
+pub mod transport;
 pub mod vault;
 
 pub use config::Config;

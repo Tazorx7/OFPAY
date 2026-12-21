@@ -11,7 +11,8 @@ mod reviews;
 mod transactions;
 mod wallets;
 
-use axum::extract::rejection::JsonRejection;
+use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::Query;
 use axum::middleware;
 use axum::routing::{get, post};
 use axum::Json;
@@ -76,4 +77,17 @@ async fn method_not_allowed() -> ApiError {
 /// Turns an extractor rejection into the documented `PAYLOAD_MALFORMED` error.
 pub(crate) fn json_body<T>(body: Result<Json<T>, JsonRejection>) -> Result<Json<T>, ApiError> {
     body.map_err(ApiError::from)
+}
+
+/// Sanitises query-string rejections: parser detail is logged server-side and
+/// never echoed to the client.
+pub(crate) fn query_params<T>(
+    query: Result<Query<T>, QueryRejection>,
+) -> Result<Query<T>, ApiError> {
+    query.map_err(|rejection| {
+        let status = rejection.status();
+        let detail = rejection.body_text();
+        tracing::warn!(%status, detail = %detail, "rejected query string");
+        ApiError::new(ErrorCode::PayloadMalformed, "query parameters are invalid")
+    })
 }

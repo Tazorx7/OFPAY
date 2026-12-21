@@ -107,9 +107,10 @@ pub async fn register(
 
     // Configured admins are seeded as soon as their account exists, so a
     // bootstrap list may name a user who registers after the service starts.
-    crate::db::bootstrap_admins(&state.pool, &state.config.initial_admins)
-        .await
-        .map_err(|error| ApiError::from_db(error, "bootstrap admins"))?;
+    // The account and session are already committed; a bootstrap failure must
+    // not turn a successful registration into a 500 (it is retried on the next
+    // login or registration and on restart).
+    bootstrap_admins_best_effort(&state, "after registration").await;
 
     Ok(created(RegisterResponse {
         user_id,
@@ -173,9 +174,7 @@ pub async fn login(
         .await
         .map_err(|error| ApiError::from_db(error, "commit login"))?;
 
-    crate::db::bootstrap_admins(&state.pool, &state.config.initial_admins)
-        .await
-        .map_err(|error| ApiError::from_db(error, "bootstrap admins"))?;
+    bootstrap_admins_best_effort(&state, "after login").await;
 
     Ok(crate::envelope::ok(LoginResponse {
         token: session.token,
@@ -210,6 +209,20 @@ fn enforce_auth_rate_limit(
 /// phones. Its parameters match `Argon2::default()` / `hash_password`.
 fn dummy_password_hash() -> &'static str {
     "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHR2YWx1ZQ$OaqHPmuDv7w9mwzmRxj/F+ikdFtDbtyowwUh7CXaxKA"
+}
+
+async fn bootstrap_admins_best_effort(state: &AppState, context: &'static str) {
+    if state.config.initial_admins.is_empty() {
+        return;
+    }
+    if let Err(error) = crate::db::bootstrap_admins(&state.pool, &state.config.initial_admins).await
+    {
+        tracing::error!(
+            %error,
+            context,
+            "admin bootstrap failed after a committed auth operation; retrying on the next login/register"
+        );
+    }
 }
 
 fn validate_credentials(phone_e164: &str, password: &str) -> Result<(), ApiError> {
