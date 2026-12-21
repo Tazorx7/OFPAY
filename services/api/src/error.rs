@@ -160,8 +160,14 @@ impl IntoResponse for ApiError {
 
 impl From<JsonRejection> for ApiError {
     fn from(rejection: JsonRejection) -> Self {
-        Self::new(ErrorCode::PayloadMalformed, rejection.body_text())
-            .with_details(serde_json::json!({ "reason": rejection.body_text() }))
+        let status = rejection.status();
+        let detail = rejection.body_text();
+        tracing::warn!(%status, detail = %detail, "rejected JSON request body");
+        if status == StatusCode::PAYLOAD_TOO_LARGE {
+            Self::new(ErrorCode::PayloadTooLarge, "request body is too large")
+        } else {
+            Self::new(ErrorCode::PayloadMalformed, "request body is malformed")
+        }
     }
 }
 

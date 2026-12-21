@@ -30,7 +30,7 @@ use crate::envelope::ok;
 use crate::error::{ApiError, ErrorCode};
 use crate::state::AppState;
 
-use super::json_body;
+use super::{json_body, query_params};
 
 #[derive(Debug, Deserialize)]
 pub struct SyncRequest {
@@ -78,8 +78,10 @@ pub async fn sync(
     body: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(body) = json_body(body)?;
-    let request: SyncRequest = serde_json::from_value(body.clone())
-        .map_err(|error| ApiError::new(ErrorCode::PayloadMalformed, error.to_string()))?;
+    let request: SyncRequest = serde_json::from_value(body.clone()).map_err(|error| {
+        tracing::warn!(%error, "invalid sync request body");
+        ApiError::new(ErrorCode::PayloadMalformed, "request body is malformed")
+    })?;
     let batch_id = parse_batch_id(&request.batch_id)?;
 
     if request.items.len() > state.config.max_sync_batch {
@@ -979,15 +981,33 @@ pub struct VerifyResponse {
 /// Invalid payments return `200` with `data.valid = false` and an engine code.
 pub async fn verify(
     State(state): State<AppState>,
-    _user: AuthenticatedUser,
+    user: AuthenticatedUser,
     body: Result<Json<VerifyRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(request) = json_body(body)?;
-    Ok(ok(verify_preflight(&state, request).await?))
+    enforce_verify_rate_limit(&state, &user)?;
+    Ok(ok(verify_preflight(&state, &user, request).await?))
+}
+
+fn enforce_verify_rate_limit(state: &AppState, user: &AuthenticatedUser) -> Result<(), ApiError> {
+    match state
+        .verify_limiter
+        .check_and_record(&format!("verify:{}", user.user_id))
+    {
+        Ok(()) => Ok(()),
+        Err(retry_after) => Err(ApiError::new(
+            ErrorCode::RateLimited,
+            "too many verification preflight requests; try again later",
+        )
+        .with_details(serde_json::json!({
+            "retry_after_secs": retry_after.as_secs().max(1),
+        }))),
+    }
 }
 
 async fn verify_preflight(
     state: &AppState,
+    user: &AuthenticatedUser,
     request: VerifyRequest,
 ) -> Result<VerifyResponse, ApiError> {
     let submitted = request.tx_id.trim().to_owned();
@@ -1039,11 +1059,16 @@ async fn verify_preflight(
             .try_get("server_now")
             .map_err(|_| ApiError::internal("could not read the server clock"))?;
 
-    let device = sqlx_core::query::query("SELECT status, last_counter FROM devices WHERE id = $1")
-        .bind(sender_device_id)
-        .fetch_optional(&state.pool)
-        .await
-        .map_err(|error| ApiError::from_db(error, "select verify device"))?;
+    // Scope the preflight to the caller's own sender device and allowance so
+    // the endpoint cannot be used as a cross-account validity oracle.
+    let device = sqlx_core::query::query(
+        "SELECT status, last_counter FROM devices WHERE id = $1 AND user_id = $2",
+    )
+    .bind(sender_device_id)
+    .bind(user.user_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|error| ApiError::from_db(error, "select verify device"))?;
 
     let Some(device) = device else {
         return Ok(invalid(&submitted, "DEVICE_NOT_REGISTERED"));
@@ -1090,11 +1115,14 @@ async fn verify_preflight(
     }
 
     let allowance = sqlx_core::query::query(
-        "SELECT nonce, wallet_id, device_id, key_id, max_amount_minor, consumed_minor, \
-                currency, expires_at, status \
-         FROM offline_allowances WHERE allowance_id = $1",
+        "SELECT a.nonce, a.wallet_id, a.device_id, a.key_id, a.max_amount_minor, \
+                a.consumed_minor, a.currency, a.expires_at, a.status \
+         FROM offline_allowances a \
+         JOIN wallets w ON w.id = a.wallet_id \
+         WHERE a.allowance_id = $1 AND w.user_id = $2",
     )
     .bind(allowance_id)
+    .bind(user.user_id)
     .fetch_optional(&state.pool)
     .await
     .map_err(|error| ApiError::from_db(error, "select verify allowance"))?;
@@ -1260,8 +1288,7 @@ pub async fn history(
     user: AuthenticatedUser,
     query: Result<Query<HistoryQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
-    let Query(query) = query
-        .map_err(|rejection| ApiError::new(ErrorCode::PayloadMalformed, rejection.body_text()))?;
+    let Query(query) = query_params(query)?;
     let status = parse_status(query.status.as_deref())?;
     let limit = parse_limit(query.limit)?;
     let (cursor_time, cursor_tx) = match query.cursor.as_deref() {

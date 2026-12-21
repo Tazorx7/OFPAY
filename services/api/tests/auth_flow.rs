@@ -15,6 +15,7 @@ use ofpay_api::config::IssuerKey;
 use ofpay_api::rate_limit::AuthRateLimiter;
 use ofpay_api::{app, AppState, Config};
 use serde_json::{json, Value};
+use sqlx_core::row::Row;
 use sqlx_postgres::{PgPool, PgPoolOptions};
 use tower::ServiceExt as _;
 
@@ -408,6 +409,191 @@ async fn authentication_errors_are_distinguished() {
     let (status, _, body) = call(&app, "GET", "/wallets/me", Some(token.as_str()), None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     assert_eq!(body["error"]["code"], "AUTH_EXPIRED");
+}
+
+async fn raw_call(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    content_type: Option<&str>,
+    body: Body,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(token) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    if let Some(content_type) = content_type {
+        builder = builder.header(header::CONTENT_TYPE, content_type);
+    }
+    let response = app
+        .clone()
+        .oneshot(builder.body(body).expect("request"))
+        .await
+        .expect("router response");
+    let status = response.status();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    let json: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, json)
+}
+
+#[tokio::test]
+async fn json_and_query_rejections_are_sanitized() {
+    let app = test_app(pool().await);
+
+    let (status, body) = raw_call(
+        &app,
+        "POST",
+        "/auth/register",
+        None,
+        Some("application/json"),
+        Body::from("{"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "PAYLOAD_MALFORMED");
+    assert_eq!(body["error"]["message"], "request body is malformed");
+    assert!(body["error"]["details"].is_null(), "{body}");
+
+    let (status, body) = raw_call(
+        &app,
+        "POST",
+        "/auth/register",
+        None,
+        Some("application/json"),
+        Body::from(r#"{"phone_e164":"+233200000001"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["message"], "request body is malformed");
+    let rendered = body.to_string();
+    assert!(!rendered.contains("missing field"), "{rendered}");
+    assert!(!rendered.contains("line"), "{rendered}");
+
+    // Bodies above Axum's limit are 413 PAYLOAD_TOO_LARGE, not malformed JSON.
+    let huge = format!(
+        r#"{{"phone_e164":"+233200000001","password":"x","display_name":"{}"}}"#,
+        "a".repeat(2 * 1024 * 1024 + 1)
+    );
+    let (status, body) = raw_call(
+        &app,
+        "POST",
+        "/auth/register",
+        None,
+        Some("application/json"),
+        Body::from(huge),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+    assert_eq!(body["error"]["code"], "PAYLOAD_TOO_LARGE");
+    assert_eq!(body["error"]["message"], "request body is too large");
+
+    // Query rejections use the same sanitized envelope.
+    let registered = register(&app, &phone()).await;
+    let token = registered["data"]["token"].as_str().expect("token");
+    let (status, _, body) = call(
+        &app,
+        "GET",
+        "/transactions?limit=not-a-number",
+        Some(token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "PAYLOAD_MALFORMED");
+    assert_eq!(body["error"]["message"], "query parameters are invalid");
+    let rendered = body.to_string();
+    assert!(!rendered.contains("invalid digit"), "{rendered}");
+    assert!(!rendered.contains("query string"), "{rendered}");
+}
+
+#[tokio::test]
+async fn cleanup_removes_expired_sessions_and_challenges() {
+    let shared = pool().await;
+    let app = test_app(shared.clone());
+    let registered = register(&app, &phone()).await;
+    let user_id: uuid::Uuid = registered["data"]["user_id"]
+        .as_str()
+        .expect("user id")
+        .parse()
+        .expect("uuid");
+
+    let expired_session = uuid::Uuid::new_v4();
+    let fresh_session = uuid::Uuid::new_v4();
+    for (id, offset_secs) in [(expired_session, -60_i64), (fresh_session, 3_600)] {
+        let hash = payment_engine::sha256(format!("cleanup-session-{id}").as_bytes());
+        sqlx_core::query::query(
+            "INSERT INTO sessions (id, token_hash, user_id, expires_at) \
+             VALUES ($1, $2, $3, now() + make_interval(secs => $4))",
+        )
+        .bind(id)
+        .bind(hash.as_slice())
+        .bind(user_id)
+        .bind(offset_secs as f64)
+        .execute(&shared)
+        .await
+        .expect("insert session");
+    }
+    let expired_challenge = uuid::Uuid::new_v4();
+    let fresh_challenge = uuid::Uuid::new_v4();
+    for (id, offset_secs) in [(expired_challenge, -60_i64), (fresh_challenge, 3_600)] {
+        let nonce = payment_engine::sha256(format!("cleanup-challenge-{id}").as_bytes());
+        sqlx_core::query::query(
+            "INSERT INTO device_challenges (id, user_id, session_id, nonce, expires_at) \
+             VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5))",
+        )
+        .bind(id)
+        .bind(user_id)
+        .bind(fresh_session)
+        .bind(nonce.as_slice())
+        .bind(offset_secs as f64)
+        .execute(&shared)
+        .await
+        .expect("insert challenge");
+    }
+
+    assert_eq!(
+        ofpay_api::cleanup::cleanup_expired_auth(&shared, 0)
+            .await
+            .expect("no-op cleanup"),
+        (0, 0)
+    );
+    let (challenges, sessions) = ofpay_api::cleanup::cleanup_expired_auth(&shared, 1_000_000)
+        .await
+        .expect("cleanup");
+    assert!(challenges >= 1, "expired challenge should be removed");
+    assert!(sessions >= 1, "expired session should be removed");
+
+    let remaining_sessions: i64 =
+        sqlx_core::query::query("SELECT count(*) AS n FROM sessions WHERE id = $1 OR id = $2")
+            .bind(expired_session)
+            .bind(fresh_session)
+            .fetch_one(&shared)
+            .await
+            .expect("count sessions")
+            .get("n");
+    assert_eq!(
+        remaining_sessions, 1,
+        "only the fresh session should remain"
+    );
+    let remaining_challenges: i64 = sqlx_core::query::query(
+        "SELECT count(*) AS n FROM device_challenges WHERE id = $1 OR id = $2",
+    )
+    .bind(expired_challenge)
+    .bind(fresh_challenge)
+    .fetch_one(&shared)
+    .await
+    .expect("count challenges")
+    .get("n");
+    assert_eq!(
+        remaining_challenges, 1,
+        "only the fresh challenge should remain"
+    );
 }
 
 #[tokio::test]

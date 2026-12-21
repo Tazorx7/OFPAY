@@ -213,8 +213,9 @@ async fn bootstrap_admin_can_list_add_and_remove() {
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert_eq!(body["data"]["status"], "active");
+    assert_eq!(body["data"]["github_login"], "asarepok");
 
-    // idempotent add
+    // idempotent add returns the persisted admin row, including its login
     let (status, _, body) = call(
         &app,
         "POST",
@@ -224,6 +225,7 @@ async fn bootstrap_admin_can_list_add_and_remove() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["github_login"], "asarepok");
 
     // remove member
     let (status, _, body) = call(
@@ -236,6 +238,30 @@ async fn bootstrap_admin_can_list_add_and_remove() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"]["status"], "removed");
+    assert_eq!(body["data"]["github_login"], "asarepok");
+
+    // A later bootstrap run does not resurrect a removed admin or overwrite
+    // its recorded metadata: removal stays an explicit admin action.
+    ofpay_api::db::bootstrap_admins(
+        &pool,
+        &[InitialAdmin {
+            user_id: Some(member_id),
+            phone_e164: None,
+            github_login: Some("changed".to_owned()),
+        }],
+    )
+    .await
+    .expect("re-bootstrap admins");
+    let row = sqlx_core::query::query("SELECT status, github_login FROM admins WHERE user_id = $1")
+        .bind(member_id)
+        .fetch_one(&pool)
+        .await
+        .expect("member admin row");
+    assert_eq!(row.get::<String, _>("status"), "removed");
+    assert_eq!(
+        row.get::<Option<String>, _>("github_login").as_deref(),
+        Some("asarepok")
+    );
 }
 
 #[tokio::test]
