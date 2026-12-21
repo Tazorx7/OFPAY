@@ -924,7 +924,13 @@ the incoming item appears, then track its chain status. Only
 - Show `LOCALLY_VERIFIED` ≠ `RECONCILED`; settlement is on chain confirmation.
 - Pin issuer keys in the build and refresh from `/config/keys`; match by
   `key_id`.
-- Use TLS; never disable certificate validation for convenience.
+- Use TLS; never disable certificate validation for convenience. Release builds
+  require `--dart-define=OFPAY_API_BASE_URL=https://...` (`ApiConfig` rejects
+  cleartext non-loopback hosts and has no release default); Android release
+  declares `INTERNET` and blocks cleartext via `network_security_config.xml`.
+  Debug builds may reach the local emulator/loopback backend over HTTP only.
+- Sign release APKs with `apps/mobile/android/key.properties` (gitignored);
+  never fall back to the debug key.
 - Clear tokens/keys on logout and on `DEVICE_KEY_REVOKED`.
 
 **Don't**

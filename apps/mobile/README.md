@@ -77,3 +77,20 @@ OFPAY_ENGINE_LIB=$PWD/../../target/debug/libpayment_engine_ffi.so flutter test
 
 Without the library the app still starts and the UI works; signing, QR encoding and
 verification are unavailable, so payments fall back to the unsigned local path.
+
+## API base URL and Android release builds
+
+- Debug builds default to the local backend (`10.0.2.2:8080` on the Android
+  emulator, `127.0.0.1:8080` elsewhere) and only permit cleartext HTTP to those
+  loopback hosts.
+- Release builds require an HTTPS base URL at compile time:
+
+  ```bash
+  flutter build apk --release \
+    --dart-define=OFPAY_API_BASE_URL=https://api.ofpay.example
+  ```
+
+  Without it, startup shows a configuration error instead of falling back to a
+  local URL. Release APKs are signed with the gitignored
+  `android/key.properties`; builds without it fail closed (no debug-key
+  fallback). See `docs/MOBILE_INTEGRATION.md` §7.

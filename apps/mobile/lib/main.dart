@@ -55,6 +55,7 @@ class _OfpayAppState extends State<OfpayApp> with WidgetsBindingObserver {
 
   bool _initializing = true;
   bool _isSignedIn = false;
+  String? _startupError;
 
   @override
   void initState() {
@@ -64,7 +65,19 @@ class _OfpayAppState extends State<OfpayApp> with WidgetsBindingObserver {
   }
 
   Future<void> _initialize() async {
-    _apiClient = ApiClient(client: http.Client());
+    final ApiClient apiClient;
+    try {
+      apiClient = ApiClient(client: http.Client());
+    } on StateError catch (error) {
+      if (mounted) {
+        setState(() {
+          _startupError = error.message;
+          _initializing = false;
+        });
+      }
+      return;
+    }
+    _apiClient = apiClient;
     _authService = AuthService(client: _apiClient, storage: TokenStorage());
     _walletService = WalletService(client: _apiClient);
     _deviceService = DeviceService(client: _apiClient);
@@ -135,7 +148,9 @@ class _OfpayAppState extends State<OfpayApp> with WidgetsBindingObserver {
   void dispose() {
     _autoSyncService?.stop();
     WidgetsBinding.instance.removeObserver(this);
-    _walletState.dispose();
+    if (_startupError == null) {
+      _walletState.dispose();
+    }
     _database?.close();
     super.dispose();
   }
@@ -148,6 +163,25 @@ class _OfpayAppState extends State<OfpayApp> with WidgetsBindingObserver {
         debugShowCheckedModeBanner: false,
         theme: _buildTheme(),
         home: const Scaffold(body: Center(child: CircularProgressIndicator())),
+      );
+    }
+
+    if (_startupError != null) {
+      return MaterialApp(
+        title: 'OFPAY',
+        debugShowCheckedModeBanner: false,
+        theme: _buildTheme(),
+        home: Scaffold(
+          body: Center(
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Text(
+                'OFPAY is not configured: $_startupError',
+                textAlign: TextAlign.center,
+              ),
+            ),
+          ),
+        ),
       );
     }
 
