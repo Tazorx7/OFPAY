@@ -40,7 +40,7 @@ What is genuinely left is packaging, acceptance and evidence — not wiring:
 | --- | --- | --- |
 | Native build | CI cross-compiles 3 ABIs + debug APK (#58) | A local `tool/build_android.sh` (A1) and documented SDK/NDK setup (D0) |
 | Device run | One CI-built APK | Two-device airplane-mode acceptance (E3), on-device QR density + latency numbers (E12) |
-| Sync | Manual sync with `Idempotency-Key` | Connectivity-triggered retry/backoff and status polling (A8) |
+| Sync | Durable outgoing outbox with stable `Idempotency-Key`, backoff retry, per-item handling and chain polling | Two-device acceptance (E3) |
 | Tests | 25 Dart tests incl. RFC 8032 + engine vectors | FFI-backed test (E6), per-state widget tests (E7) |
 | Hardening | Server-clock anchor, no secret logging | Threat-model entries for clock trust, root/jailbreak, pinning (E13) |
 
@@ -750,13 +750,14 @@ Minimum tables (SQLite, not Postgres):
 | Table | Purpose |
 | --- | --- |
 | `device` | device id, key alias, key id, counter, enrolled_at |
-| `allowances` | signed allowance JSON, hash, expiry, consumed (best effort) |
-| `outgoing` | `tx_id`, QR bytes, payment JSON, state, created_at, attempts |
+| `allowances` | signed allowance JSON, hash, expiry, consumed (best effort), device_id |
+| `outgoing` | `tx_id`, QR bytes, payment JSON, state, created_at, attempts, `batch_id` (idempotency key), amount, allowance id, `next_attempt_at`, `last_error` |
 | `incoming` | `tx_id`, QR bytes, amount, sender wallet, state, seen_at |
-| `meta` | `server_time`, `chain_context`, `issuer_keys`, `wallet_balance_minor` (token in secure storage) |
+| `meta` | `server_time`, `chain_context`, `issuer_keys`, `wallet_balance_minor`, pending allowance idempotency key/fingerprint (token in secure storage) |
 
 Use WAL; wrap mutations in transactions; never store the private key or session
-token in SQLite.
+token in SQLite. The schema is at version 3; the v2→v3 migration adds the
+outgoing outbox retry/idempotency columns so existing installs keep pending rows.
 
 ### WP-8 — Auth, HTTP, clock
 
@@ -790,18 +791,38 @@ Sender only: batch outgoing items as
 
 Add `Idempotency-Key: <uuid-v4>`; reuse the same key and body on retry.
 
+Each outgoing payment is persisted before it is shown or synced with a
+generated `batch_id` stored on its row. That id is the body `batch_id` **and**
+the `Idempotency-Key` for the initial sync and every background retry, even
+after an app restart. `POST /allowances` also sends a persisted idempotency
+key so retrying a timed-out issuance cannot reserve twice; the key is cleared
+once issuance succeeds.
+
 Per-item results:
 
 | `status` | Meaning in UI |
 | --- | --- |
 | `BLOCKCHAIN_SUBMISSION` (`chain_status: held`) | Sent, waiting out the 5-minute contest window |
-| `REVIEW_REQUIRED` (+`review_id`) | Conflict; needs an admin; show the review id |
-| `REJECTED` (+`code`) | Terminal; show the code, keep the record |
-| `DUPLICATE_TX` (code) | Already known; show the stored status |
+| `REVIEW_REQUIRED` (+`review_id`) | Conflict; needs an admin; show the review id (spend stays reserved) |
+| `REJECTED` (+`code`) | Terminal; show the code, keep the record and refund local reserved spend once |
+| `CONFLICT` / `EXPIRED` | Terminal failure; same local handling and refund as `REJECTED` |
+| `DUPLICATE_TX` (code) | Already known; apply the returned stored status |
 
-Then poll `GET /blockchain/transaction/{tx_id}` (or `/transactions?status=`) with
-backoff until `confirmed` → `RECONCILED`. Do not mark settled on sync acceptance.
-Do not poll in a tight loop; batch and back off, and stop while offline.
+HTTP 200 alone is not acceptance. A missing item, an unknown status, a
+`REJECTED` item carrying a transient code (`INTERNAL`, `RATE_LIMITED`,
+`BLOCKCHAIN_UNAVAILABLE`), a network failure, or any non-200 response
+(`409 IDEMPOTENCY_CONFLICT` included) keeps the row in `PENDING_SYNC`, records
+`attempts`/`last_error` and schedules `next_attempt_at` with exponential
+backoff. One row failing never aborts the cycle or stops the retry timer.
+Terminal rejection transitions are atomic in SQLite and release the allowance
+spend reserved for that payment exactly once.
+
+Then poll `GET /blockchain/transaction/{tx_id}` with backoff until the server
+reports `state: RECONCILED` (the response's `state` is the transaction state;
+`chain_status` is only the outbox status). Poll `BLOCKCHAIN_SUBMISSION` and
+`REVIEW_REQUIRED` rows, and reconcile the recipient's `LOCALLY_VERIFIED` rows
+from the same endpoint, stopping while offline. Do not mark settled on sync
+acceptance. Do not poll in a tight loop; batch and back off while offline.
 
 **Recipient caveat (D6 resolved — sender-only sync):** the API accepts a sync
 batch only from the **sender's** authenticated device (`sync` checks
