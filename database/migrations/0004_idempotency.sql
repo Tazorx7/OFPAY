@@ -2,8 +2,8 @@
 --
 -- Scope is `(user_id, device_id, route, key)`. The stored body is the domain
 -- `data` object, so a replay can regenerate the envelope with a fresh
--- `meta.server_time`. Retention is 7 days; cleanup is left to the worker that
--- will also release expired allowance reserves.
+-- `meta.server_time`. Retention is 7 days; expired rows are deleted by the
+-- service's periodic cleanup worker.
 
 CREATE TABLE idempotency_keys (
     id           uuid PRIMARY KEY,

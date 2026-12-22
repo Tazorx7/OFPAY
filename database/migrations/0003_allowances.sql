@@ -3,8 +3,8 @@
 -- The backend reserves the full cap when it issues an allowance. Signed
 -- `not_before`/`expires_at` are Unix seconds because they live inside the
 -- engine's canonical payload; the row's `created_at` is a server timestamp.
--- Unused reserve is released at `expires_at + contest_window` by a worker that
--- is not implemented yet.
+-- Unused reserve is released at `expires_at + contest_window` by the
+-- reserve-release worker (`services/api/src/release.rs`).
 
 CREATE TABLE offline_allowances (
     allowance_id     uuid PRIMARY KEY,

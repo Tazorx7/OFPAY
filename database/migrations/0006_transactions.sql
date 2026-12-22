@@ -2,8 +2,8 @@
 --
 -- An admitted transaction is inserted in the same DB transaction as its
 -- allowance consumption, device counter advance and outbox row. A conflict is
--- reported per item by the API; persisting REVIEW_REQUIRED cases and the
--- 2-of-3 decision flow is a later slice.
+-- reported per item by the API; REVIEW_REQUIRED cases and the 2-of-3 decision
+-- flow are persisted by `0007_reviews.sql`.
 --
 -- `tx_id` is the engine's lower-case hex SHA-256 of the domain-prefixed payment
 -- bytes. `payload_hash` is the same hash of those bytes; both are checked by the

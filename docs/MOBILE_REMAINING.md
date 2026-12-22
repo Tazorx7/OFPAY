@@ -106,12 +106,12 @@ The scanner reads `Barcode.rawDecodedBytes` (falling back to `rawBytes`), never 
 | --- | --- | --- | ---: |
 | D0 | Android SDK + NDK pinned and documented (`flutter config --android-sdk`), cache strategy. CI now installs NDK `26.3.11579264` and uses the runner's SDK, but nothing documents a developer setup — this still gates A1 and E3 | `flutter doctor` green on a clean machine following the docs | 0.75 |
 | D9 ✔ | CI job: cross-compile the `.so` for `arm64-v8a`/`armeabi-v7a`/`x86_64` + `flutter build apk --debug`, cache cargo/NDK/Gradle, upload the APK (`.github/workflows/ci.yml` `android-build`, #58). It is already in `ci-gate`'s `needs` | A PR that breaks the native build cannot merge green | 1.0 (done) |
-| D11 | Demo environment under `infrastructure/`: API + Postgres + Vault + Besu, `.env.example`, bring-up/tear-down runbook | One command up, one command down; no secrets in git (Vault signer path) | 2.0 |
+| D11 | Demo environment (create `infrastructure/` with the demo stack when implemented): API + Postgres + Vault + Besu, `.env.example`, bring-up/tear-down runbook | One command up, one command down; no secrets in git (Vault signer path) | 2.0 |
 | D-keep | Keep `ci-gate` strict; OSV allowlist and weekly audit current | Unchanged protection settings; audit job green | 0.5 |
 
 ### Owner · ~0.5 d — **@Tazorx7**
 
-Approve the milestone PRs (`.github/` and `infrastructure/` need `@Neequaye279` or
+Approve the milestone PRs (`.github/` needs `@Neequaye279` or
 `@Tazorx7`), close or rebase PR #50, record the iOS scope decision, sign off the demo. D9 is
 already a required check (it sits in `ci-gate`'s `needs`), so that decision is settled.
 
@@ -140,13 +140,13 @@ C6 ✔ hermetic build ───────────────────�
 ## 4. Review and approval
 
 `REPOSITORY_LAYOUT.md` rule: write inside your own folder; cross-folder edits tag the owning
-workstream. `.github/` and `/infrastructure/` are only approvable by `@Neequaye279` or
+workstream. `.github/` is only approvable by `@Neequaye279` or
 `@Tazorx7`.
 
 | PR touches | Workstream | Approver requirement |
 | --- | --- | --- |
 | `apps/mobile/**` | A | any code owner; C for A4/A5 |
-| `.github/workflows/**`, `infrastructure/**` | DevOps | `@Neequaye279` or `@Tazorx7` only |
+| `.github/workflows/**` | DevOps | `@Neequaye279` or `@Tazorx7` only |
 | `crates/**`, `docs/FFI.md` | C | any code owner; vectors stay frozen |
 | `database/seeds/**`, `services/api/**` | B | any code owner |
 | `tests/**`, `docs/threat-model.md`, eval docs | E | any code owner |

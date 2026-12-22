@@ -54,7 +54,7 @@ from configuration, and only for users that already exist. To make
 `+233200000003` an admin, start the service with:
 
 ```bash
-export OFPAY_INITIAL_ADMINS='+233200000003;login=Tazorx7'
+export OFPAY_INITIAL_ADMINS='phone=+233200000003;login=Tazorx7'
 ```
 
 Review decisions need two of three admin votes, so for a full demo run either

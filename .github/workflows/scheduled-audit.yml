@@ -8,14 +8,15 @@
 #   is the Dart/Flutter check today (apps/mobile/pubspec.lock) and picks up any
 #   future npm, pip or other ecosystem automatically.
 # - solidity-audit: Slither static analysis of the Foundry contracts.
+# - sbom: SPDX JSON software bill of materials uploaded as a workflow artifact.
 #
 # Does NOT block merges: it is not part of ci-gate in ci.yml. A red run means a
 # dependency or contract needs attention; send the crate/package name and
 # advisory ID (or the Slither finding) to the owning workstream.
 #
-# Scheduled runs only start once this file reaches the default branch (main).
-# Each job checks out master, where feature work lands first, so the scan always
-# covers the latest unreleased code.
+# Scheduled runs only start once this file reaches the default branch
+# (`master`). Each job checks out `master`, where feature work lands first, so
+# the scan always covers the latest unreleased code.
 
 name: scheduled-audit
 
@@ -27,28 +28,34 @@ on:
 permissions:
   contents: read
 
+env:
+  RUST_TOOLCHAIN: "1.99.0"
+
 jobs:
   rust-audit:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: master
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1 / pinned
         if: hashFiles('Cargo.lock') != ''
-      - uses: Swatinem/rust-cache@v2
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         if: hashFiles('Cargo.lock') != ''
-      - run: cargo install cargo-audit --locked
+      - run: cargo install cargo-audit --version 0.23.0 --locked
         if: hashFiles('Cargo.lock') != ''
-      - run: cargo audit
+      # RUSTSEC-2026-0543 is the time-boxed exception in osv-scanner.toml.
+      - run: cargo audit --deny warnings --ignore RUSTSEC-2026-0543
         if: hashFiles('Cargo.lock') != ''
 
   osv-scan:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: master
       - name: Install OSV-Scanner
@@ -68,14 +75,33 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: master
           submodules: recursive
-      - uses: foundry-rs/foundry-toolchain@v1
+      - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
         if: hashFiles('blockchain/contracts/foundry.toml') != ''
-      - uses: crytic/slither-action@v0.4.2
+        with:
+          version: v1.10.1
+      - uses: crytic/slither-action@b52cc1cbfee9ca3e8722dd5224299d16c9a6b80f # v0.4.2
         if: hashFiles('blockchain/contracts/foundry.toml') != ''
         with:
           target: blockchain/contracts
+          slither-version: 0.11.6
           fail-on: high
+
+  sbom:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: master
+      - uses: anchore/sbom-action@cbc38865ddc58538a945a03d89c790e960422bf2 # v0.24.4
+        with:
+          path: .
+          format: spdx-json
+          artifact-name: ofpay-sbom.spdx.json
+          upload-artifact: true
+          upload-artifact-retention: 14
+          upload-release-assets: false

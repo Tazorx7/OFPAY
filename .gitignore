@@ -54,6 +54,15 @@ target/
 # Local Besu Quickstart deployment: generated validators, keys, and chain data.
 blockchain/network/
 
+# Private keys, certificates, and Android signing material.
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+**/key.properties
+
 # Foundry compilation and deployment artifacts.
 blockchain/contracts/out/
 blockchain/contracts/cache/

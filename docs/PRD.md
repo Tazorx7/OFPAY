@@ -296,9 +296,8 @@ ofpay/
 │   ├── integration/
 │   ├── security/
 │   └── performance/
-├── infrastructure/
-│   ├── compose.yaml
-│   └── ci/
+├── infrastructure/                    # planned demo environment; CI lives in .github/workflows/
+│   └── compose.yaml
 ├── .github/
 │   └── workflows/
 ├── .gitignore

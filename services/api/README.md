@@ -95,7 +95,7 @@ export OFPAY_BIND=127.0.0.1:8080            # optional
 export OFPAY_ISSUER_SEED='<base64-seed>'    # required for POST /allowances
 export OFPAY_ISSUER_KEYS='<base64-pubkey>'  # optional, comma separated
 export OFPAY_CHAIN_CONTEXT=ofpay-devnet # must match signed payments
-export OFPAY_INITIAL_ADMINS='+233...;login=Tazorx7' # optional bootstrap
+export OFPAY_INITIAL_ADMINS='phone=+233...;login=Tazorx7' # optional bootstrap
 # Chain worker (optional). Pick one signer source:
 export BACKEND_SIGNER_PRIVATE_KEY='0x...'   # local development only
 # export OFPAY_VAULT_ADDR=http://127.0.0.1:8200

@@ -9,6 +9,7 @@ contract OfpayTransactionNotary {
     error InvalidBackendSigner();
     error Unauthorized(address caller);
     error AlreadyRegistered(bytes32 txId);
+    error InvalidTransactionId();
     error InvalidCheckpoint();
     error CheckpointNotMonotonic(uint64 epoch, uint64 lastAnchoredEpoch);
     error CheckpointAlreadyAnchored(uint64 epoch);
@@ -37,6 +38,7 @@ contract OfpayTransactionNotary {
     /// @param txId The 32-byte SHA-256 transaction ID computed by the payment engine.
     function registerTransaction(bytes32 txId) external {
         if (msg.sender != backendSigner) revert Unauthorized(msg.sender);
+        if (txId == bytes32(0)) revert InvalidTransactionId();
         if (registered[txId]) revert AlreadyRegistered(txId);
 
         registered[txId] = true;
