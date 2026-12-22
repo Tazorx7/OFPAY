@@ -147,7 +147,7 @@ Offline verification performed by the recipient before showing `LOCALLY_VERIFIED
   "qr_hex": "4f4650415931…",
   "issuer_public_hex": "d04ab2…",        // pinned backend issuer key (32 B)
   "device_public_hex": "a09aa5…",        // sender's registered device key (32 B)
-  "server_now": 1700000000,              // last-known server time (advisory)
+  "server_now": 1700000000,              // last-known server time; 0 skips not_before check
   "expected_chain_context": "ofpay-devnet"
 }
 ```
@@ -170,6 +170,12 @@ payment; `allowance.issuer_key_id == key_id(issuer_public)`; both sender `key_id
 (`not_before <= server_now < expires_at`, no grace). Failures map to `SIGNATURE_INVALID`,
 `ALLOWANCE_MISMATCH`, `AMOUNT_INVALID`, `PAYLOAD_MALFORMED` (chain context) or `EXPIRED`.
 `server_now` is advisory — the backend remains the authority on expiry.
+
+`server_now` is required in the JSON input; omitting it or passing a non-integer fails
+parsing with `PAYLOAD_MALFORMED`. Passing `server_now: 0` is a sentinel that skips the
+`not_before` lower-bound check (the expiry comparison still runs against the supplied
+value); the API sync path uses it to check signatures before revealing stored status,
+then enforces expiry with `validate_payment` against server time.
 
 ### 5.3 `ofpay_tx_id_from_payment_cbor_hex(hex)` — stable
 
@@ -344,7 +350,7 @@ bytes and an unsupported `schema_version` with `PAYLOAD_MALFORMED` / `SCHEMA_UNS
 {
   "qr_hex": "4f465041595731…",
   "public_key_hex": "<hex 32 B>",
-  "server_now": 1700000000             // Unix seconds; rejects expires_at <= server_now
+  "server_now": 1700000000             // required Unix seconds; rejects expires_at <= server_now
 }
 // data on success
 {
@@ -361,6 +367,10 @@ bytes and an unsupported `schema_version` with `PAYLOAD_MALFORMED` / `SCHEMA_UNS
 `SIGNATURE_INVALID`; the `key_id` carried in the card is checked against the key, so a
 card cannot be replayed under another device's identity. A card at or past `expires_at`
 (`expires_at <= server_now`) returns `EXPIRED`.
+
+`server_now` is required here: omitting it or passing a non-integer fails JSON parsing
+with `PAYLOAD_MALFORMED`. There is no `0` sentinel — `server_now` is compared directly
+with `expires_at`.
 
 ## 6. Error codes
 
