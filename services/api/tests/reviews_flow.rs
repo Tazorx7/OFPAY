@@ -680,6 +680,51 @@ async fn review_listing_and_detail_are_admin_only() {
 }
 
 #[tokio::test]
+async fn review_listing_returns_claims_and_votes_for_every_review() {
+    let pool = pool().await;
+    let app = app(AppState::new(pool.clone(), test_config()));
+    let voted = fixture(&app, &pool, 1_000, 2_000).await;
+    let unvoted = fixture(&app, &pool, 700, 800).await;
+    let admins = admin_tokens(&app, &pool, 2).await;
+
+    let (status, body) = decide(&app, &admins[0].1, voted.review_id, "CONFIRM_FIRST").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["votes"].as_array().expect("votes").len(), 1);
+
+    let (status, _, body) = call(
+        &app,
+        "GET",
+        "/reviews?state=open&limit=100",
+        Some(&admins[0].1),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let reviews = body["data"]["reviews"].as_array().expect("reviews");
+
+    let voted_view = reviews
+        .iter()
+        .find(|review| review["review_id"] == voted.review_id.to_string())
+        .expect("voted review in listing");
+    assert_eq!(voted_view["first"]["tx_id"], voted.first_tx);
+    assert_eq!(voted_view["other"]["tx_id"], voted.other_tx);
+    assert_eq!(voted_view["other"]["amount_minor"], 2_000);
+    let votes = voted_view["votes"].as_array().expect("votes");
+    assert_eq!(votes.len(), 1);
+    assert_eq!(votes[0]["admin_user_id"], admins[0].0.to_string());
+    assert_eq!(votes[0]["decision"], "CONFIRM_FIRST");
+
+    let unvoted_view = reviews
+        .iter()
+        .find(|review| review["review_id"] == unvoted.review_id.to_string())
+        .expect("unvoted review in listing");
+    assert_eq!(unvoted_view["first"]["tx_id"], unvoted.first_tx);
+    assert_eq!(unvoted_view["other"]["tx_id"], unvoted.other_tx);
+    assert_eq!(unvoted_view["other"]["amount_minor"], 800);
+    assert!(unvoted_view["votes"].as_array().expect("votes").is_empty());
+}
+
+#[tokio::test]
 async fn a_chain_bound_claim_cannot_be_reversed() {
     let pool = pool().await;
     let app = app(AppState::new(pool.clone(), test_config()));
