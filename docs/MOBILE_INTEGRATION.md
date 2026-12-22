@@ -41,8 +41,8 @@ What is genuinely left is packaging, acceptance and evidence — not wiring:
 | Native build | CI cross-compiles 3 ABIs + debug APK (#58) | A local `tool/build_android.sh` (A1) and documented SDK/NDK setup (D0) |
 | Device run | One CI-built APK | Two-device airplane-mode acceptance (E3), on-device QR density + latency numbers (E12) |
 | Sync | Durable outgoing outbox with stable `Idempotency-Key`, backoff retry, per-item handling and chain polling | Two-device acceptance (E3) |
-| Tests | 25 Dart tests incl. RFC 8032 + engine vectors | FFI-backed test (E6), per-state widget tests (E7) |
-| Hardening | Server-clock anchor, no secret logging | Threat-model entries for clock trust, root/jailbreak, pinning (E13) |
+| Tests | 86 Dart tests (80 run without the native engine; 6 FFI-backed skip unless `OFPAY_ENGINE_LIB` is set; CI builds the host engine and runs all 86) | E3 two-device acceptance evidence and E12 evaluation |
+| Hardening | Server-clock anchor, fail-closed signing/verification without the engine, no secret logging; pure-Dart signer with seed in secure storage | Hardware-backed Keystore/StrongBox signer upgrade (documented in §2.3) |
 
 The rest of this document is kept as the contract and design record: it explains **why** the
 ABI has these symbols, the shapes the API returns, and the acceptance criteria behind each

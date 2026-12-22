@@ -11,10 +11,10 @@ Wired to the engine, the API and a real Ed25519 device key:
   envelope/memory handling, ABI guard). The engine owns canonical CBOR, domain
   separation and hashing; Dart never re-implements them.
 - **Device key** — `lib/core/ed25519.dart` (Ed25519 via `package:cryptography`, pure
-  Dart). The 32-byte seed lives in `flutter_secure_storage` and never crosses the FFI
-  boundary; `DeviceSigner` exposes only the 32-byte public key and 64-byte signatures.
-  See `docs/MOBILE_INTEGRATION.md` §2.3 for the trade-off and the Keystore/Keychain
-  plugin it is designed to be swapped for.
+  Dart, app-process signer). The 32-byte seed lives in `flutter_secure_storage` and never
+  crosses the FFI boundary; `DeviceSigner` exposes only the 32-byte public key and 64-byte
+  signatures. A hardware-backed Keystore/StrongBox signer is the documented upgrade path,
+  not shipped — see `docs/MOBILE_INTEGRATION.md` §2.3 for the trade-off.
 - **Flows** — sign-in, device enrolment/rotation, allowance request, payment signing +
   `OFPAY1` QR, `OFPAYW1` wallet card display/verification, camera scan, offline verify with
   server-anchored time, SQLite persistence and sync with per-item server outcomes.
@@ -25,9 +25,13 @@ Wired to the engine, the API and a real Ed25519 device key:
 - **Time** — `lib/services/server_clock.dart` anchors `meta.server_time` against a monotonic
   reference persisted in SQLite, and refuses to create or verify payments when the anchor is
   unknown or stale, so moving the device clock cannot revive an expired QR.
-- **Tests** — `flutter test` (25 tests): RFC 8032 vectors, the committed engine vectors
-  (Dart reproduces the Rust signatures byte-for-byte), server-clock cases, currency
-  arithmetic, receiver verification and widget tests. The same four commands run in CI.
+- **Tests** — 86 Dart tests: RFC 8032 vectors, the committed engine vectors (Dart
+  reproduces the Rust signatures byte-for-byte), server-clock cases, currency arithmetic,
+  sync/outbox and receiver verification, device-key validity, widget states and FFI
+  binding tests. 80 run without the native engine; the 6 FFI-backed tests skip unless
+  `OFPAY_ENGINE_LIB` points at a host build. CI builds the host engine and sets it so all
+  86 execute; `dart format`, `flutter analyze --fatal-infos --fatal-warnings` and
+  `flutter test` are the CI checks.
 
 **Remaining before a device demo** (tracked in `docs/MOBILE_REMAINING.md`):
 
@@ -35,14 +39,13 @@ Wired to the engine, the API and a real Ed25519 device key:
    `.so` for `arm64-v8a`/`armeabi-v7a`/`x86_64` and uploads a debug APK (`android-build` job,
    #58), but there is no `tool/build_android.sh` and no `jniLibs` in the tree, so a developer
    cannot reproduce that APK locally (A1) and no setup doc exists (D0). `openEngineLibrary()`
-   reads `OFPAY_ENGINE_LIB`, then falls back to the bundled library name. Without the library
-   the app keeps working but cannot sign real payments. iOS is out of scope for this
-   milestone; the crate already builds a `staticlib` and the loader keeps its `Platform.isIOS`
-   branch, so it can be picked up later without rework.
+   reads `OFPAY_ENGINE_LIB`, then falls back to the bundled library name. Without the library,
+   signing, QR encoding and verification fail closed with an explicit error. iOS is out of
+   scope for this milestone; the crate already builds a `staticlib` and the loader keeps its
+   `Platform.isIOS` branch, so it can be picked up later without rework.
 2. On-device acceptance: `lib/screens/scanner_screen.dart` is wired to `mobile_scanner`, but
-   nothing has run the two-phone airplane-mode matrix yet (E3), and autosync/retry (A8) is
-   still manual.
-3. FFI-backed and per-state tests (E6/E7) — the current suite is Dart-only.
+   nothing has run the two-phone airplane-mode matrix yet (E3); on-device QR density and
+   latency numbers (E12) are not measured yet.
 
 ## Layout
 
@@ -64,19 +67,22 @@ lib/
 ```bash
 flutter pub get
 dart format --output=none --set-exit-if-changed .
-flutter analyze
+flutter analyze --fatal-infos --fatal-warnings
 flutter test
 ```
 
-For a host engine build (desktop/CI), build the ABI and point the loader at it:
+For a host engine build (desktop/CI), build the ABI and point the loader at it so the
+FFI-backed tests execute:
 
 ```bash
-cargo build -p payment-engine-ffi
+cargo build -p payment-engine-ffi --locked
 OFPAY_ENGINE_LIB=$PWD/../../target/debug/libpayment_engine_ffi.so flutter test
 ```
 
-Without the library the app still starts and the UI works; signing, QR encoding and
-verification are unavailable, so payments fall back to the unsigned local path.
+Without the library the app still starts and the UI works, but signing, QR encoding and
+verification fail closed with an explicit error (`WalletState.demoMode` defaults to
+`false`). Unsigned demo payloads exist only when `WalletState` is constructed with
+`demoMode: true` (development/demo), never as a silent fallback.
 
 ## API base URL and Android release builds
 
