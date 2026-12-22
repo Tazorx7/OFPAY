@@ -13,6 +13,8 @@
 //! `offline_allowances.consumed_minor`, so the §4.8 release job later returns the
 //! right unused reserve. No `reserved_minor` is moved here.
 
+use std::collections::HashMap;
+
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::response::Response;
@@ -153,15 +155,14 @@ pub async fn list(
     .await
     .map_err(|error| ApiError::from_db(error, "list reviews"))?;
 
-    let mut reviews = Vec::with_capacity(rows.len());
-    for row in rows {
-        let review_id: Uuid = row
-            .try_get("review_id")
-            .map_err(|_| ApiError::internal("could not read a review row"))?;
-        if let Some(view) = load_review(&state, review_id).await? {
-            reviews.push(view);
-        }
-    }
+    let review_ids = rows
+        .iter()
+        .map(|row| {
+            row.try_get::<Uuid, _>("review_id")
+                .map_err(|_| ApiError::internal("could not read a review row"))
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    let reviews = load_reviews(&state, &review_ids).await?;
     Ok(ok(ReviewListResponse { reviews }))
 }
 
@@ -309,7 +310,15 @@ pub async fn decide(
 }
 
 async fn load_review(state: &AppState, review_id: Uuid) -> Result<Option<ReviewView>, ApiError> {
-    let row = sqlx_core::query::query(
+    Ok(load_reviews(state, &[review_id]).await?.into_iter().next())
+}
+
+async fn load_reviews(state: &AppState, review_ids: &[Uuid]) -> Result<Vec<ReviewView>, ApiError> {
+    if review_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let rows = sqlx_core::query::query(
         "SELECT r.review_id, r.state, r.decision, r.reason, r.created_at, r.resolved_at, \
                 t.tx_id AS first_tx_id, t.amount_minor AS first_amount, \
                 t.sender_wallet_id AS first_sender, t.recipient_wallet_id AS first_recipient, \
@@ -320,28 +329,35 @@ async fn load_review(state: &AppState, review_id: Uuid) -> Result<Option<ReviewV
          FROM reviews r \
          JOIN transactions t ON t.tx_id = r.first_tx_id \
          JOIN review_claims c ON c.review_id = r.review_id \
-         WHERE r.review_id = $1",
+         WHERE r.review_id = ANY($1) \
+         ORDER BY r.created_at DESC, r.review_id",
     )
-    .bind(review_id)
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(|error| ApiError::from_db(error, "read review"))?;
-
-    let Some(row) = row else {
-        return Ok(None);
-    };
-
-    let votes = sqlx_core::query::query(
-        "SELECT admin_user_id, decision, created_at FROM review_votes \
-         WHERE review_id = $1 ORDER BY created_at, admin_user_id",
-    )
-    .bind(review_id)
+    .bind(review_ids)
     .fetch_all(&state.pool)
     .await
-    .map_err(|error| ApiError::from_db(error, "read review votes"))?
-    .iter()
-    .map(|vote| -> Result<VoteView, ApiError> {
-        Ok(VoteView {
+    .map_err(|error| ApiError::from_db(error, "read reviews"))?;
+
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // One query for every review's votes, then group by review in memory, so
+    // listing N reviews stays at a constant number of queries.
+    let vote_rows = sqlx_core::query::query(
+        "SELECT review_id, admin_user_id, decision, created_at FROM review_votes \
+         WHERE review_id = ANY($1) ORDER BY review_id, created_at, admin_user_id",
+    )
+    .bind(review_ids)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|error| ApiError::from_db(error, "read review votes"))?;
+
+    let mut votes_by_review: HashMap<Uuid, Vec<VoteView>> = HashMap::new();
+    for vote in &vote_rows {
+        let review_id: Uuid = vote
+            .try_get("review_id")
+            .map_err(|_| ApiError::internal("could not read a vote"))?;
+        let view = VoteView {
             admin_user_id: vote
                 .try_get("admin_user_id")
                 .map_err(|_| ApiError::internal("could not read a vote"))?,
@@ -351,71 +367,77 @@ async fn load_review(state: &AppState, review_id: Uuid) -> Result<Option<ReviewV
             created_at: vote
                 .try_get("created_at")
                 .map_err(|_| ApiError::internal("could not read a vote"))?,
-        })
-    })
-    .collect::<Result<Vec<_>, ApiError>>()?;
+        };
+        votes_by_review.entry(review_id).or_default().push(view);
+    }
 
-    Ok(Some(ReviewView {
-        review_id: row
+    let mut reviews = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let review_id: Uuid = row
             .try_get("review_id")
-            .map_err(|_| ApiError::internal("could not read the review"))?,
-        state: row
-            .try_get("state")
-            .map_err(|_| ApiError::internal("could not read the review"))?,
-        decision: row
-            .try_get("decision")
-            .map_err(|_| ApiError::internal("could not read the review"))?,
-        reason: row
-            .try_get("reason")
-            .map_err(|_| ApiError::internal("could not read the review"))?,
-        created_at: row
-            .try_get("created_at")
-            .map_err(|_| ApiError::internal("could not read the review"))?,
-        resolved_at: row
-            .try_get("resolved_at")
-            .map_err(|_| ApiError::internal("could not read the review"))?,
-        first: ClaimView {
-            tx_id: row
-                .try_get("first_tx_id")
-                .map_err(|_| ApiError::internal("could not read the first claim"))?,
-            amount_minor: row
-                .try_get("first_amount")
-                .map_err(|_| ApiError::internal("could not read the first claim"))?,
-            sender_wallet_id: row
-                .try_get("first_sender")
-                .map_err(|_| ApiError::internal("could not read the first claim"))?,
-            recipient_wallet_id: row
-                .try_get("first_recipient")
-                .map_err(|_| ApiError::internal("could not read the first claim"))?,
-            counter: row
-                .try_get("first_counter")
-                .map_err(|_| ApiError::internal("could not read the first claim"))?,
+            .map_err(|_| ApiError::internal("could not read the review"))?;
+        let votes = votes_by_review.remove(&review_id).unwrap_or_default();
+        reviews.push(ReviewView {
+            review_id,
             state: row
-                .try_get("first_state")
-                .map_err(|_| ApiError::internal("could not read the first claim"))?,
-        },
-        other: ClaimView {
-            tx_id: row
-                .try_get("other_tx_id")
-                .map_err(|_| ApiError::internal("could not read the other claim"))?,
-            amount_minor: row
-                .try_get("other_amount")
-                .map_err(|_| ApiError::internal("could not read the other claim"))?,
-            sender_wallet_id: row
-                .try_get("other_sender")
-                .map_err(|_| ApiError::internal("could not read the other claim"))?,
-            recipient_wallet_id: row
-                .try_get("other_recipient")
-                .map_err(|_| ApiError::internal("could not read the other claim"))?,
-            counter: row
-                .try_get("other_counter")
-                .map_err(|_| ApiError::internal("could not read the other claim"))?,
-            state: row
-                .try_get("other_state")
-                .map_err(|_| ApiError::internal("could not read the other claim"))?,
-        },
-        votes,
-    }))
+                .try_get("state")
+                .map_err(|_| ApiError::internal("could not read the review"))?,
+            decision: row
+                .try_get("decision")
+                .map_err(|_| ApiError::internal("could not read the review"))?,
+            reason: row
+                .try_get("reason")
+                .map_err(|_| ApiError::internal("could not read the review"))?,
+            created_at: row
+                .try_get("created_at")
+                .map_err(|_| ApiError::internal("could not read the review"))?,
+            resolved_at: row
+                .try_get("resolved_at")
+                .map_err(|_| ApiError::internal("could not read the review"))?,
+            first: ClaimView {
+                tx_id: row
+                    .try_get("first_tx_id")
+                    .map_err(|_| ApiError::internal("could not read the first claim"))?,
+                amount_minor: row
+                    .try_get("first_amount")
+                    .map_err(|_| ApiError::internal("could not read the first claim"))?,
+                sender_wallet_id: row
+                    .try_get("first_sender")
+                    .map_err(|_| ApiError::internal("could not read the first claim"))?,
+                recipient_wallet_id: row
+                    .try_get("first_recipient")
+                    .map_err(|_| ApiError::internal("could not read the first claim"))?,
+                counter: row
+                    .try_get("first_counter")
+                    .map_err(|_| ApiError::internal("could not read the first claim"))?,
+                state: row
+                    .try_get("first_state")
+                    .map_err(|_| ApiError::internal("could not read the first claim"))?,
+            },
+            other: ClaimView {
+                tx_id: row
+                    .try_get("other_tx_id")
+                    .map_err(|_| ApiError::internal("could not read the other claim"))?,
+                amount_minor: row
+                    .try_get("other_amount")
+                    .map_err(|_| ApiError::internal("could not read the other claim"))?,
+                sender_wallet_id: row
+                    .try_get("other_sender")
+                    .map_err(|_| ApiError::internal("could not read the other claim"))?,
+                recipient_wallet_id: row
+                    .try_get("other_recipient")
+                    .map_err(|_| ApiError::internal("could not read the other claim"))?,
+                counter: row
+                    .try_get("other_counter")
+                    .map_err(|_| ApiError::internal("could not read the other claim"))?,
+                state: row
+                    .try_get("other_state")
+                    .map_err(|_| ApiError::internal("could not read the other claim"))?,
+            },
+            votes,
+        });
+    }
+    Ok(reviews)
 }
 
 async fn is_recused(

@@ -381,7 +381,7 @@ Three layers, all active:
 
 Locked P1 behaviour:
 
-- **Retention: 7 days.** An hourly sweep in the service binary deletes expired rows; `reconciliation_events` remain append-only and untouched. Domain-level uniqueness still prevents double effects after the window — retention controls response replay convenience, not money safety.
+- **Retention: 7 days.** An hourly sweep in the service binary deletes expired rows; `reconciliation_events` remain append-only and untouched. An expired row is treated as absent even before the sweep: reusing its key starts a fresh claim and replaces the expired record (new id, request hash, expiry and response), so expired keys cannot outlive the window. Domain-level uniqueness still prevents double effects after the window — retention controls response replay convenience, not money safety.
 - **Replay body:** the stored hash detects a replay; `/transactions/sync`, `/transactions/{id}` and `/blockchain/transaction/{id}` regenerate the domain payload from current DB state (fresh `meta.server_time`) so a delayed client never sees a stale status. Non-status mutations such as `POST /allowances` return the stored response verbatim — re-running issuance would reserve funds twice.
 - **Hash input:** canonicalised JSON body only (sorted keys, no `meta`); headers other than the key itself are excluded. Deterministic across client retries.
 
