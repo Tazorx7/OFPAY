@@ -1,21 +1,25 @@
 // lib/services/auto_sync_service.dart
 //
-// Auto-sync (A8).
+// Auto-sync (A8, #7).
 //
 // Retries pending outgoing payments when connectivity returns, with
 // jittered exponential backoff; refreshes the wallet on app resume;
-// polls `BLOCKCHAIN_SUBMISSION → RECONCILED` via `GET
-// /blockchain/transaction/{tx_id}`. Reuses `WalletService.syncTransactions`,
-// which sends a fresh `Idempotency-Key` (batch_id) per call so retries are
-// safe (see `docs/API.md` §3.4).
+// polls `GET /blockchain/transaction/{tx_id}` until the server reports a
+// settled transaction state. Each outgoing row keeps a stable `batch_id` that
+// is reused as the `Idempotency-Key`, so retries are safe across process
+// restarts (see `docs/API.md` §3.4).
 //
 // Network reachability is inferred from the API client: a `NetworkException`
-// means the device is offline and the cycle backs off rather than failing.
+// means the device is offline and the row backs off rather than failing.
+// One item failing never aborts the cycle or stops the retry timer.
 
 import 'dart:async';
 import 'dart:math';
 
+import 'package:uuid/uuid.dart';
+
 import '../core/api_client.dart';
+import '../models/sync_outcome.dart';
 import '../services/database.dart';
 import '../services/wallet_service.dart';
 import '../state/wallet_state.dart';
@@ -35,7 +39,10 @@ class AutoSyncService {
   final WalletService walletService;
   final OfpayDatabase database;
 
+  final Uuid _uuid = const Uuid();
+
   bool _running = false;
+  bool _stopped = false;
   Timer? _pollTimer;
   int _backoffMs = _initialBackoffMs;
 
@@ -51,6 +58,7 @@ class AutoSyncService {
   void start() {
     if (_running) return;
     _running = true;
+    _stopped = false;
     _backoffMs = _initialBackoffMs;
     _scheduleRetry();
   }
@@ -58,6 +66,7 @@ class AutoSyncService {
   /// Stops the retry loop and poller.
   void stop() {
     _running = false;
+    _stopped = true;
     _pollTimer?.cancel();
     _pollTimer = null;
   }
@@ -67,9 +76,7 @@ class AutoSyncService {
   /// connectivity is restored.
   Future<void> retryNow() async {
     _backoffMs = _initialBackoffMs;
-    await _retryPendingOutgoing();
-    await _reconcileInFlight();
-    walletState.refresh();
+    await _runCycle(refresh: true);
   }
 
   /// Called by the app when the lifecycle resumes (app comes to foreground).
@@ -79,12 +86,29 @@ class AutoSyncService {
     await retryNow();
   }
 
+  /// One sync cycle followed by a refresh; never lets failures escape so the
+  /// retry timer keeps running.
+  Future<void> _runCycle({bool refresh = false}) async {
+    var changed = false;
+    try {
+      await _retryPendingOutgoing();
+      changed = await _reconcileInFlight();
+    } catch (_) {
+      // A failed listing/cycle must not kill the retry loop.
+    }
+    if (!refresh && !changed) return;
+    try {
+      await walletState.refresh();
+    } catch (_) {
+      // Non-fatal: the next cycle will try again.
+    }
+  }
+
   /// One retry cycle: send pending outgoing payments, then poll chain status.
   Future<void> _scheduleRetry() async {
     if (!_running) return;
-    await _retryPendingOutgoing();
-    await _reconcileInFlight();
-    if (!_running) return;
+    await _runCycle();
+    if (!_running || _stopped) return;
     // Jittered exponential backoff so multiple devices don't thundering-herd
     // the backend when connectivity returns at the same time.
     final jitter = Random().nextInt(_backoffMs ~/ 2);
@@ -93,81 +117,136 @@ class AutoSyncService {
     _pollTimer = Timer(delay, _scheduleRetry);
   }
 
-  /// Retries all outgoing payments still in `PENDING_SYNC`.
-  ///
-  /// A `NetworkException` means offline — leave the row as `PENDING_SYNC`
-  /// and back off. A `409` from idempotent replay means the batch was already
-  /// processed; advance the state to `BLOCKCHAIN_SUBMISSION`.
+  /// Retries all outgoing payments still in `PENDING_SYNC` that are due.
   Future<void> _retryPendingOutgoing() async {
-    final pending = await database.getOutgoingPending();
+    final pending = await database.getOutgoingPending(
+      nowMs: DateTime.now().millisecondsSinceEpoch,
+    );
     for (final row in pending) {
-      if (!_running) break;
-      final txId = row['tx_id'] as String;
-      final qrB64 = row['qr_b64'] as String;
-      try {
-        await walletService.syncTransactions(
-          items: [
-            {'tx_id': txId, 'qr_b64': qrB64},
-          ],
-        );
-        await database.updateOutgoingState(txId, 'BLOCKCHAIN_SUBMISSION');
-      } on NetworkException {
-        // Offline: keep PENDING_SYNC, retry next cycle.
-      } on ApiException catch (e) {
-        if (e.statusCode == 409) {
-          // Idempotent replay: already accepted by the server.
-          await database.updateOutgoingState(txId, 'BLOCKCHAIN_SUBMISSION');
-        } else {
-          rethrow;
-        }
-      }
+      if (_stopped) break;
+      await _syncRow(row);
     }
   }
 
-  /// Polls chain status for transactions in `BLOCKCHAIN_SUBMISSION` until
-  /// they reach `RECONCILED`, `REJECTED`, or `REVIEW_REQUIRED`.
-  Future<void> _reconcileInFlight() async {
-    if (_syncInFlight) return;
-    _syncInFlight = true;
+  /// Sends one outgoing row using its persisted batch id / idempotency key.
+  Future<void> _syncRow(Map<String, dynamic> row) async {
+    final txId = row['tx_id'] as String;
+    final qrB64 = row['qr_b64'] as String;
+    final attempts = (row['attempts'] as int?) ?? 0;
     try {
-      final inFlight = await database.getOutgoingByState(
-        'BLOCKCHAIN_SUBMISSION',
+      var batchId = (row['batch_id'] as String?) ?? '';
+      if (batchId.isEmpty) {
+        batchId = _uuid.v4();
+        await database.updateOutgoingBatchId(txId, batchId);
+      }
+      final response = await walletService.syncTransactions(
+        items: [
+          {'tx_id': txId, 'qr_b64': qrB64},
+        ],
+        batchId: batchId,
       );
+      final outcome = interpretSyncResponse(response, txId);
+      if (outcome.transient) {
+        await _scheduleRetryFor(txId, attempts, outcome.error ?? 'TRANSIENT');
+        return;
+      }
+      await walletState.applyOutgoingOutcome(txId, outcome.state);
+    } on NetworkException {
+      await _scheduleRetryFor(txId, attempts, 'NETWORK');
+    } on ApiException catch (e) {
+      // Includes 409 idempotency conflicts and transient 5xx: keep the row
+      // durable with backoff instead of assuming the server accepted it.
+      await _scheduleRetryFor(
+        txId,
+        attempts,
+        e.code.isNotEmpty ? e.code : 'HTTP_${e.statusCode}',
+      );
+    } catch (_) {
+      await _scheduleRetryFor(txId, attempts, 'SYNC_ERROR');
+    }
+  }
+
+  Future<void> _scheduleRetryFor(
+    String txId,
+    int attempts,
+    String error,
+  ) async {
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final nextAttemptAt = nowMs + retryDelayMs(attempts);
+    try {
+      await database.markOutgoingAttempt(
+        txId,
+        error: error,
+        nextAttemptAtMs: nextAttemptAt,
+      );
+    } catch (_) {
+      // Best-effort bookkeeping; the row remains PENDING_SYNC.
+    }
+  }
+
+  /// Polls chain status for in-flight transactions until the server reports a
+  /// settled transaction state, and reconciles locally accepted incoming
+  /// payments once their chain transaction confirms or fails.
+  ///
+  /// Returns whether any local row changed state.
+  Future<bool> _reconcileInFlight() async {
+    if (_syncInFlight) return false;
+    _syncInFlight = true;
+    var changed = false;
+    try {
+      final inFlight = <Map<String, dynamic>>[
+        ...await database.getOutgoingByState('BLOCKCHAIN_SUBMISSION'),
+        ...await database.getOutgoingByState('REVIEW_REQUIRED'),
+      ];
       for (final row in inFlight) {
-        if (!_running) break;
+        if (_stopped) break;
         final txId = row['tx_id'] as String;
         try {
           final status = await walletService.getChainStatus(txId);
-          switch (status.chainStatus) {
-            case 'RECONCILED':
-              await database.updateOutgoingState(txId, 'RECONCILED');
-              await _refreshTransactions();
-              break;
-            case 'REJECTED':
-            case 'REVIEW_REQUIRED':
-              await database.updateOutgoingState(txId, status.chainStatus);
-              await _refreshTransactions();
-              break;
-            default:
-              // Still BLOCKCHAIN_SUBMISSION or unknown: keep polling.
-              break;
+          final state = normalizeServerTransactionState(status.state);
+          if (state == null ||
+              state == 'BLOCKCHAIN_SUBMISSION' ||
+              state == 'PENDING_SYNC') {
+            continue;
           }
+          changed =
+              await walletState.applyOutgoingOutcome(txId, state) || changed;
         } on NetworkException {
-          // Offline: keep BLOCKCHAIN_SUBMISSION, retry next cycle.
+          // Offline: keep state, retry next cycle.
         } on ApiException {
           // Transient server error: keep polling.
+        } catch (_) {
+          // Isolate per-row failures.
         }
       }
+
+      final incoming = await database.getIncomingInFlight();
+      for (final row in incoming) {
+        if (_stopped) break;
+        final txId = row['tx_id'] as String;
+        try {
+          final status = await walletService.getChainStatus(txId);
+          final state = normalizeServerTransactionState(status.state);
+          if (state == null ||
+              state == 'BLOCKCHAIN_SUBMISSION' ||
+              state == 'PENDING_SYNC') {
+            continue;
+          }
+          changed =
+              await walletState.applyIncomingOutcome(txId, state) || changed;
+        } on NetworkException {
+          // Offline: keep LOCAL_VERIFIED, retry next cycle.
+        } on ApiException {
+          // Not yet synced by the sender (e.g. 404): keep LOCAL_VERIFIED.
+        } catch (_) {
+          // Isolate per-row failures.
+        }
+      }
+    } catch (_) {
+      // Listing failure must not kill the retry loop.
     } finally {
       _syncInFlight = false;
     }
-  }
-
-  Future<void> _refreshTransactions() async {
-    try {
-      walletState.refresh();
-    } catch (_) {
-      // Non-fatal: the next poll cycle will try again.
-    }
+    return changed;
   }
 }

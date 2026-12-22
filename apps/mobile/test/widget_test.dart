@@ -1,3 +1,4 @@
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:ofpay_mobile/main.dart';
@@ -5,6 +6,7 @@ import 'package:ofpay_mobile/main.dart';
 void main() {
   setUpAll(() async {
     SharedPreferences.setMockInitialValues({});
+    FlutterSecureStorage.setMockInitialValues({});
   });
 
   testWidgets('Shows sign-in screen when not signed in',
