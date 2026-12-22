@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../core/api_client.dart';
 import '../core/theme.dart';
 import '../state/wallet_state.dart';
 import '../widgets/ofpay_alert.dart';
@@ -19,64 +20,92 @@ class SignInScreen extends StatefulWidget {
 }
 
 class _SignInScreenState extends State<SignInScreen> {
-  final TextEditingController _emailController =
-      TextEditingController(text: 'kwame@example.com');
-  final TextEditingController _passwordController =
-      TextEditingController(text: '••••••••');
+  final TextEditingController _phoneController = TextEditingController();
+  final TextEditingController _passwordController = TextEditingController();
+  final TextEditingController _nameController = TextEditingController();
+  bool _isRegistering = false;
+  bool _submitting = false;
   String? _errorMessage;
 
-  Future<void> _handleSignIn() async {
+  @override
+  void dispose() {
+    _phoneController.dispose();
+    _passwordController.dispose();
+    _nameController.dispose();
+    super.dispose();
+  }
+
+  String _describeError(Object error) {
+    if (error is ApiException) return error.message;
+    if (error is NetworkException) return error.message;
+    final stateError = widget.walletState.error;
+    if (stateError != null && stateError.isNotEmpty) return stateError;
+    if (error is StateError) return error.message;
+    return 'Could not complete that request. Please try again.';
+  }
+
+  Future<void> _handleSubmit() async {
+    if (_submitting) return;
     setState(() => _errorMessage = null);
 
-    if (!widget.walletState.isOnline) {
+    final phone = _phoneController.text.trim();
+    final password = _passwordController.text;
+
+    if (phone.isEmpty || password.isEmpty) {
       setState(() {
-        _errorMessage =
-            'You need a connection to sign in. After that, your wallet works offline.';
+        _errorMessage = _isRegistering
+            ? 'Enter your phone number and a password.'
+            : 'Enter your phone number and password.';
+      });
+      return;
+    }
+    if (_isRegistering && password.length < 8) {
+      setState(() {
+        _errorMessage = 'Password must be at least 8 characters.';
       });
       return;
     }
 
-    if (_emailController.text.trim().isEmpty ||
-        _passwordController.text.trim().isEmpty) {
-      setState(() {
-        _errorMessage = 'Email or password is incorrect.';
-      });
-      return;
-    }
-
+    setState(() => _submitting = true);
     try {
-      await widget.walletState.login(
-        phoneE164: _emailController.text.trim(),
-        password: _passwordController.text.trim(),
-      );
+      if (_isRegistering) {
+        final displayName = _nameController.text.trim();
+        await widget.walletState.register(
+          phoneE164: phone,
+          password: password,
+          displayName: displayName.isEmpty ? null : displayName,
+        );
+      } else {
+        await widget.walletState.login(
+          phoneE164: phone,
+          password: password,
+        );
+      }
+      if (!mounted) return;
       widget.onSignedIn();
     } catch (e) {
+      if (!mounted) return;
       setState(() {
-        _errorMessage = 'Email or password is incorrect.';
+        _errorMessage = _describeError(e);
       });
+    } finally {
+      if (mounted) {
+        setState(() => _submitting = false);
+      }
     }
+  }
+
+  void _toggleMode() {
+    setState(() {
+      _isRegistering = !_isRegistering;
+      _errorMessage = null;
+    });
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: OfpayColors.bgPage,
-      appBar: AppBar(
-        backgroundColor: OfpayColors.bgPage,
-        elevation: 0,
-        title: Row(
-          children: [
-            const Spacer(),
-            Text(
-              widget.walletState.isOnline ? 'Online' : 'No network',
-              style: const TextStyle(
-                color: OfpayColors.muted,
-                fontSize: 11,
-              ),
-            ),
-          ],
-        ),
-      ),
       body: SafeArea(
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
@@ -102,30 +131,45 @@ class _SignInScreenState extends State<SignInScreen> {
                 ),
               ),
               const SizedBox(height: 32),
-              const Text(
-                'Sign in to your wallet',
-                style: TextStyle(
+              Text(
+                _isRegistering
+                    ? 'Create your wallet'
+                    : 'Sign in to your wallet',
+                style: const TextStyle(
                   fontSize: 15,
                   fontWeight: FontWeight.w600,
                   color: OfpayColors.fg,
                 ),
               ),
               const SizedBox(height: 16),
+              if (_isRegistering) ...[
+                _buildField(
+                  label: 'Display name (optional)',
+                  controller: _nameController,
+                  hintText: 'Ama Mensah',
+                  keyboardType: TextInputType.name,
+                ),
+                const SizedBox(height: 12),
+              ],
               _buildField(
-                label: 'Email',
-                controller: _emailController,
-                keyboardType: TextInputType.emailAddress,
+                label: 'Phone number',
+                controller: _phoneController,
+                hintText: '+233201234567',
+                keyboardType: TextInputType.phone,
               ),
               const SizedBox(height: 12),
               _buildField(
                 label: 'Password',
                 controller: _passwordController,
+                hintText: _isRegistering ? 'At least 8 characters' : null,
                 obscureText: true,
               ),
               const SizedBox(height: 8),
-              const Text(
-                'You need a connection to sign in. After that, your wallet works offline.',
-                style: TextStyle(
+              Text(
+                _isRegistering
+                    ? 'Use an international phone number such as +233201234567. After this, your wallet works offline.'
+                    : 'You need a connection to sign in. After that, your wallet works offline.',
+                style: const TextStyle(
                   fontSize: 11,
                   color: OfpayColors.muted,
                   height: 1.3,
@@ -141,47 +185,17 @@ class _SignInScreenState extends State<SignInScreen> {
               ],
               const Spacer(),
               OfpayButton(
-                text: 'Sign in',
-                onPressed: () => _handleSignIn(),
+                text: _isRegistering ? 'Create account' : 'Sign in',
+                isLoading: _submitting,
+                onPressed: () => _handleSubmit(),
               ),
               const SizedBox(height: 8),
               OfpayButton(
-                text: 'Create an account',
+                text: _isRegistering ? 'Back to sign in' : 'Create an account',
                 variant: OfpayButtonVariant.outline,
-                onPressed: () {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                      content: Text(
-                        'Registering creates the device key and registers its public key.',
-                      ),
-                    ),
-                  );
-                },
+                onPressed: _submitting ? null : _toggleMode,
               ),
               const SizedBox(height: 16),
-              // Helper to toggle connection for demo purposes
-              Center(
-                child: TextButton.icon(
-                  onPressed: () {
-                    widget.walletState.toggleNetwork();
-                    setState(() => _errorMessage = null);
-                  },
-                  icon: Icon(
-                    widget.walletState.isOnline ? Icons.wifi : Icons.wifi_off,
-                    size: 14,
-                    color: OfpayColors.muted,
-                  ),
-                  label: Text(
-                    widget.walletState.isOnline
-                        ? 'Simulate Disconnect'
-                        : 'Simulate Connect',
-                    style: const TextStyle(
-                      fontSize: 11,
-                      color: OfpayColors.muted,
-                    ),
-                  ),
-                ),
-              ),
             ],
           ),
         ),
@@ -192,6 +206,7 @@ class _SignInScreenState extends State<SignInScreen> {
   Widget _buildField({
     required String label,
     required TextEditingController controller,
+    String? hintText,
     bool obscureText = false,
     TextInputType? keyboardType,
   }) {
@@ -220,10 +235,15 @@ class _SignInScreenState extends State<SignInScreen> {
               fontSize: 13,
               color: OfpayColors.fg,
             ),
-            decoration: const InputDecoration(
+            decoration: InputDecoration(
               isDense: true,
+              hintText: hintText,
+              hintStyle: const TextStyle(
+                fontSize: 13,
+                color: OfpayColors.muted,
+              ),
               contentPadding:
-                  EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
               border: InputBorder.none,
             ),
           ),

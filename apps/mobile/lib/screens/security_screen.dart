@@ -19,32 +19,20 @@ class SecurityScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final isExpired = walletState.isExpired;
+    final isEnrolled = walletState.isDeviceEnrolled;
+    final expiryLabel = walletState.hasAllowance
+        ? walletState.allowanceExpiryLabel
+        : 'No active allowance';
 
     return Scaffold(
       backgroundColor: OfpayColors.bgPage,
-      appBar: AppBar(
-        backgroundColor: OfpayColors.bgPage,
-        elevation: 0,
-        automaticallyImplyLeading: false,
-        title: Row(
-          children: [
-            const Spacer(),
-            Text(
-              walletState.isOnline ? 'Online' : 'No network',
-              style: const TextStyle(
-                color: OfpayColors.muted,
-                fontSize: 11,
-              ),
-            ),
-          ],
-        ),
-      ),
       body: SafeArea(
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              const SizedBox(height: 4),
               const Text(
                 'Security',
                 style: TextStyle(
@@ -57,26 +45,26 @@ class SecurityScreen extends StatelessWidget {
               const OfpayAlert(
                 title: 'Your keys stay on this phone',
                 body:
-                    'The private key is kept in secure storage and is never shown.',
+                    'The device key is kept in this phone\'s secure storage and is never sent to OFPAY or shown in a QR code.',
                 icon: Icon(Icons.lock_outline),
               ),
               const SizedBox(height: 12),
-              const OfpayCard(
+              OfpayCard(
                 child: Column(
                   children: [
                     OfpayCardRow(
                       label: 'Device key',
-                      value: 'Stored securely',
+                      value: isEnrolled ? 'Stored securely' : 'Not enrolled',
                     ),
-                    Divider(height: 14),
+                    const Divider(height: 14),
                     OfpayCardRow(
                       label: 'Registered with OFPAY',
-                      value: 'Yes',
+                      value: isEnrolled ? 'Yes' : 'No',
                     ),
-                    Divider(height: 14),
+                    const Divider(height: 14),
                     OfpayCardRow(
                       label: 'Allowance expires',
-                      value: '5 Dec, 18:00',
+                      value: expiryLabel,
                     ),
                   ],
                 ),
@@ -95,6 +83,7 @@ class SecurityScreen extends StatelessWidget {
                 text: 'Report lost phone',
                 variant: OfpayButtonVariant.outline,
                 onPressed: () {
+                  final deviceId = walletState.deviceId;
                   showDialog(
                     context: context,
                     builder: (ctx) => AlertDialog(
@@ -106,10 +95,29 @@ class SecurityScreen extends StatelessWidget {
                         style: TextStyle(
                             fontSize: 15, fontWeight: FontWeight.bold),
                       ),
-                      content: const Text(
-                        'Reporting this phone marks device keys as revoked on the backend and closes the active offline allowance upon sync.',
-                        style:
-                            TextStyle(fontSize: 12, color: OfpayColors.muted),
+                      content: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text(
+                            'This build has no self-service revocation. Contact an OFPAY admin and give them your device ID so they can revoke this device\'s key. A revoked key can no longer sign payments accepted by OFPAY.',
+                            style: TextStyle(
+                                fontSize: 12,
+                                color: OfpayColors.muted,
+                                height: 1.35),
+                          ),
+                          const SizedBox(height: 12),
+                          SelectableText(
+                            deviceId.isEmpty
+                                ? 'Device ID: not enrolled'
+                                : 'Device ID: $deviceId',
+                            style: const TextStyle(
+                              fontFamily: 'monospace',
+                              fontSize: 11,
+                              color: OfpayColors.fg,
+                            ),
+                          ),
+                        ],
                       ),
                       actions: [
                         TextButton(

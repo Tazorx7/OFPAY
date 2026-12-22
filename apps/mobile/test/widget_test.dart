@@ -15,17 +15,23 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('Sign in to your wallet'), findsOneWidget);
-    expect(find.text('Email'), findsOneWidget);
+    expect(find.text('Phone number'), findsOneWidget);
     expect(find.text('Password'), findsOneWidget);
     expect(find.text('Sign in'), findsOneWidget);
     expect(find.text('Create an account'), findsOneWidget);
   });
 
-  testWidgets('Pay button opens pay screen with recipient and amount',
+  testWidgets('Create an account opens the registration form',
       (WidgetTester tester) async {
     await tester.pumpWidget(const OfpayApp());
     await tester.pumpAndSettle();
 
-    expect(find.text('Sign in'), findsOneWidget);
+    await tester.tap(find.text('Create an account'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Create your wallet'), findsOneWidget);
+    expect(find.text('Display name (optional)'), findsOneWidget);
+    expect(find.text('Create account'), findsOneWidget);
+    expect(find.text('Back to sign in'), findsOneWidget);
   });
 }

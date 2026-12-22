@@ -304,9 +304,6 @@ class _MainNavigationContainerState extends State<MainNavigationContainer> {
                     );
                   },
                   onBack: () => Navigator.of(context).pop(),
-                  onAbortToWallet: () {
-                    Navigator.of(context).popUntil((route) => route.isFirst);
-                  },
                 ),
               ),
             );

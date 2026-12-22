@@ -2,6 +2,7 @@
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:intl/intl.dart';
 import 'package:uuid/uuid.dart';
 
 import '../core/api_client.dart';
@@ -45,14 +46,16 @@ class WalletState extends ChangeNotifier {
   String? _userId;
   String? _walletId;
   String _userName = 'Kwame Mensah';
-  String _userEmail = 'kwame@example.com';
   String _deviceId = '';
+  bool _isDeviceEnrolled = false;
 
   String? get userId => _userId;
   String? get walletId => _walletId;
   String get userName => _userName;
-  String get userEmail => _userEmail;
   String get deviceId => _deviceId;
+
+  /// Whether this device's public key has been registered with OFPAY.
+  bool get isDeviceEnrolled => _isDeviceEnrolled;
 
   // --- Auth ---------------------------------------------------------------
   bool _isSignedIn = false;
@@ -95,6 +98,14 @@ class WalletState extends ChangeNotifier {
   /// future according to the trusted server clock.
   bool get isAllowanceNotYetValid =>
       _allowance.isNotYetValidAt(_displayNowSeconds);
+
+  /// Whether an allowance has been issued to this device.
+  bool get hasAllowance => _allowance.id.isNotEmpty;
+
+  /// The real expiry of the current allowance, formatted for display.
+  String get allowanceExpiryLabel => hasAllowance
+      ? DateFormat('d MMM, HH:mm').format(_allowance.expiry.toLocal())
+      : 'No active allowance';
 
   /// Returns why [amount] cannot be paid with the current allowance, or null
   /// when it can. Used by the UI and payment creation for the same rules.
@@ -143,9 +154,10 @@ class WalletState extends ChangeNotifier {
   String? get walletCardError => _walletCardError;
 
   // --- Cached verification keys -------------------------------------------
-  /// `key_id` (hex) -> 32-byte Ed25519 public key (hex), so a payment can be
-  /// verified while offline after the key was fetched once.
-  final Map<String, String> _deviceKeyHex = {};
+  /// `key_id` (hex) -> device key metadata (public key, status, validity
+  /// window), so a payment can be verified while offline and unusable keys are
+  /// rejected instead of cached forever as raw bytes.
+  final Map<String, DeviceKeyResponse> _deviceKeys = {};
   final Map<String, String> _issuerKeyHex = {};
 
   // --- Transactions -------------------------------------------------------
@@ -202,10 +214,11 @@ class WalletState extends ChangeNotifier {
     final signer = deviceSigner;
     if (signer != null && await signer.isEnrolled) {
       _deviceId = await signer.deviceId;
+      _isDeviceEnrolled = true;
       final keyId = await signer.enrolledKeyId;
       final publicKeyHex = await signer.readPublicKeyHex();
       if (keyId != null && keyId.isNotEmpty && publicKeyHex != null) {
-        _deviceKeyHex[keyId] = publicKeyHex;
+        _rememberLocalDeviceKey(keyId, publicKeyHex);
       }
     } else if (_deviceId.isEmpty) {
       final row = await database?.getDevice();
@@ -250,6 +263,11 @@ class WalletState extends ChangeNotifier {
       _walletId = response.walletId;
       _isSignedIn = true;
       _deviceId = await deviceSigner?.deviceId ?? 'dev_sim';
+      final chosenName = displayName?.trim();
+      if (chosenName != null && chosenName.isNotEmpty) {
+        _userName = chosenName;
+      }
+      _isDeviceEnrolled = false;
       await _loadWallet();
     } on ApiException catch (e) {
       _error = e.message;
@@ -289,6 +307,7 @@ class WalletState extends ChangeNotifier {
       _walletId = response.walletId;
       _isSignedIn = true;
       _deviceId = await deviceSigner?.deviceId ?? 'dev_sim';
+      _isDeviceEnrolled = false;
       await _loadWallet();
     } on ApiException catch (e) {
       _error = e.message;
@@ -310,8 +329,8 @@ class WalletState extends ChangeNotifier {
     _userId = null;
     _walletId = null;
     _userName = 'Kwame Mensah';
-    _userEmail = 'kwame@example.com';
     _deviceId = '';
+    _isDeviceEnrolled = false;
     _isSignedIn = false;
     _error = null;
     _walletBalance = Pesewas.zero;
@@ -327,7 +346,7 @@ class WalletState extends ChangeNotifier {
     _issuerKeys = const [];
     _chainContext = '';
     _issuerKeyHex.clear();
-    _deviceKeyHex.clear();
+    _deviceKeys.clear();
     _walletCard = null;
     _walletCardError = null;
     notifyListeners();
@@ -388,7 +407,8 @@ class WalletState extends ChangeNotifier {
 
       // 5. Remember the key and persist the device row.
       await deviceSigner!.markEnrolled(keyIdHex);
-      _deviceKeyHex[keyIdHex] = publicKeyHex;
+      _isDeviceEnrolled = true;
+      _rememberLocalDeviceKey(keyIdHex, publicKeyHex);
       await database?.upsertDevice(
         deviceId: devId,
         keyAlias: 'device_key_1',
@@ -453,7 +473,7 @@ class WalletState extends ChangeNotifier {
         qrHex: qrHex,
       );
       _walletCardError = null;
-      _deviceKeyHex[keyIdHex] = publicKeyHex;
+      _rememberLocalDeviceKey(keyIdHex, publicKeyHex);
     } catch (e) {
       _walletCardError = e.toString();
     }
@@ -475,11 +495,16 @@ class WalletState extends ChangeNotifier {
       return RecipientQrPayload.decode(raw);
     }
     try {
+      final now = serverClock.effectiveServerNow;
+      if (now == null) {
+        _error = 'Server time unavailable; connect to the network once';
+        return null;
+      }
       final fields = engine.decodeWalletIdQr(raw);
       final keyIdHex = fields['key_id_hex'] as String;
       final publicKeyHex = await _devicePublicKeyHex(keyIdHex);
       if (publicKeyHex == null) {
-        _error = 'Unknown recipient device key';
+        _error ??= 'Unknown recipient device key';
         return null;
       }
       final verified = engine.verifyWalletIdQr(
@@ -488,8 +513,7 @@ class WalletState extends ChangeNotifier {
       );
       if (verified['valid'] != true) return null;
       final expiresAt = verified['expires_at'] as int;
-      final now = serverClock.effectiveServerNow;
-      if (now != null && now.millisecondsSinceEpoch ~/ 1000 > expiresAt) {
+      if (now.millisecondsSinceEpoch ~/ 1000 >= expiresAt) {
         _error = 'This wallet code has expired';
         return null;
       }
@@ -513,7 +537,8 @@ class WalletState extends ChangeNotifier {
   ///
   /// Signed `OFPAY1` payloads are decoded by the engine; the preview is not
   /// trusted until [verifyIncomingPayment] passes. The legacy unsigned
-  /// `OFPAY_PAY:` string is accepted only for the no-engine demo path.
+  /// `OFPAY_PAY:` string is accepted only in explicit demo mode without an
+  /// engine; a production build fails closed.
   /// Returns null for anything that is not an OFPAY payment.
   Future<PaymentQrPayload?> readPaymentPayload(String qrHex) async {
     final engine = this.engine;
@@ -543,8 +568,15 @@ class WalletState extends ChangeNotifier {
         return null;
       }
     }
+    if (!demoMode) {
+      _error = 'Payment engine unavailable';
+      return null;
+    }
     try {
-      return PaymentQrPayload.decode(utf8.decode(hexToBytes(qrHex)));
+      final text = qrHex.startsWith('OFPAY_PAY:')
+          ? qrHex
+          : utf8.decode(hexToBytes(qrHex));
+      return PaymentQrPayload.decode(text);
     } catch (_) {
       return null;
     }
@@ -643,6 +675,7 @@ class WalletState extends ChangeNotifier {
     try {
       _deviceId = await deviceSigner!.deviceId;
       if (await deviceSigner!.isEnrolled) {
+        _isDeviceEnrolled = true;
         await _buildWalletCard();
       } else {
         await enrolDevice();
@@ -660,16 +693,44 @@ class WalletState extends ChangeNotifier {
     return engine.keyId(await signer.publicKeyHex);
   }
 
+  /// Caches this device's own key locally (no network metadata available).
+  void _rememberLocalDeviceKey(String keyIdHex, String publicKeyHex) {
+    _deviceKeys[keyIdHex] = DeviceKeyResponse(
+      keyId: keyIdHex,
+      deviceId: _deviceId,
+      publicKeyB64: hexToBase64(publicKeyHex),
+      status: 'active',
+    );
+  }
+
+  /// True when [key] is usable at the trusted server time; sets `_error` when
+  /// the clock is unavailable or the key is revoked/expired/not yet valid.
+  bool _deviceKeyUsable(DeviceKeyResponse key, String keyIdHex) {
+    final now = serverClock.effectiveServerNow;
+    if (now == null) {
+      _error = 'Server time unavailable; connect to the network once';
+      return false;
+    }
+    if (!key.isUsableAt(now)) {
+      _error = 'Device key $keyIdHex is revoked, expired, or not yet valid';
+      return false;
+    }
+    return true;
+  }
+
   /// 32-byte public key (hex) for [keyIdHex], from cache or `/devices/keys`.
   Future<String?> _devicePublicKeyHex(String keyIdHex) async {
-    final cached = _deviceKeyHex[keyIdHex];
-    if (cached != null) return cached;
+    final cached = _deviceKeys[keyIdHex];
+    if (cached != null) {
+      if (!_deviceKeyUsable(cached, keyIdHex)) return null;
+      return base64ToHex(cached.publicKeyB64);
+    }
     if (deviceService == null) return null;
     try {
       final key = await deviceService!.getDeviceKey(keyIdHex);
-      final hex = base64ToHex(key.publicKeyB64);
-      _deviceKeyHex[keyIdHex] = hex;
-      return hex;
+      if (!_deviceKeyUsable(key, keyIdHex)) return null;
+      _deviceKeys[keyIdHex] = key;
+      return base64ToHex(key.publicKeyB64);
     } on ApiException catch (e) {
       _error = e.message;
       return null;
@@ -1039,12 +1100,12 @@ class WalletState extends ChangeNotifier {
 
         final issuerHex = await _issuerPublicKeyHex(issuerKeyId);
         if (issuerHex == null) {
-          _error = 'Unknown issuer key $issuerKeyId';
+          _error ??= 'Unknown issuer key $issuerKeyId';
           return false;
         }
         final deviceHex = await _devicePublicKeyHex(senderKeyId);
         if (deviceHex == null) {
-          _error = 'Unknown sender device key $senderKeyId';
+          _error ??= 'Unknown sender device key $senderKeyId';
           return false;
         }
 
@@ -1357,18 +1418,6 @@ class WalletState extends ChangeNotifier {
     );
     notifyListeners();
     return true;
-  }
-
-  // -----------------------------------------------------------------------
-  // Network toggle (demo / offline testing)
-  // -----------------------------------------------------------------------
-
-  bool _isOnline = false;
-  bool get isOnline => _isOnline;
-
-  void toggleNetwork() {
-    _isOnline = !_isOnline;
-    notifyListeners();
   }
 
   // -----------------------------------------------------------------------
