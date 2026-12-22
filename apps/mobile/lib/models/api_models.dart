@@ -322,6 +322,22 @@ class DeviceKeyResponse {
       validTo: _parseRfc3339(json['valid_to']),
     );
   }
+
+  /// Whether this key may verify a payment at [now] (trusted server time).
+  ///
+  /// Mirrors the backend's key rules: revoked keys are never usable, retired
+  /// keys remain usable only inside their bounded overlap window, and
+  /// `valid_from`/`valid_to` are enforced when present. Unknown statuses fail
+  /// closed.
+  bool isUsableAt(DateTime now) {
+    if (status != 'active' && status != 'retired') return false;
+    final utcNow = now.toUtc();
+    final from = validFrom;
+    if (from != null && utcNow.isBefore(from.toUtc())) return false;
+    final to = validTo;
+    if (to != null && !utcNow.isBefore(to.toUtc())) return false;
+    return true;
+  }
 }
 
 DateTime? _parseRfc3339(Object? value) {

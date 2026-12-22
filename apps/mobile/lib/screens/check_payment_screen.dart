@@ -97,15 +97,6 @@ class _CheckPaymentScreenState extends State<CheckPaymentScreen> {
           icon: const Icon(Icons.arrow_back, color: OfpayColors.fg, size: 20),
           onPressed: widget.onDeclined,
         ),
-        title: Row(
-          children: [
-            const Spacer(),
-            Text(
-              widget.walletState.isOnline ? 'Online' : 'No network',
-              style: const TextStyle(color: OfpayColors.muted, fontSize: 11),
-            ),
-          ],
-        ),
       ),
       body: SafeArea(
         child: Padding(

@@ -38,6 +38,12 @@ void main() {
       expect(result, isTrue);
     });
 
+    test('legacy demo payload decodes only in explicit demo mode', () async {
+      final payload = payment(txId: 'tx_demo_decode_001');
+      final decoded = await walletState.readPaymentPayload(payload.encode());
+      expect(decoded?.transactionId, 'tx_demo_decode_001');
+    });
+
     test('payment addressed to another wallet fails verification', () async {
       final payload = payment(
         txId: 'tx_wrong_recipient_001',
@@ -116,6 +122,16 @@ void main() {
 
       expect(await state.verifyIncomingPayment(payload.encode()), isFalse);
       expect(state.error, contains('engine'));
+
+      // Legacy unsigned QR decoding and wallet-card fallback also fail closed.
+      final decoded = await state.readPaymentPayload(payload.encode());
+      expect(decoded, isNull);
+      expect(state.error, contains('engine'));
+      final card = await state.readWalletCard(
+        'OFPAY_RECV:w_real:dev_real:Receiver',
+      );
+      expect(card, isNull);
+
       await expectLater(
         state.createPaymentPayload(
           recipientWallet: 'w_recipient',

@@ -32,13 +32,6 @@ class _RequestAllowanceScreenState extends State<RequestAllowanceScreen> {
   Future<void> _handleRequest() async {
     setState(() => _validationError = null);
 
-    if (!widget.walletState.isOnline) {
-      setState(() {
-        _validationError = 'Go online to request an allowance.';
-      });
-      return;
-    }
-
     final amount = _requestedPesewas;
     if (amount <= Pesewas.zero) {
       setState(() {
@@ -59,7 +52,7 @@ class _RequestAllowanceScreenState extends State<RequestAllowanceScreen> {
       widget.onAllowanceGranted();
     } catch (e) {
       setState(() {
-        _validationError = e.toString();
+        _validationError = widget.walletState.error ?? e.toString();
       });
     }
   }
@@ -67,7 +60,6 @@ class _RequestAllowanceScreenState extends State<RequestAllowanceScreen> {
   @override
   Widget build(BuildContext context) {
     final requested = _requestedPesewas;
-    final isOffline = !widget.walletState.isOnline;
 
     return Scaffold(
       backgroundColor: OfpayColors.bgPage,
@@ -77,18 +69,6 @@ class _RequestAllowanceScreenState extends State<RequestAllowanceScreen> {
         leading: IconButton(
           icon: const Icon(Icons.arrow_back, color: OfpayColors.fg, size: 20),
           onPressed: widget.onCancel,
-        ),
-        title: Row(
-          children: [
-            const Spacer(),
-            Text(
-              widget.walletState.isOnline ? 'Online' : 'No network',
-              style: const TextStyle(
-                color: OfpayColors.muted,
-                fontSize: 11,
-              ),
-            ),
-          ],
         ),
       ),
       body: SafeArea(
@@ -194,14 +174,7 @@ class _RequestAllowanceScreenState extends State<RequestAllowanceScreen> {
                 icon: Icon(Icons.info_outline),
               ),
 
-              if (isOffline) ...[
-                const SizedBox(height: 10),
-                const OfpayAlert(
-                  title: "Go online to request an allowance.",
-                  variant: OfpayAlertVariant.bad,
-                  icon: Icon(Icons.wifi_off),
-                ),
-              ] else if (_validationError != null) ...[
+              if (_validationError != null) ...[
                 const SizedBox(height: 10),
                 OfpayAlert(
                   title: _validationError!,
@@ -213,7 +186,7 @@ class _RequestAllowanceScreenState extends State<RequestAllowanceScreen> {
               const Spacer(),
               OfpayButton(
                 text: 'Request allowance',
-                onPressed: isOffline ? null : () => _handleRequest(),
+                onPressed: () => _handleRequest(),
               ),
               const SizedBox(height: 8),
               OfpayButton(
