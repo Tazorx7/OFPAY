@@ -8,7 +8,7 @@ PRD §19: OFPAY does **not** perform offline consensus. Phones exchange and loca
 
 | Boundary | Trusted for | Not trusted for |
 | --- | --- | --- |
-| Device key store | Signing with the device key (StrongBox preferred; Keystore/software fallback documented as weaker) | Resistance to a rooted device or physical extraction |
+| Device key store | Signing with the device key in the app process (pure-Dart Ed25519, 32-byte seed in `flutter_secure_storage`; hardware-backed StrongBox/Keystore signer documented as an upgrade, not shipped) | Resistance to a rooted device or physical extraction |
 | Mobile app / SQLite | Local verification, pending-queue display, counter persistence | Final settlement, authoritative balance, authoritative time |
 | Axum backend | Balances, reservations, expiry, conflict decisions, chain submission | Nothing — it is the authority but is still audited via events |
 | Besu/QBFT contract | Duplicate `tx_id` registration, event evidence | Validation, balances, privacy |
@@ -30,7 +30,7 @@ Preventive → detective → corrective:
 | Expired allowance or payment | Signed `expires_at`; short-lived validity | **Strict server-time check, no grace** | `EXPIRED` (422); unused reserve auto-released at expiry + contest window unless under review |
 | Clock skew / backdated claim | Device timestamps signed but advisory only | Server time authoritative; batch ordering by `server_received_at` | A backdated `created_at_device` cannot win "first" status |
 | Rolled-back device clock revives expired payment (A4) | `meta.server_time` anchored to a monotonic reference; persisted in SQLite `meta`; `effectiveServerNow` refuses unknown/stale/rolled-back time | `test/server_clock_test.dart` covers rollback and staleness | Offline verify and payment creation refuse: "Server time unavailable; connect to the network once" |
-| Rooted / jailbroken device | StrongBox preferred; software fallback labelled weaker; private key never in Dart (opaque key handles) | None — root status is not reliably detectable on all platforms | Key extraction means full compromise of that device; recovery = new `device_id`/key, admin revocation via `key_id` validity windows |
+| Rooted / jailbroken device | The shipped signer is pure Dart with the seed in `flutter_secure_storage` (readable by the app process); a hardware-backed StrongBox/Keystore signer is not shipped (see limitation 5) | None — root status is not reliably detectable on all platforms | Key extraction means full compromise of that device; recovery = new `device_id`/key, admin revocation via `key_id` validity windows |
 | MITM on API connection | TLS by default; certificate-pinning decision deferred (see below) | None currently | Pinning decision recorded as an open item; no certificate-pinning in MVP |
 | Canonicalisation drift / cross-protocol reuse | One Rust engine owns canonical CBOR; domain strings inside signed bytes; fixed field set; immutable `v1/` vectors | Golden vectors in engine/FFI CI (`cargo test --workspace`), committed and checked for drift | `SCHEMA_UNSUPPORTED` / signature failure; no silent field changes; schema bumps get `v2/` |
 | QR size / scan failure | Raw binary CBOR + compact 8-byte `key_id`; 600 B target / 800 B hard cap at ECC M | Golden-vector size fixture fails CI above target | No multi-frame QR in MVP; a real oversize requires review, not silent field changes |
@@ -47,7 +47,7 @@ Preventive → detective → corrective:
 2. **Rollback/cloning is indistinguishable.** A restored backup with an old counter is rejected by server-side CAS, but the original device and a clone sharing the same key look identical. Recovery re-enrols with a new key; evidence of the old conflict is retained.
 3. **Late conflicts cannot undo chain records.** QBFT finality plus the 5-minute contest window reduce but do not eliminate a conflicting claim arriving after submission. Such claims stay as off-chain evidence; no on-chain reversal exists in MVP.
 4. **Allowances can expire while offline.** Users may hold unusable credentials; UI must show advisory local expiry and authoritative server status after sync.
-5. **Software key storage is extractable on rooted devices.** StrongBox is preferred where supported; the software fallback is documented as weaker.
+5. **Software key storage is extractable on rooted devices.** The shipped client signs with a pure-Dart Ed25519 key held in the app process; the 32-byte seed lives in `flutter_secure_storage` and is readable while signing, so it does not get hardware-backed Keystore/StrongBox isolation. `docs/MOBILE_INTEGRATION.md` §2.3 records the platform-plugin upgrade path.
 6. **Old-key overlap is a real exposure window.** After user rotation, a compromised old key can still authorise against its existing allowances until `min(24h, allowance.expires_at)`. Short allowance lifetimes keep the window small; admin revocation overrides it immediately.
 7. **QR size is a measured metric with a fixed budget (PRD §15).** The QR carries the full signed allowance so the recipient can verify offline; raw CBOR with 8-byte `key_id` targets 600 B, hard cap 800 B at ECC M, verified by golden-vector CI.
 8. **Besu/QBFT gate reaffirmed.** Complexity is accepted for the MVP; DevOps adds initial infrastructure later.

@@ -182,7 +182,7 @@ Rules:
 - `DUPLICATE_TX_DIFFERENT_PAYLOAD` is reported but not turned into a review, and
   conflicts with no accepted transaction on the allowance stay unpersisted.
 
-`chain_status` values: `held`, `submitted`, `confirming`, `confirmed`, `failed`.
+`chain_status` values: `held`, `submitted`, `confirming`, `confirmed`, `failed`, `review`.
 Internal attempt counts and errors are never exposed.
 
 ### 3.3.1 Verify and history

@@ -26,13 +26,18 @@ fi
 cargo audit --deny warnings --ignore RUSTSEC-2026-0543
 
 if have flutter && have dart; then
-  step "Flutter: format, analyze, test"
+  step "Flutter: host engine build, format, analyze, test"
+  cargo build -p payment-engine-ffi --locked
+  engine_lib="$(pwd)/target/debug/libpayment_engine_ffi.so"
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    engine_lib="$(pwd)/target/debug/libpayment_engine_ffi.dylib"
+  fi
   (
     cd apps/mobile
     flutter pub get
     dart format --output=none --set-exit-if-changed .
     flutter analyze --fatal-infos --fatal-warnings
-    flutter test
+    OFPAY_ENGINE_LIB="$engine_lib" flutter test
   )
 else
   step "Flutter: skipped (flutter/dart not installed)"

@@ -109,10 +109,20 @@ jobs:
           key: pub-${{ runner.os }}-flutter-${{ env.FLUTTER_VERSION }}-${{ hashFiles('apps/mobile/pubspec.lock') }}
           restore-keys: |
             pub-${{ runner.os }}-flutter-${{ env.FLUTTER_VERSION }}-
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1 / pinned
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+      - name: Build host payment-engine-ffi
+        working-directory: .
+        run: cargo build -p payment-engine-ffi --locked
       - run: flutter pub get
       - run: dart format --output=none --set-exit-if-changed .
       - run: flutter analyze --fatal-infos --fatal-warnings
-      - run: flutter test
+      - name: Run Flutter tests with the host engine
+        run: flutter test
+        env:
+          OFPAY_ENGINE_LIB: ${{ github.workspace }}/target/debug/libpayment_engine_ffi.so
 
   android-build:
     needs: detect

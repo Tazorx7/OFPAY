@@ -57,7 +57,7 @@ Server-side caps, contest window, backoff schedule, release delay and issuer key
 
 ### 4.1 Enrolment (P0 #2)
 
-Register/login → opaque token → `GET /devices/challenge` → device generates Ed25519 key, signs `domain‖user_id‖challenge‖device_id‖public_key` → `POST /devices` → active key registered. Only public keys reach the server. Key storage prefers Android Keystore/StrongBox with a documented software fallback for devices/emulators without hardware support (P1-3). The Axum service implements this: the nonce is session-scoped, single-use and expires after `OFPAY_CHALLENGE_TTL_SECS`; verification calls `payment-engine`.
+Register/login → opaque token → `GET /devices/challenge` → device generates Ed25519 key, signs `domain‖user_id‖challenge‖device_id‖public_key` → `POST /devices` → active key registered. Only public keys reach the server. The shipped client keeps the 32-byte Ed25519 seed in `flutter_secure_storage` and signs in the app process with pure-Dart Ed25519; a hardware-backed Keystore/StrongBox signer is the documented upgrade path, not shipped (P1-3, `docs/MOBILE_INTEGRATION.md` §2.3). The Axum service implements this: the nonce is session-scoped, single-use and expires after `OFPAY_CHALLENGE_TTL_SECS`; verification calls `payment-engine`.
 
 ### 4.2 Allowance issuance (P0 #5/#8)
 
