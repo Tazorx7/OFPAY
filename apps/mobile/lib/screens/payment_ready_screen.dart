@@ -24,23 +24,6 @@ class PaymentReadyScreen extends StatelessWidget {
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: OfpayColors.bgPage,
-      appBar: AppBar(
-        backgroundColor: OfpayColors.bgPage,
-        elevation: 0,
-        automaticallyImplyLeading: false,
-        title: Row(
-          children: [
-            const Spacer(),
-            Text(
-              walletState.isOnline ? 'Online' : 'No network',
-              style: const TextStyle(
-                color: OfpayColors.muted,
-                fontSize: 11,
-              ),
-            ),
-          ],
-        ),
-      ),
       body: SafeArea(
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),

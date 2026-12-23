@@ -150,8 +150,8 @@ The maps already use the correct field names (`PaymentDto` / `AllowanceDto` in
   `keys` is a list of objects (`key_id` + `public_key_b64`, base64 Ed25519 key), and add
   `chainContext`. `wallet_service.getIssuerKeys()` must return the objects, not strings.
 - `POST /allowances` / `GET /allowances/active` → `AllowanceResponse`:
-  `{ allowance_id (uuid), nonce (b64 32B), max_amount_minor, mode, not_before,
-  expires_at, signature_b64, issuer_key_id (hex 8B) }`.
+  `{ allowance_id (uuid), nonce (b64 32B), max_amount_minor, consumed_minor, mode,
+  not_before, expires_at, signature_b64, issuer_key_id (hex 8B) }`.
 - `GET /devices/keys/{key_id}` (**new**) → `data = { key_id, device_id,
   public_key_b64, status, valid_from, valid_to }`; `404` when unknown. Add a service
   method + model; cache the 32-byte key for offline verify. This is how a recipient gets

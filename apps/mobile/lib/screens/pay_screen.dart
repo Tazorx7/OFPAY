@@ -49,11 +49,17 @@ class _PayScreenState extends State<PayScreen> {
   void _validateAndContinue() {
     setState(() => _errorMessage = null);
 
-    final allowance = widget.walletState.allowance;
-    if (allowance.isExpired) {
+    if (widget.walletState.isExpired) {
       setState(() {
         _errorMessage =
             "Your offline allowance has expired. Request a new one when you're online.";
+      });
+      return;
+    }
+
+    if (widget.walletState.isAllowanceNotYetValid) {
+      setState(() {
+        _errorMessage = 'Your offline allowance is not valid yet.';
       });
       return;
     }
@@ -66,10 +72,10 @@ class _PayScreenState extends State<PayScreen> {
       return;
     }
 
-    if (amount > allowance.availableAmount) {
+    final spendError = widget.walletState.paymentErrorForAmount(amount);
+    if (spendError != null) {
       setState(() {
-        _errorMessage =
-            "That is more than your ${allowance.availableAmount.formatGhs()} offline allowance.";
+        _errorMessage = spendError;
       });
       return;
     }
@@ -94,18 +100,6 @@ class _PayScreenState extends State<PayScreen> {
         leading: IconButton(
           icon: const Icon(Icons.arrow_back, color: OfpayColors.fg, size: 20),
           onPressed: widget.onCancel,
-        ),
-        title: Row(
-          children: [
-            const Spacer(),
-            Text(
-              widget.walletState.isOnline ? 'Online' : 'No network',
-              style: const TextStyle(
-                color: OfpayColors.muted,
-                fontSize: 11,
-              ),
-            ),
-          ],
         ),
       ),
       body: SafeArea(
@@ -215,13 +209,6 @@ class _PayScreenState extends State<PayScreen> {
                 ),
               ),
               const SizedBox(height: 12),
-
-              if (!widget.walletState.isOnline)
-                const OfpayAlert(
-                  title: "You're offline",
-                  body: 'You can still send this payment.',
-                  icon: Icon(Icons.info_outline),
-                ),
 
               if (_errorMessage != null) ...[
                 const SizedBox(height: 10),
