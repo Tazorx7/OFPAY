@@ -42,6 +42,9 @@ pub struct AllowanceResponse {
     /// Standard base64 of the 32-byte nonce.
     pub nonce: String,
     pub max_amount_minor: u64,
+    /// Server-side consumed total in pesewas (0 on a fresh allowance).
+    #[serde(default)]
+    pub consumed_minor: u64,
     pub mode: String,
     pub not_before: i64,
     pub expires_at: i64,
@@ -277,6 +280,7 @@ pub async fn issue(
         allowance_id,
         nonce: STANDARD.encode(nonce),
         max_amount_minor: capped,
+        consumed_minor: 0,
         mode: "multi_spend".to_owned(),
         not_before,
         expires_at,
@@ -313,8 +317,8 @@ pub async fn active(
     };
 
     let rows = sqlx_core::query::query(
-        "SELECT a.allowance_id, a.nonce, a.max_amount_minor, a.mode, \
-                a.not_before, a.expires_at, a.signature, a.issuer_key_id \
+        "SELECT a.allowance_id, a.nonce, a.max_amount_minor, a.consumed_minor, \
+                a.mode, a.not_before, a.expires_at, a.signature, a.issuer_key_id \
          FROM offline_allowances a \
          JOIN wallets w ON w.id = a.wallet_id \
          WHERE w.user_id = $1 \
@@ -334,6 +338,9 @@ pub async fn active(
         let max_amount_minor: i64 = row
             .try_get("max_amount_minor")
             .map_err(|_| ApiError::internal("could not read an allowance"))?;
+        let consumed_minor: i64 = row
+            .try_get("consumed_minor")
+            .map_err(|_| ApiError::internal("could not read an allowance"))?;
         let nonce: Vec<u8> = row
             .try_get("nonce")
             .map_err(|_| ApiError::internal("could not read an allowance"))?;
@@ -351,6 +358,8 @@ pub async fn active(
             nonce: STANDARD.encode(nonce),
             max_amount_minor: u64::try_from(max_amount_minor)
                 .map_err(|_| ApiError::internal("stored allowance amount is negative"))?,
+            consumed_minor: u64::try_from(consumed_minor)
+                .map_err(|_| ApiError::internal("stored consumed amount is negative"))?,
             mode: row
                 .try_get("mode")
                 .map_err(|_| ApiError::internal("could not read an allowance"))?,

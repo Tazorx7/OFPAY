@@ -58,6 +58,10 @@ class DeviceSigner {
     return derived;
   }
 
+  /// The stored Ed25519 public key, or null when no key exists yet. Never
+  /// generates or replaces key material.
+  Future<String?> readPublicKeyHex() => storage.read(key: _publicKeyKey);
+
   /// Sign arbitrary bytes with the device key. Returns a 64-byte signature
   /// (hex), which is what `ofpay_*_signature_hex` fields expect.
   Future<String> sign(Uint8List bytes) async {

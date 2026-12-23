@@ -53,7 +53,48 @@ class OfflineAllowance {
     return (availableAmount.amount / maxAmount.amount).clamp(0.0, 1.0);
   }
 
-  bool get isExpired => DateTime.now().isAfter(expiry);
+  bool isExpiredAt(int nowSeconds) => nowSeconds >= expiresAtSeconds;
+
+  /// True before the allowance's signed `not_before` timestamp.
+  bool isNotYetValidAt(int nowSeconds) => nowSeconds < notBefore;
+
+  /// Unix seconds a payment created at [nowSeconds] may remain valid: one
+  /// hour, capped at the allowance expiry so a payment never outlives it.
+  int paymentExpiresAt(int nowSeconds) {
+    final normalExpiry = nowSeconds + 3600;
+    return normalExpiry < expiresAtSeconds ? normalExpiry : expiresAtSeconds;
+  }
+
+  /// Returns why this allowance cannot spend [amountMinor] at [nowSeconds], or
+  /// null when the spend is allowed.
+  ///
+  /// Mirrors the engine/backend rules: signed allowance present, `not_before`
+  /// reached, not expired, single-use allowances spent at most once, and the
+  /// amount within the remaining cap.
+  String? validateSpend({
+    required int amountMinor,
+    required int nowSeconds,
+  }) {
+    if (amountMinor <= 0) {
+      return 'Payment amount must be greater than zero.';
+    }
+    if (!isSigned) {
+      return 'No signed offline allowance is available.';
+    }
+    if (isNotYetValidAt(nowSeconds)) {
+      return 'Your offline allowance is not valid yet.';
+    }
+    if (isExpiredAt(nowSeconds)) {
+      return "Your offline allowance has expired. Request a new one when you're online.";
+    }
+    if (mode == 'single_use' && spentAmount.amount > 0) {
+      return 'This single-use offline allowance has already been spent.';
+    }
+    if (amountMinor > availableAmount.amount) {
+      return 'That is more than your ${availableAmount.formatGhs()} offline allowance.';
+    }
+    return null;
+  }
 
   /// Unix seconds of [expiry].
   int get expiresAtSeconds => expiry.millisecondsSinceEpoch ~/ 1000;

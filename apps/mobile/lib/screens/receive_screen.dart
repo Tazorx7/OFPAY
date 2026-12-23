@@ -8,9 +8,7 @@ import '../widgets/ofpay_button.dart';
 import '../widgets/ofpay_card.dart';
 import '../widgets/ofpay_qr_view.dart';
 
-enum _ReceiveState { normal, cameraDenied, unreadableCode }
-
-class ReceiveScreen extends StatefulWidget {
+class ReceiveScreen extends StatelessWidget {
   final WalletState walletState;
   final VoidCallback onScanPaymentCode;
   final VoidCallback onCancel;
@@ -23,23 +21,20 @@ class ReceiveScreen extends StatefulWidget {
   });
 
   @override
-  State<ReceiveScreen> createState() => _ReceiveScreenState();
-}
-
-class _ReceiveScreenState extends State<ReceiveScreen> {
-  _ReceiveState _state = _ReceiveState.normal;
-
-  @override
   Widget build(BuildContext context) {
-    // The wallet card is the signed `OFPAYW1` payload built after enrolment;
-    // the unsigned fallback only covers the pre-enrolment/demo state.
-    final payload = widget.walletState.walletCard ??
-        RecipientQrPayload(
-          walletId: widget.walletState.walletId ?? '',
-          deviceId: widget.walletState.deviceId,
-          recipientName: widget.walletState.userName,
-        );
-    final isNormal = _state == _ReceiveState.normal;
+    // The wallet card is the signed `OFPAYW1` payload built after enrolment.
+    // The legacy unsigned `OFPAY_RECV:` fallback is only allowed in explicit
+    // demo mode; a production build shows why no signed card exists instead of
+    // publishing an unauthenticated QR.
+    final signedCard = walletState.walletCard;
+    final unsignedDemoCard = walletState.demoMode
+        ? RecipientQrPayload(
+            walletId: walletState.walletId ?? '',
+            deviceId: walletState.deviceId,
+            recipientName: walletState.userName,
+          )
+        : null;
+    final payload = signedCard ?? unsignedDemoCard;
 
     return Scaffold(
       backgroundColor: OfpayColors.bgPage,
@@ -48,16 +43,7 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
         elevation: 0,
         leading: IconButton(
           icon: const Icon(Icons.arrow_back, color: OfpayColors.fg, size: 20),
-          onPressed: widget.onCancel,
-        ),
-        title: Row(
-          children: [
-            const Spacer(),
-            Text(
-              widget.walletState.isOnline ? 'Online' : 'No network',
-              style: const TextStyle(color: OfpayColors.muted, fontSize: 11),
-            ),
-          ],
+          onPressed: onCancel,
         ),
       ),
       body: SafeArea(
@@ -81,64 +67,52 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
               ),
               const SizedBox(height: 16),
 
-              // QR Code Card
-              OfpayCard(
-                padding: const EdgeInsets.symmetric(
-                  vertical: 20,
-                  horizontal: 16,
+              // QR Code Card (signed card or demo-only unsigned fallback)
+              if (payload != null)
+                OfpayCard(
+                  padding: const EdgeInsets.symmetric(
+                    vertical: 20,
+                    horizontal: 16,
+                  ),
+                  child: Column(
+                    children: [
+                      Center(
+                        child: OfpayQrView(
+                          qrHex: payload.qrHex,
+                          fallbackData: payload.encode(),
+                          size: 220,
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      Text(
+                        walletState.userName,
+                        style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.bold,
+                          color: OfpayColors.fg,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        payload.shortenedId,
+                        style: const TextStyle(
+                          fontFamily: 'monospace',
+                          fontSize: 10,
+                          color: OfpayColors.muted,
+                        ),
+                      ),
+                    ],
+                  ),
+                )
+              else
+                OfpayAlert(
+                  title: 'Wallet code unavailable',
+                  body: walletState.walletCardError ??
+                      'This device is not enrolled yet. Connect to OFPAY to create a signed wallet code.',
+                  variant: OfpayAlertVariant.bad,
+                  icon: const Icon(Icons.lock_outline),
                 ),
-                child: Column(
-                  children: [
-                    Center(
-                      child: OfpayQrView(
-                        qrHex: payload.qrHex,
-                        fallbackData: payload.encode(),
-                        size: 220,
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    Text(
-                      widget.walletState.userName,
-                      style: const TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.bold,
-                        color: OfpayColors.fg,
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      payload.shortenedId,
-                      style: const TextStyle(
-                        fontFamily: 'monospace',
-                        fontSize: 10,
-                        color: OfpayColors.muted,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
               const SizedBox(height: 12),
-
-              // Camera access denied state
-              if (_state == _ReceiveState.cameraDenied) ...[
-                const OfpayAlert(
-                  title: 'Allow camera access to scan payment codes.',
-                  variant: OfpayAlertVariant.bad,
-                  icon: Icon(Icons.camera_alt_outlined),
-                ),
-                const SizedBox(height: 12),
-              ],
-
-              // Unreadable code state
-              if (_state == _ReceiveState.unreadableCode) ...[
-                const OfpayAlert(
-                  title:
-                      "That code isn't a valid payment code. Ask the sender to show it again.",
-                  variant: OfpayAlertVariant.bad,
-                  icon: Icon(Icons.qr_code_2_outlined),
-                ),
-                const SizedBox(height: 12),
-              ],
 
               const Text(
                 'After the sender confirms, scan their payment code.',
@@ -151,60 +125,15 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
               ),
 
               const Spacer(),
-
-              // State simulation toggles (demo only)
-              if (isNormal) ...[
-                Row(
-                  children: [
-                    Switch(
-                      value: _state == _ReceiveState.cameraDenied,
-                      onChanged: (_) =>
-                          setState(() => _state = _ReceiveState.cameraDenied),
-                    ),
-                    const SizedBox(width: 8),
-                    const Expanded(
-                      child: Text(
-                        'Simulate camera access denied',
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: OfpayColors.muted,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 6),
-                Row(
-                  children: [
-                    Switch(
-                      value: _state == _ReceiveState.unreadableCode,
-                      onChanged: (_) =>
-                          setState(() => _state = _ReceiveState.unreadableCode),
-                    ),
-                    const SizedBox(width: 8),
-                    const Expanded(
-                      child: Text(
-                        'Simulate unreadable code',
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: OfpayColors.muted,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 12),
-              ],
-
               OfpayButton(
                 text: 'Scan payment code',
-                onPressed: widget.onScanPaymentCode,
+                onPressed: onScanPaymentCode,
               ),
               const SizedBox(height: 8),
               OfpayButton(
                 text: 'Cancel',
                 variant: OfpayButtonVariant.ghost,
-                onPressed: widget.onCancel,
+                onPressed: onCancel,
               ),
             ],
           ),
