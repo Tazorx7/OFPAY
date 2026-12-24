@@ -94,24 +94,39 @@ pub async fn add(
         .begin()
         .await
         .map_err(|error| ApiError::from_db(error, "begin add admin"))?;
+    // Serialise the active-admin set with concurrent remove/add transactions so
+    // the last-admin count and the subsequent mutation cannot interleave.
+    sqlx_core::query::query("LOCK TABLE admins IN SHARE ROW EXCLUSIVE MODE")
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| ApiError::from_db(error, "lock admins for add"))?;
 
     let target = resolve_user(&mut transaction, &request).await?;
-    let row =
-        sqlx_core::query::query("SELECT user_id, status FROM admins WHERE user_id = $1 FOR UPDATE")
-            .bind(target.user_id)
-            .fetch_optional(&mut *transaction)
-            .await
-            .map_err(|error| ApiError::from_db(error, "read admin row"))?;
+    let row = sqlx_core::query::query(
+        "SELECT user_id, status, github_login FROM admins WHERE user_id = $1 FOR UPDATE",
+    )
+    .bind(target.user_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::from_db(error, "read admin row"))?;
 
-    let already_active = row.as_ref().is_some_and(|row| {
-        row.try_get::<String, _>("status")
-            .is_ok_and(|status| status == "active")
-    });
-    if already_active {
+    let row_status = row
+        .as_ref()
+        .map(|row| {
+            row.try_get::<String, _>("status")
+                .map_err(|_| ApiError::internal("could not read the admin row"))
+        })
+        .transpose()?;
+    if row_status.as_deref() == Some("active") {
+        let github_login: Option<String> = row
+            .as_ref()
+            .expect("active row exists")
+            .try_get("github_login")
+            .map_err(|_| ApiError::internal("could not read the admin row"))?;
         return Ok(ok(AdminResponse {
             user_id: target.user_id,
             phone_e164: target.phone_e164,
-            github_login: target.github_login,
+            github_login,
             status: "active",
         }));
     }
@@ -120,8 +135,7 @@ pub async fn add(
         .github_login
         .as_deref()
         .map(str::trim)
-        .filter(|login| !login.is_empty())
-        .or(target.github_login.as_deref());
+        .filter(|login| !login.is_empty());
 
     if row.is_some() {
         sqlx_core::query::query(
@@ -156,6 +170,14 @@ pub async fn add(
         github_login,
     )
     .await?;
+    let persisted = sqlx_core::query::query("SELECT github_login FROM admins WHERE user_id = $1")
+        .bind(target.user_id)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(|error| ApiError::from_db(error, "read added admin row"))?;
+    let persisted_github_login: Option<String> = persisted
+        .try_get("github_login")
+        .map_err(|_| ApiError::internal("could not read the admin row"))?;
     transaction
         .commit()
         .await
@@ -164,7 +186,7 @@ pub async fn add(
     Ok(created(AdminResponse {
         user_id: target.user_id,
         phone_e164: target.phone_e164,
-        github_login: github_login.map(str::to_owned),
+        github_login: persisted_github_login,
         status: "active",
     }))
 }
@@ -185,9 +207,15 @@ pub async fn remove(
         .begin()
         .await
         .map_err(|error| ApiError::from_db(error, "begin remove admin"))?;
+    // Serialise the active-admin set: two concurrent removals must not both
+    // count two active admins and then remove the last two.
+    sqlx_core::query::query("LOCK TABLE admins IN SHARE ROW EXCLUSIVE MODE")
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| ApiError::from_db(error, "lock admins for remove"))?;
 
     let row = sqlx_core::query::query(
-        "SELECT phone_e164, status FROM admins \
+        "SELECT phone_e164, admins.status, admins.github_login FROM admins \
          JOIN users ON users.id = admins.user_id \
          WHERE admins.user_id = $1 FOR UPDATE OF admins",
     )
@@ -245,7 +273,9 @@ pub async fn remove(
         phone_e164: row
             .try_get("phone_e164")
             .map_err(|_| ApiError::internal("could not read the admin row"))?,
-        github_login: None,
+        github_login: row
+            .try_get("github_login")
+            .map_err(|_| ApiError::internal("could not read the admin row"))?,
         status: "removed",
     }))
 }
@@ -253,7 +283,6 @@ pub async fn remove(
 struct AdminTarget {
     user_id: Uuid,
     phone_e164: String,
-    github_login: Option<String>,
 }
 
 async fn resolve_user(
@@ -289,7 +318,6 @@ async fn resolve_user(
         phone_e164: row
             .try_get("phone_e164")
             .map_err(|_| ApiError::internal("could not read the user"))?,
-        github_login: None,
     })
 }
 

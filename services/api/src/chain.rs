@@ -20,17 +20,15 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::Full;
 use hyper::Request;
 use hyper::Uri;
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::client::legacy::Client;
-use hyper_util::rt::TokioExecutor;
 use k256::ecdsa::SigningKey;
 use serde_json::{json, Value};
 use sha3::{Digest, Keccak256};
 use sqlx_core::row::Row;
 use sqlx_postgres::{PgConnection, PgPool};
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::config::{ChainConfig, SignerKeySource};
@@ -50,6 +48,11 @@ pub const BACKOFF_SECS: [i64; 5] = [10, 60, 300, 900, 3_600];
 pub const MAX_ATTEMPTS: i32 = 5;
 /// How often a failed client connection is retried by the service binary.
 const CONNECT_RETRY: Duration = Duration::from_secs(30);
+/// Deadline for one JSON-RPC request, including reading the response body.
+const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upper bound on a JSON-RPC response (the audit's `eth_getLogs` is the largest
+/// legitimate payload).
+pub const MAX_RPC_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 /// What the notary accepted for one submission.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -372,30 +375,45 @@ async fn poll_submitted<C: ChainClient>(
             Ok(())
         }
         Some(receipt) if !receipt.success => {
-            if client.is_registered(&claim.tx_id).await.unwrap_or(false) {
-                settle(
-                    pool,
-                    client.chain_id(),
-                    &claim.tx_id,
-                    None,
-                    None,
-                    Some("duplicate_revert"),
-                )
-                .await
-            } else {
-                record_failure(
-                    pool,
-                    claim,
-                    &ChainError::Rpc {
-                        method: "eth_getTransactionReceipt".to_owned(),
-                        code: 0,
-                        message: format!(
-                            "transaction {} reverted in block {}",
-                            receipt.transaction_hash, receipt.block_number
-                        ),
-                    },
-                )
-                .await
+            // A revert can also mean the exact tx_id was already registered by
+            // another transaction. If that lookup fails, retry later instead
+            // of treating the malformed/failed answer as "not registered".
+            match client.is_registered(&claim.tx_id).await {
+                Ok(true) => {
+                    settle(
+                        pool,
+                        client.chain_id(),
+                        &claim.tx_id,
+                        None,
+                        None,
+                        Some("duplicate_revert"),
+                    )
+                    .await
+                }
+                Ok(false) => {
+                    record_failure(
+                        pool,
+                        claim,
+                        &ChainError::Rpc {
+                            method: "eth_getTransactionReceipt".to_owned(),
+                            code: 0,
+                            message: format!(
+                                "transaction {} reverted in block {}",
+                                receipt.transaction_hash, receipt.block_number
+                            ),
+                        },
+                    )
+                    .await
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        tx_id = %claim.tx_id,
+                        %error,
+                        "isRegistered lookup after a reverted receipt failed"
+                    );
+                    reschedule_poll(pool, &claim.tx_id).await?;
+                    Ok(())
+                }
             }
         }
         Some(receipt) => {
@@ -847,13 +865,16 @@ pub async fn resolve_signer(config: &ChainConfig) -> Result<SigningKey, ChainErr
 /// retried; an invalid configuration (unreadable Vault path, rejected token,
 /// signer-address mismatch) is permanent, so the worker stops with an error
 /// instead of looping forever.
-pub async fn run(pool: PgPool, config: ChainConfig) {
+pub async fn run(pool: PgPool, config: ChainConfig, mut shutdown: watch::Receiver<bool>) {
     let confirmations = config.confirmations;
     let audit_period =
         (config.audit_interval_secs > 0).then(|| Duration::from_secs(config.audit_interval_secs));
     let checkpoint_period = (config.checkpoint_interval_secs > 0)
         .then(|| Duration::from_secs(config.checkpoint_interval_secs));
     let client = loop {
+        if *shutdown.borrow() {
+            return;
+        }
         match BesuClient::connect(&config).await {
             Ok(client) => break client,
             Err(error @ (ChainError::Config(_) | ChainError::Signing(_))) => {
@@ -862,7 +883,14 @@ pub async fn run(pool: PgPool, config: ChainConfig) {
             }
             Err(error) => {
                 tracing::warn!(%error, "chain worker cannot connect; retrying");
-                tokio::time::sleep(CONNECT_RETRY).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(CONNECT_RETRY) => {}
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            return;
+                        }
+                    }
+                }
             }
         }
     };
@@ -874,7 +902,18 @@ pub async fn run(pool: PgPool, config: ChainConfig) {
     // run on the configured period (or never when it is `0`).
     let mut next_checkpoint = checkpoint_period.map(|_| tokio::time::Instant::now());
     loop {
-        ticker.tick().await;
+        if *shutdown.borrow() {
+            break;
+        }
+        let ticked = tokio::select! {
+            _ = ticker.tick() => true,
+            changed = shutdown.changed() => {
+                !(changed.is_err() || *shutdown.borrow())
+            }
+        };
+        if !ticked {
+            break;
+        }
         match run_once(&pool, &client, confirmations, WORKER_BATCH_LIMIT).await {
             Ok(0) => {}
             Ok(processed) => tracing::info!(processed, "processed chain outbox rows"),
@@ -934,7 +973,7 @@ pub async fn run(pool: PgPool, config: ChainConfig) {
 /// deployments) to `registerTransaction(bytes32)`.
 pub struct BesuClient {
     uri: Uri,
-    http: Client<HttpConnector, Full<Bytes>>,
+    http: crate::transport::HttpClient,
     signer: SigningKey,
     address: [u8; 20],
     notary: [u8; 20],
@@ -949,15 +988,34 @@ impl BesuClient {
             .rpc_url
             .parse()
             .map_err(|_| ChainError::Config("BESU_RPC_URL is not a URI".to_owned()))?;
-        if !matches!(uri.scheme_str(), Some("http" | "https")) || uri.authority().is_none() {
+        if uri.authority().is_none() || uri.host().is_none() {
             return Err(ChainError::Config(
                 "BESU_RPC_URL must be an absolute http(s) URL".to_owned(),
             ));
         }
+        match uri.scheme_str() {
+            Some("https") => {}
+            Some("http") if crate::transport::is_loopback(&uri) => {}
+            Some("http") => {
+                return Err(ChainError::Config(
+                    "BESU_RPC_URL must use https:// or loopback http://; remote plaintext HTTP \
+                     is refused"
+                        .to_owned(),
+                ))
+            }
+            _ => {
+                return Err(ChainError::Config(
+                    "BESU_RPC_URL must be an absolute http(s) URL".to_owned(),
+                ))
+            }
+        }
 
         let signer = resolve_signer(config).await?;
         let address = address_of(&signer);
-        let http = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+        let http =
+            crate::transport::build_client(crate::transport::CONNECT_TIMEOUT).map_err(|error| {
+                ChainError::Config(format!("could not initialise RPC HTTP client: {error}"))
+            })?;
 
         let mut client = Self {
             uri,
@@ -993,18 +1051,10 @@ impl BesuClient {
             .body(Full::new(Bytes::from(payload.to_string())))
             .map_err(|error| ChainError::Transport(error.to_string()))?;
 
-        let response = self
-            .http
-            .request(request)
-            .await
-            .map_err(|error| ChainError::Transport(error.to_string()))?;
-        let status = response.status();
-        let bytes = response
-            .into_body()
-            .collect()
-            .await
-            .map_err(|error| ChainError::Transport(error.to_string()))?
-            .to_bytes();
+        let (status, bytes) =
+            crate::transport::send(&self.http, request, RPC_TIMEOUT, MAX_RPC_RESPONSE_BYTES)
+                .await
+                .map_err(|error| ChainError::Transport(format!("{method}: {error}")))?;
         if !status.is_success() {
             return Err(ChainError::Transport(format!(
                 "HTTP {status}: {}",
@@ -1162,8 +1212,7 @@ impl BesuClient {
         let raw = value
             .as_str()
             .ok_or_else(|| ChainError::Transport("eth_call returned no data".to_owned()))?;
-        let raw = raw.strip_prefix("0x").unwrap_or(raw);
-        Ok(u128::from_str_radix(raw, 16).unwrap_or(0) != 0)
+        parse_bool_word(raw)
     }
 
     /// Reads every retained `TransactionRegistered` log for the notary.
@@ -1392,6 +1441,24 @@ fn checkpoint_hash_bytes(checkpoint_hash: &str) -> Result<[u8; 32], ChainError> 
     Ok(bytes)
 }
 
+/// Parses the single ABI-encoded `bool` word returned by `eth_call`.
+///
+/// A valid response is exactly `0x` followed by 64 hex digits; anything else
+/// is a transport/decoding failure, never silently treated as `false`.
+fn parse_bool_word(raw: &str) -> Result<bool, ChainError> {
+    let hex = raw.strip_prefix("0x").ok_or_else(|| {
+        ChainError::Transport("eth_call result is missing the 0x prefix".to_owned())
+    })?;
+    if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(ChainError::Transport(
+            "eth_call result is not a 32-byte hex word".to_owned(),
+        ));
+    }
+    let bytes = hex::decode(hex)
+        .map_err(|_| ChainError::Transport("eth_call result is not hex".to_owned()))?;
+    Ok(bytes.iter().any(|byte| *byte != 0))
+}
+
 /// ABI-encodes an unsigned integer as one 32-byte word (left padded).
 fn abi_uint(value: u128) -> [u8; 32] {
     let mut out = [0u8; 32];
@@ -1600,6 +1667,25 @@ mod tests {
     }
 
     #[test]
+    fn bool_words_require_an_exact_32_byte_hex_result() {
+        let zero = format!("0x{}", "0".repeat(64));
+        let one = format!("0x{}01", "0".repeat(62));
+        assert!(!parse_bool_word(&zero).expect("zero bool"));
+        assert!(parse_bool_word(&one).expect("one bool"));
+
+        for malformed in [
+            "0".repeat(64),
+            format!("0x{}", "0".repeat(63)),
+            format!("0x{}", "0".repeat(64) + "00"),
+            format!("0x{}", "g".repeat(64)),
+            String::new(),
+        ] {
+            let error = parse_bool_word(&malformed).expect_err("malformed bool word");
+            assert!(matches!(error, ChainError::Transport(_)), "{error}");
+        }
+    }
+
+    #[test]
     fn rlp_encodes_small_and_long_byte_strings() {
         assert_eq!(rlp_bytes(b""), vec![0x80]);
         assert_eq!(rlp_bytes(&[0x01]), vec![0x01]);
@@ -1621,6 +1707,27 @@ mod tests {
             audit_interval_secs: 300,
             checkpoint_interval_secs: 900,
         }
+    }
+
+    #[tokio::test]
+    async fn connect_refuses_remote_plaintext_and_unsupported_rpc_schemes() {
+        let key = signer("59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d");
+
+        let mut config = inline_config(&key, None);
+        config.rpc_url = "http://rpc.example:8545".to_owned();
+        let error = match BesuClient::connect(&config).await {
+            Ok(_) => panic!("remote plaintext rpc should be refused"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, ChainError::Config(_)), "{error}");
+        assert!(error.to_string().contains("https://"), "{error}");
+
+        config.rpc_url = "ws://127.0.0.1:8545".to_owned();
+        let error = match BesuClient::connect(&config).await {
+            Ok(_) => panic!("unsupported scheme should be refused"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, ChainError::Config(_)), "{error}");
     }
 
     #[tokio::test]

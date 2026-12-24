@@ -35,7 +35,10 @@ Every response is `{ "data" | "error", "meta": { "request_id", "server_time" } }
 and carries the same `x-request-id` header.
 
 The binary also starts the allowance reserve-release scan every 30 s (§4.8 of
-[`docs/architecture.md`](../../docs/architecture.md)). When `BESU_RPC_URL` and
+[`docs/architecture.md`](../../docs/architecture.md)); a row that persistently
+fails an invariant check is quarantined (`release_failed_at`/`release_error`)
+with one `allowance_release_failed` event so it cannot starve later allowances
+(clear `release_failed_at` after fixing the data to retry). When `BESU_RPC_URL` and
 `OFPAY_NOTARY_ADDRESS` are set together with one signer source it starts the
 chain worker too (§4.7): it submits held outbox rows to the notary and settles
 each payment on confirmation. It also runs the DB↔chain integrity audit every
@@ -45,7 +48,9 @@ demand. Every `OFPAY_CHAIN_CHECKPOINT_INTERVAL_SECS` (default 900; `0` disables
 it) it anchors the reconciled `tx_id` set on the notary as a linked checkpoint;
 `GET /blockchain/checkpoints` lists them. Without a complete chain configuration
 (RPC, notary and one signer source) the worker stays off and the service logs a
-warning.
+warning. It also sweeps expired idempotency records, sessions and device
+challenges hourly. On `SIGINT`/`SIGTERM` the server drains in-flight HTTP
+requests and stops every background worker (waiting up to 15 s per task).
 
 ### Signer key
 
@@ -63,8 +68,11 @@ that key is a production secret. It comes from one of two places:
   hex key, as in [`blockchain/README.md`](../../blockchain/README.md).
 
 Setting both is a startup error. Set `BACKEND_SIGNER_ADDRESS` to have the worker
-refuse a key that does not derive the expected address. Reach Vault over
-loopback or through a Vault Agent — the API has no TLS client for it.
+refuse a key that does not derive the expected address. Reach Vault over HTTPS
+with certificate validation, or plain HTTP on loopback (a local Vault or Vault
+Agent sidecar). Plain HTTP to a remote Vault is refused unless
+`OFPAY_VAULT_ALLOW_INSECURE_HTTP=true`; Vault requests time out after 10 s and
+responses are capped at 64 KiB.
 
 Provisioning on a KV v2 mount called `secret/`:
 
@@ -98,7 +106,7 @@ export OFPAY_CHAIN_CONTEXT=ofpay-devnet # must match signed payments
 export OFPAY_INITIAL_ADMINS='+233...;login=Tazorx7' # optional bootstrap
 # Chain worker (optional). Pick one signer source:
 export BACKEND_SIGNER_PRIVATE_KEY='0x...'   # local development only
-# export OFPAY_VAULT_ADDR=http://127.0.0.1:8200
+# export OFPAY_VAULT_ADDR=https://vault.example:8200  # or http://127.0.0.1:8200 on loopback
 # export OFPAY_VAULT_TOKEN_FILE=/run/secrets/vault-token   # or OFPAY_VAULT_TOKEN / AppRole
 # export BACKEND_SIGNER_ADDRESS=0x...        # optional expected signer
 cargo run -p ofpay-api
@@ -157,8 +165,8 @@ covers generating the network and deploying the contract.
 
 The Vault client is covered without a Vault server: unit tests serve KV v1/v2 and
 AppRole responses from an in-process HTTP server, including the terminal vs
-retryable classification. One opt-in test reads a real Vault; the setup is in
-`tests/vault_live.rs`:
+retryable classification, remote plaintext opt-in and the response-size cap.
+One opt-in test reads a real Vault; the setup is in `tests/vault_live.rs`:
 
 ```bash
 cargo test -p ofpay-api --test vault_live -- --ignored live_
