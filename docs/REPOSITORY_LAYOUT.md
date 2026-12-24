@@ -41,8 +41,6 @@ ofpay/
 │   ├── integration/                   # E (planned)
 │   ├── security/                      # E (planned)
 │   └── performance/                   # E (planned)
-├── infrastructure/                    # DevOps (planned)
-│   └── ci/                            # DevOps — compose/CI support
 ├── scripts/                           # C + DevOps — ci-local.sh
 └── .github/                           # governance
     └── workflows/                     # DevOps — required ci-gate checks + weekly audit
@@ -58,7 +56,7 @@ Root-level files (`README.md`, `LICENSE`, `.gitignore`, `.env.example`, `Cargo.t
 4. **`.github/workflows/` is DevOps-owned.** Do not weaken `ci-gate` or the weekly scheduled audit.
 5. **Every feature branch starts from `master`; PRs target `master`.** `main` moves only via a promotion PR.
 6. CODEOWNERS requires an owner review on every PR and is folder-routed where it matters:
-   `.github/` and `/infrastructure/` can only be approved by `@Neequaye279` or `@Tazorx7`, and
+   `.github/` can only be approved by `@Neequaye279` or `@Tazorx7`, and
    `CODEOWNERS` itself needs one of its listed owners. Everything else is approved by any
    listed owner, which keeps an owner-authored PR from being blocked by the
    no-self-approval rule.

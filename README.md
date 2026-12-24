@@ -64,9 +64,13 @@ Flutter (from `apps/mobile`):
 ```bash
 flutter pub get
 dart format --output=none --set-exit-if-changed .
-flutter analyze --no-fatal-infos --no-fatal-warnings
-flutter test
+flutter analyze --fatal-infos --fatal-warnings
+OFPAY_ENGINE_LIB=$PWD/../../target/debug/libpayment_engine_ffi.so flutter test
 ```
+
+Build the host engine first (`cargo build -p payment-engine-ffi --locked` from the
+repository root) so the FFI-backed tests execute instead of skipping; see
+[`apps/mobile/README.md`](apps/mobile/README.md).
 
 ## Docs
 

@@ -1,0 +1,34 @@
+version: 2
+
+updates:
+  # Rust workspace and service crates.
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+
+  # Keep the SHA-pinned workflow actions current.
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+
+  # Flutter/Dart packages.
+  - package-ecosystem: pub
+    directory: "/apps/mobile"
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+
+  # Android Gradle plugin and wrapper dependencies.
+  - package-ecosystem: gradle
+    directory: "/apps/mobile/android"
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5

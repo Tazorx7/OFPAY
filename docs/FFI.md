@@ -417,8 +417,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 CI (`.github/workflows/ci.yml`) runs the same on every PR; `ci-gate` is required on
-`main` and `master`. `tests/vectors/v1/` is frozen — only the engine generator writes it,
-and a schema bump creates `v2/`.
+`main` and `master`. The `flutter` job also builds the host `payment-engine-ffi` library
+(`cargo build -p payment-engine-ffi --locked`) and sets `OFPAY_ENGINE_LIB` so
+`apps/mobile/test/engine_ffi_test.dart` executes instead of skipping. `tests/vectors/v1/`
+is frozen — only the engine generator writes it, and a schema bump creates `v2/`.
 
 ## 9. Versioning
 

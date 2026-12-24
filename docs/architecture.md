@@ -13,7 +13,7 @@
 | `database/` | SQL migrations and seeds. **Implemented:** `0001_core_auth` (`users`, `wallets`, `sessions`), `0002_devices` (`devices`, `device_public_keys`, `device_challenges`), `0003_allowances` (`offline_allowances`), `0004_idempotency` (`idempotency_keys`), `0005_admins` (`admins`, `admin_events`), `0006_transactions` (`transactions`, `blockchain_outbox`, `reconciliation_events`), `0007_reviews`, `0008_chain_records` and `0009_chain_checkpoints` (`chain_checkpoints`) | Postgres |
 | `blockchain/contracts/` | Solidity notary (`OfpayTransactionNotary`), Foundry tests and deploy script — implemented | Foundry only; no production dependencies |
 | `blockchain/README.md` | Local QBFT network + notary deployment guide | Besu Developer Quickstart, Foundry (`cast`); generated `blockchain/network/` is ignored |
-| `infrastructure/` | Podman compose, CI (initial CI lives in `.github/workflows/ci.yml`) | All of the above |
+| `.github/workflows/`, `scripts/` | Required CI checks, scheduled security audit and the local CI replica | All of the above |
 | `tests/vectors/v1/` | Golden vectors: canonical bytes, signatures, hashes, negative cases, QR-size fixture | Engine generator; shared by backend/mobile |
 
 **Rule:** canonical encoding and validation primitives exist **only** in `payment-engine`. Dart and Axum call them; they never reimplement them. The Dart calling convention is the C ABI in [`FFI.md`](FFI.md). Anchor: PRD §19 — no offline consensus; chain is a notary, not a validator.
@@ -50,13 +50,14 @@ All money `BIGINT` pesewas with `CHECK >= 0`; all server timestamps `timestamptz
 | `idempotency_keys` | `UNIQUE(user_id, device_id, scope, key)`, `request_hash`, response body, `expires_at` (**7-day retention**, P1-1) |
 | `admins` | `user_id`, `github_login` (audit), `added_by`, `added_at`, `status`; bootstrap entries come from `OFPAY_INITIAL_ADMINS` (UUID/phone) and initial names `Tazorx7`, `asarepok`, `Neequaye279`; **changeable** via `/admins` with append-only `admin_events` |
 | `reviews` / `review_claims` / `review_votes` | One review per conflicting claim: `first_tx_id` (accepted), frozen `other` claim, `state`/`decision`, and one immutable vote per admin; recusal is derived from wallet ownership |
-| `config` | Server-side caps, contest window, backoff schedule, release delay, issuer keys |
+
+Server-side caps, contest window, backoff schedule, release delay and issuer keys are process configuration (`services/api/src/config.rs` and environment variables), not a database table.
 
 ## 4. Flows
 
 ### 4.1 Enrolment (P0 #2)
 
-Register/login → opaque token → `GET /devices/challenge` → device generates Ed25519 key, signs `domain‖user_id‖challenge‖device_id‖public_key` → `POST /devices` → active key registered. Only public keys reach the server. Key storage prefers Android Keystore/StrongBox with a documented software fallback for devices/emulators without hardware support (P1-3). The Axum service implements this: the nonce is session-scoped, single-use and expires after `OFPAY_CHALLENGE_TTL_SECS`; verification calls `payment-engine`.
+Register/login → opaque token → `GET /devices/challenge` → device generates Ed25519 key, signs `domain‖user_id‖challenge‖device_id‖public_key` → `POST /devices` → active key registered. Only public keys reach the server. The shipped client keeps the 32-byte Ed25519 seed in `flutter_secure_storage` and signs in the app process with pure-Dart Ed25519; a hardware-backed Keystore/StrongBox signer is the documented upgrade path, not shipped (P1-3, `docs/MOBILE_INTEGRATION.md` §2.3). The Axum service implements this: the nonce is session-scoped, single-use and expires after `OFPAY_CHALLENGE_TTL_SECS`; verification calls `payment-engine`.
 
 ### 4.2 Allowance issuance (P0 #5/#8)
 
@@ -88,11 +89,11 @@ A review requires **2 of 3 designated app admins** (bootstrap names `Tazorx7`, `
 
 Claim ready outbox rows with `FOR UPDATE SKIP LOCKED`; stale `locked_at` reclaimed after 2 minutes. Submit `tx_id` + network context to the Besu/QBFT contract. **The contract is implemented** as `OfpayTransactionNotary` (`blockchain/contracts/src/OfpayTransactionNotary.sol`, Solidity 0.8.24):
 
-- `registerTransaction(bytes32 txId)` is restricted to an **immutable `backendSigner`** (no on-chain admin or rotation in MVP); the constructor rejects the zero address (`InvalidBackendSigner`).
+- `registerTransaction(bytes32 txId)` is restricted to an **immutable `backendSigner`** (no on-chain admin or rotation in MVP); the constructor rejects the zero address (`InvalidBackendSigner`) and the zero transaction ID is rejected (`InvalidTransactionId`).
 - Duplicate registration reverts `AlreadyRegistered(txId)`; unauthorised calls revert `Unauthorized(caller)`. The backend treats a matching-hash duplicate revert as success.
 - Emits `TransactionRegistered(txId indexed, submitter indexed, timestamp)`; `isRegistered(bytes32)` is a view helper. No balances, wallet IDs, identities or private keys on-chain.
 - `anchorCheckpoint(uint64 epoch, bytes32 checkpointHash)` is restricted to the same immutable `backendSigner`; epoch `0` or a zero hash reverts `InvalidCheckpoint`, a repeated epoch reverts `CheckpointAlreadyAnchored`, and an epoch at or below `lastAnchoredEpoch` reverts `CheckpointNotMonotonic`. `checkpointAt(uint64)` reads an anchor, `lastAnchoredEpoch` is the high-water mark, and `CheckpointAnchored(epoch indexed, hash, submitter indexed, timestamp)` is emitted.
-- Foundry tests (`OfpayTransactionNotary.t.sol`) cover the registration happy path, duplicate rejection, unauthorised callers, monotonic checkpoint anchoring, duplicate/non-monotonic/zero-hash rejection and unauthorised anchors; `forge fmt --check`, `forge build` and `forge test` run in the `contracts` CI job.
+- Foundry tests (`OfpayTransactionNotary.t.sol`) cover the registration happy path, zero-ID rejection, duplicate rejection, unauthorised callers, monotonic checkpoint anchoring, duplicate/non-monotonic/zero-hash rejection, unauthorised anchors, revert selectors, emitted events and fuzz cases; `foundry.toml` pins Solidity 0.8.24 and the Cancun EVM target. The deploy script requires `EXPECTED_CHAIN_ID`, refuses a wrong chain or zero backend signer, and re-checks the deployed bytecode and `backendSigner()`. `forge fmt --check`, `forge build` and `forge test` run in the `contracts` CI job.
 
 **Implemented** in `services/api/src/chain.rs`; the binary starts it only when `BESU_RPC_URL` and `OFPAY_NOTARY_ADDRESS` are set together with one signer source: `BACKEND_SIGNER_PRIVATE_KEY` for local development, or Vault (`OFPAY_VAULT_ADDR` plus a token/`OFPAY_VAULT_TOKEN_FILE` or AppRole credentials). A partial set, two signer sources or an incomplete Vault configuration is a startup error. Every 5 s it claims up to 20 due rows with `FOR UPDATE SKIP LOCKED` and reclaims a stale `locked_at` after 120 s. A claimed row is skipped while it is the `first_tx_id` of an open review. New rows are signed as legacy EIP-155 transactions calling `registerTransaction(bytes32)` from the configured signer; the signer nonce is cached under a mutex and the gas price is read from the node.
 

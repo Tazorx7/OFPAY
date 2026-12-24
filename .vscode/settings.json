@@ -1,3 +1,3 @@
 {
-  "cmake.sourceDirectory": "D:/SE-Lab-main/finance/ofpay_app/apps/mobile/linux"
+  "cmake.sourceDirectory": "${workspaceFolder}/apps/mobile/linux"
 }
