@@ -774,6 +774,10 @@ outgoing outbox retry/idempotency columns so existing installs keep pending rows
   plus data-extraction rules) so wallet state cannot be restored elsewhere.
 - Every response: parse `{data, meta}` or `{error, meta}`; branch on
   `error.code`; keep `meta.server_time` as the trusted clock.
+- The server-time anchor advances only with the in-process monotonic clock. After a
+  relaunch, discard a persisted anchor and require a fresh `meta.server_time` before
+  offline payment creation or verification; never trust wall-clock movement to
+  advance the anchor.
 - On 401: clear the token and return to login. On `PAYLOAD_MALFORMED` /
   `SCHEMA_UNSUPPORTED`: do not retry, surface a version error.
 - Retry only transient codes (`RATE_LIMITED`, `INTERNAL`, network,
