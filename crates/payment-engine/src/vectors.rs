@@ -96,7 +96,7 @@ fn sample_parts() -> Sample {
         schema_version: SCHEMA_VERSION,
         issuer_key_id: key_id(&issuer).to_vec(),
         allowance_id: id(0xa1),
-        nonce: id(0xb2),
+        nonce: vec![0xb2; 32],
         wallet_id: id(0xc3),
         device_id: id(0xd4),
         key_id: key_id(&device).to_vec(),

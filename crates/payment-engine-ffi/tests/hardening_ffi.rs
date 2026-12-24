@@ -138,6 +138,100 @@ fn cbor_tx_id_entrypoint_matches_vector() {
 }
 
 #[test]
+fn trailing_bytes_after_outer_qr_or_payment_cbor_are_rejected() {
+    let v = vectors();
+
+    let mut payment_qr = hex::decode(v["payment_qr"]["hex"].as_str().unwrap()).unwrap();
+    payment_qr.push(0x00);
+    let out = call(
+        payment_engine_ffi::ofpay_decode_qr,
+        &hex::encode(&payment_qr),
+    );
+    assert_eq!(out["ok"], false, "{out}");
+    assert_eq!(out["error"]["code"], "PAYLOAD_MALFORMED");
+
+    let sample = engine::vectors::sample_without_qr();
+    let wallet_qr =
+        engine::encode_wallet_id_qr(&sample.wallet_id, &sample.wallet_id_signature).unwrap();
+    let mut trailing_wallet_qr = wallet_qr.clone();
+    trailing_wallet_qr.push(0x00);
+    let out = call(
+        payment_engine_ffi::ofpay_decode_wallet_id_qr,
+        &hex::encode(&trailing_wallet_qr),
+    );
+    assert_eq!(out["ok"], false, "{out}");
+    assert_eq!(out["error"]["code"], "PAYLOAD_MALFORMED");
+
+    let qr = engine::decode_qr(&payment_qr[..payment_qr.len() - 1]).unwrap();
+    let mut raw = Vec::new();
+    ciborium::ser::into_writer(&qr.payment, &mut raw).unwrap();
+    raw.push(0x00);
+    let out = call(
+        payment_engine_ffi::ofpay_tx_id_from_payment_cbor_hex,
+        &hex::encode(&raw),
+    );
+    assert_eq!(out["ok"], false, "{out}");
+    assert_eq!(out["error"]["code"], "PAYLOAD_MALFORMED");
+}
+
+#[test]
+fn short_nonces_are_rejected_by_signing_bytes_entrypoints() {
+    let sample = engine::vectors::sample_without_qr();
+
+    let allowance = serde_json::json!({
+        "schema_version": sample.allowance.schema_version,
+        "issuer_key_id": hex::encode(&sample.allowance.issuer_key_id),
+        "allowance_id": hex::encode(&sample.allowance.allowance_id),
+        "nonce": "b2".repeat(16),
+        "wallet_id": hex::encode(&sample.allowance.wallet_id),
+        "device_id": hex::encode(&sample.allowance.device_id),
+        "key_id": hex::encode(&sample.allowance.key_id),
+        "max_amount_minor": sample.allowance.max_amount_minor,
+        "currency": sample.allowance.currency,
+        "not_before": sample.allowance.not_before,
+        "expires_at": sample.allowance.expires_at,
+        "mode": "multi_spend",
+    });
+    let out = call(
+        payment_engine_ffi::ofpay_allowance_signing_bytes,
+        &allowance.to_string(),
+    );
+    assert_eq!(out["ok"], false, "{out}");
+    assert_eq!(out["error"]["code"], "PAYLOAD_MALFORMED");
+    assert!(out["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("nonce must be 32 bytes"));
+
+    let payment = serde_json::json!({
+        "schema_version": sample.payment.schema_version,
+        "allowance_id": hex::encode(&sample.payment.allowance_id),
+        "allowance_nonce": "b2".repeat(16),
+        "allowance_hash": hex::encode(&sample.payment.allowance_hash),
+        "sender_wallet_id": hex::encode(&sample.payment.sender_wallet_id),
+        "sender_device_id": hex::encode(&sample.payment.sender_device_id),
+        "sender_key_id": hex::encode(&sample.payment.sender_key_id),
+        "recipient_wallet_id": hex::encode(&sample.payment.recipient_wallet_id),
+        "amount_minor": sample.payment.amount_minor,
+        "currency": sample.payment.currency,
+        "counter": sample.payment.counter,
+        "created_at_device": sample.payment.created_at_device,
+        "expires_at": sample.payment.expires_at,
+        "chain_context": sample.payment.chain_context,
+    });
+    let out = call(
+        payment_engine_ffi::ofpay_payment_signing_bytes,
+        &payment.to_string(),
+    );
+    assert_eq!(out["ok"], false, "{out}");
+    assert_eq!(out["error"]["code"], "PAYLOAD_MALFORMED");
+    assert!(out["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("allowance_nonce must be 32 bytes"));
+}
+
+#[test]
 fn engine_error_api_codes_are_stable_and_unique() {
     let expected: &[(engine::EngineError, &str)] = &[
         (engine::EngineError::PayloadMalformed, "PAYLOAD_MALFORMED"),
