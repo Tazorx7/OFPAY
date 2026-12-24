@@ -47,6 +47,20 @@ class Transaction {
     required this.prdState,
   });
 
+  Transaction copyWith({PrdTransactionState? prdState}) {
+    return Transaction(
+      id: id,
+      senderName: senderName,
+      senderInitials: senderInitials,
+      recipientName: recipientName,
+      recipientInitials: recipientInitials,
+      amount: amount,
+      isOutgoing: isOutgoing,
+      timestamp: timestamp,
+      prdState: prdState ?? this.prdState,
+    );
+  }
+
   UiTransactionStatus get uiStatus {
     switch (prdState) {
       case PrdTransactionState.created:
@@ -135,5 +149,25 @@ class Transaction {
   String get formattedSignedAmount {
     final prefix = isOutgoing ? '-' : '+';
     return '$prefix${amount.formatGhs()}';
+  }
+}
+
+/// Maps a server transaction status to its local PRD display state.
+PrdTransactionState prdStateFromStatus(String status) {
+  switch (status) {
+    case 'RECONCILED':
+      return PrdTransactionState.reconciled;
+    case 'REJECTED':
+      return PrdTransactionState.rejected;
+    case 'CONFLICT':
+      return PrdTransactionState.conflict;
+    case 'EXPIRED':
+      return PrdTransactionState.expired;
+    case 'REVIEW_REQUIRED':
+      return PrdTransactionState.reviewRequired;
+    case 'BLOCKCHAIN_SUBMISSION':
+      return PrdTransactionState.blockchainSubmission;
+    default:
+      return PrdTransactionState.pendingSync;
   }
 }

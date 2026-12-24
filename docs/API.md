@@ -111,8 +111,8 @@ Sessions are opaque random tokens; only their hash is stored (`sessions`). Token
 ```json
 POST /allowances      { "device_id": "uuid", "amount_minor": 3000 }
 → { "allowance_id": "uuid", "nonce": "…", "max_amount_minor": 3000,
-    "mode": "multi_spend", "not_before": 123, "expires_at": 456,
-    "signature_b64": "…", "issuer_key_id": "…" }
+    "consumed_minor": 0, "mode": "multi_spend", "not_before": 123,
+    "expires_at": 456, "signature_b64": "…", "issuer_key_id": "…" }
 ```
 
 Server caps the requested amount at `min(amount_minor, OFPAY_ALLOWANCE_CAP_MINOR, available)`. It reserves the **full cap** immediately (`available → reserved`), signs the allowance with the backend issuer key (`OFPAY_ISSUER_SEED`), and generates id/nonce/expiry. Multiple active allowances per device are allowed. Unused reserved funds are auto-released at `expires_at + contest_window` unless the allowance is under review; the job runs inside the API binary every 30 s and appends an `allowance_released` event.
@@ -122,7 +122,7 @@ Implementation (`services/api/src/routes/allowances.rs`):
 - `POST /allowances` returns `201`. The device must belong to the caller and be `active`; otherwise `DEVICE_NOT_REGISTERED` / `DEVICE_KEY_REVOKED` (403). `amount_minor = 0` → `AMOUNT_INVALID` (422); no available balance → `ALLOWANCE_EXHAUSTED` (409).
 - If present, `Idempotency-Key` must be a UUID v4. The scope is `(user_id, device_id, "POST /allowances", key)` and the stored response is replayed verbatim, so a retry never reserves twice; a different body under the same key → `IDEMPOTENCY_CONFLICT` (409).
 - The signature is produced by `payment_engine::sign_with_seed` over the engine `Allowance`; the service never reimplements the encoding. `issuer_key_id` is the lower-case hex of the engine key id.
-- `GET /allowances/active` returns the caller's `active`, unexpired allowances, newest first, optionally filtered with `?device_id=`. Another user's allowances are never visible.
+- `GET /allowances/active` returns the caller's `active`, unexpired allowances, newest first, optionally filtered with `?device_id=`. Another user's allowances are never visible. `consumed_minor` reflects server-side consumption so a client refresh preserves spent totals instead of resetting them.
 - The release job (§4.8) quarantines a row that fails an invariant check (`reserved_minor` below the computed release, or `consumed_minor` over the cap) with `release_failed_at`/`release_error` and one `allowance_release_failed` reconciliation event, then skips it on later scans so it cannot starve later allowances. Clear `release_failed_at` after repairing the invariant to retry; transient database errors are not quarantined.
 
 ### 3.3 Transaction sync

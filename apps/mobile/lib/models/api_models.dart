@@ -170,6 +170,9 @@ class AllowanceResponse {
   final String allowanceId;
   final String nonce;
   final int maxAmountMinor;
+
+  /// Server-side consumed total in pesewas (0 on a fresh allowance).
+  final int consumedMinor;
   final String mode;
   final int notBefore;
   final int expiresAt;
@@ -180,6 +183,7 @@ class AllowanceResponse {
     required this.allowanceId,
     required this.nonce,
     required this.maxAmountMinor,
+    this.consumedMinor = 0,
     required this.mode,
     required this.notBefore,
     required this.expiresAt,
@@ -192,6 +196,7 @@ class AllowanceResponse {
       allowanceId: json['allowance_id'] as String,
       nonce: json['nonce'] as String,
       maxAmountMinor: json['max_amount_minor'] as int,
+      consumedMinor: json['consumed_minor'] as int? ?? 0,
       mode: json['mode'] as String,
       notBefore: json['not_before'] as int,
       expiresAt: json['expires_at'] as int,
@@ -205,7 +210,10 @@ class AllowanceResponse {
 
   bool get isExpired => DateTime.now().isAfter(expiryDateTime);
 
-  int get availableMinor => maxAmountMinor; // remaining not tracked by API list
+  int get availableMinor {
+    final remaining = maxAmountMinor - consumedMinor;
+    return remaining > 0 ? remaining : 0;
+  }
 }
 
 /// A live offline allowance as returned by `POST /allowances` and
@@ -220,6 +228,7 @@ class ActiveAllowance {
   /// Standard base64 of the 32-byte nonce.
   final String nonce;
   final int maxAmountMinor;
+  final int consumedMinor;
   final String mode;
   final int notBefore;
   final int expiresAt;
@@ -234,6 +243,7 @@ class ActiveAllowance {
     required this.allowanceId,
     required this.nonce,
     required this.maxAmountMinor,
+    this.consumedMinor = 0,
     required this.mode,
     required this.notBefore,
     required this.expiresAt,
@@ -246,6 +256,7 @@ class ActiveAllowance {
       allowanceId: json['allowance_id'] as String,
       nonce: json['nonce'] as String,
       maxAmountMinor: json['max_amount_minor'] as int,
+      consumedMinor: json['consumed_minor'] as int? ?? 0,
       mode: json['mode'] as String,
       notBefore: json['not_before'] as int,
       expiresAt: json['expires_at'] as int,
@@ -310,6 +321,22 @@ class DeviceKeyResponse {
       validFrom: _parseRfc3339(json['valid_from']),
       validTo: _parseRfc3339(json['valid_to']),
     );
+  }
+
+  /// Whether this key may verify a payment at [now] (trusted server time).
+  ///
+  /// Mirrors the backend's key rules: revoked keys are never usable, retired
+  /// keys remain usable only inside their bounded overlap window, and
+  /// `valid_from`/`valid_to` are enforced when present. Unknown statuses fail
+  /// closed.
+  bool isUsableAt(DateTime now) {
+    if (status != 'active' && status != 'retired') return false;
+    final utcNow = now.toUtc();
+    final from = validFrom;
+    if (from != null && utcNow.isBefore(from.toUtc())) return false;
+    final to = validTo;
+    if (to != null && !utcNow.isBefore(to.toUtc())) return false;
+    return true;
   }
 }
 
