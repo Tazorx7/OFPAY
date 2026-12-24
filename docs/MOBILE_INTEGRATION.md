@@ -40,9 +40,9 @@ What is genuinely left is packaging, acceptance and evidence — not wiring:
 | --- | --- | --- |
 | Native build | CI cross-compiles 3 ABIs + debug APK (#58) | A local `tool/build_android.sh` (A1) and documented SDK/NDK setup (D0) |
 | Device run | One CI-built APK | Two-device airplane-mode acceptance (E3), on-device QR density + latency numbers (E12) |
-| Sync | Manual sync with `Idempotency-Key` | Connectivity-triggered retry/backoff and status polling (A8) |
-| Tests | 25 Dart tests incl. RFC 8032 + engine vectors | FFI-backed test (E6), per-state widget tests (E7) |
-| Hardening | Server-clock anchor, no secret logging | Threat-model entries for clock trust, root/jailbreak, pinning (E13) |
+| Sync | Durable outgoing outbox with stable `Idempotency-Key`, backoff retry, per-item handling and chain polling | Two-device acceptance (E3) |
+| Tests | 86 Dart tests (80 run without the native engine; 6 FFI-backed skip unless `OFPAY_ENGINE_LIB` is set; CI builds the host engine and runs all 86) | E3 two-device acceptance evidence and E12 evaluation |
+| Hardening | Server-clock anchor, fail-closed signing/verification without the engine, no secret logging; pure-Dart signer with seed in secure storage | Hardware-backed Keystore/StrongBox signer upgrade (documented in §2.3) |
 
 The rest of this document is kept as the contract and design record: it explains **why** the
 ABI has these symbols, the shapes the API returns, and the acceptance criteria behind each
@@ -655,8 +655,8 @@ rotation succeeds and the old key stops authorising new payments.
 
 ```json
 { "allowance_id": "uuid", "nonce": "base64-32B", "max_amount_minor": 3000,
-  "mode": "multi_spend", "not_before": 1730000000, "expires_at": 1730001800,
-  "signature_b64": "…", "issuer_key_id": "hex-8B" }
+  "consumed_minor": 0, "mode": "multi_spend", "not_before": 1730000000,
+  "expires_at": 1730001800, "signature_b64": "…", "issuer_key_id": "hex-8B" }
 ```
 
 The response omits `wallet_id`, `device_id`, `key_id` and `currency`; the client
@@ -683,6 +683,8 @@ final hash = engine.allowanceHash(allowance)['allowance_hash_hex'];
 Any wrong byte (wallet, device, key, currency, mode) changes the hash and the
 server answers `ALLOWANCE_MISMATCH`. Store the allowance JSON + signature and the
 issuer public key (`/config/keys`, matched by `issuer_key_id`) with it.
+`consumed_minor` is the server's consumed total; keep the larger of that and the
+local unsynced spend when refreshing so local spend is never reset.
 
 **Done when:** the hash matches a server-produced/reference QR, and expiry is
 enforced locally as advisory.
@@ -748,18 +750,28 @@ Minimum tables (SQLite, not Postgres):
 | Table | Purpose |
 | --- | --- |
 | `device` | device id, key alias, key id, counter, enrolled_at |
-| `allowances` | signed allowance JSON, hash, expiry, consumed (best effort) |
-| `outgoing` | `tx_id`, QR bytes, payment JSON, state, created_at, attempts |
+| `allowances` | signed allowance JSON, hash, expiry, consumed (best effort), device_id |
+| `outgoing` | `tx_id`, QR bytes, payment JSON, state, created_at, attempts, `batch_id` (idempotency key), amount, allowance id, `next_attempt_at`, `last_error` |
 | `incoming` | `tx_id`, QR bytes, amount, sender wallet, state, seen_at |
-| `meta` | `server_time`, `chain_context`, token expiry (token in secure storage) |
+| `meta` | `server_time`, `chain_context`, `issuer_keys`, `wallet_balance_minor`, pending allowance idempotency key/fingerprint (token in secure storage) |
 
 Use WAL; wrap mutations in transactions; never store the private key or session
-token in SQLite.
+token in SQLite. The schema is at version 3; the v2→v3 migration adds the
+outgoing outbox retry/idempotency columns so existing installs keep pending rows.
 
 ### WP-8 — Auth, HTTP, clock
 
 - `POST /auth/register` / `/auth/login`; store the opaque token in
   `flutter_secure_storage` (Keychain/Keystore-backed), never in SQLite/logs.
+  Legacy plaintext `SharedPreferences` auth keys are migrated and removed.
+- On startup restore the token, `user_id` and `wallet_id` from secure storage,
+  then hydrate the device, local allowance, cached issuer keys/`chain_context`
+  and last balance from secure storage/SQLite before showing the signed-in UI.
+  Refresh from the network when reachable without blocking offline startup.
+- Logout clears the token and device seed from secure storage, deletes local
+  SQLite rows (`device`, `allowances`, `outgoing`, `incoming`, `meta`) and
+  clears in-memory caches. Android backup is disabled (`allowBackup="false"`
+  plus data-extraction rules) so wallet state cannot be restored elsewhere.
 - Every response: parse `{data, meta}` or `{error, meta}`; branch on
   `error.code`; keep `meta.server_time` as the trusted clock.
 - The server-time anchor advances only with the in-process monotonic clock. After a
@@ -783,25 +795,47 @@ Sender only: batch outgoing items as
 
 Add `Idempotency-Key: <uuid-v4>`; reuse the same key and body on retry.
 
+Each outgoing payment is persisted before it is shown or synced with a
+generated `batch_id` stored on its row. That id is the body `batch_id` **and**
+the `Idempotency-Key` for the initial sync and every background retry, even
+after an app restart. `POST /allowances` also sends a persisted idempotency
+key so retrying a timed-out issuance cannot reserve twice; the key is cleared
+once issuance succeeds.
+
 Per-item results:
 
 | `status` | Meaning in UI |
 | --- | --- |
 | `BLOCKCHAIN_SUBMISSION` (`chain_status: held`) | Sent, waiting out the 5-minute contest window |
-| `REVIEW_REQUIRED` (+`review_id`) | Conflict; needs an admin; show the review id |
-| `REJECTED` (+`code`) | Terminal; show the code, keep the record |
-| `DUPLICATE_TX` (code) | Already known; show the stored status |
+| `REVIEW_REQUIRED` (+`review_id`) | Conflict; needs an admin; show the review id (spend stays reserved) |
+| `REJECTED` (+`code`) | Terminal; show the code, keep the record and refund local reserved spend once |
+| `CONFLICT` / `EXPIRED` | Terminal failure; same local handling and refund as `REJECTED` |
+| `DUPLICATE_TX` (code) | Already known; apply the returned stored status |
 
-Then poll `GET /blockchain/transaction/{tx_id}` (or `/transactions?status=`) with
-backoff until `confirmed` → `RECONCILED`. Do not mark settled on sync acceptance.
-Do not poll in a tight loop; batch and back off, and stop while offline.
+HTTP 200 alone is not acceptance. A missing item, an unknown status, a
+`REJECTED` item carrying a transient code (`INTERNAL`, `RATE_LIMITED`,
+`BLOCKCHAIN_UNAVAILABLE`), a network failure, or any non-200 response
+(`409 IDEMPOTENCY_CONFLICT` included) keeps the row in `PENDING_SYNC`, records
+`attempts`/`last_error` and schedules `next_attempt_at` with exponential
+backoff. One row failing never aborts the cycle or stops the retry timer.
+Terminal rejection transitions are atomic in SQLite and release the allowance
+spend reserved for that payment exactly once.
 
-**Recipient caveat:** the API accepts a sync batch only from the **sender's**
-authenticated device (`sync` checks `sender_device_id` belongs to the caller).
-The recipient cannot upload a payment they received; they store it locally and
-poll `GET /transactions`, selecting items whose `direction` is `received`, until
-it appears and settles. If product wants recipient-initiated upload, that is a
-backend contract change, not a mobile workaround.
+Then poll `GET /blockchain/transaction/{tx_id}` with backoff until the server
+reports `state: RECONCILED` (the response's `state` is the transaction state;
+`chain_status` is only the outbox status). Poll `BLOCKCHAIN_SUBMISSION` and
+`REVIEW_REQUIRED` rows, and reconcile the recipient's `LOCALLY_VERIFIED` rows
+from the same endpoint, stopping while offline. Do not mark settled on sync
+acceptance. Do not poll in a tight loop; batch and back off while offline.
+
+**Recipient caveat (D6 resolved — sender-only sync):** the API accepts a sync
+batch only from the **sender's** authenticated device (`sync` checks
+`sender_device_id` belongs to the caller). The recipient never calls
+`/transactions/sync`; they verify the QR offline, bind `recipient_wallet_id` to
+their own wallet, persist it once as `LOCALLY_VERIFIED`, and poll
+`GET /transactions` (direction `received`) until the sender's sync appears and
+settles. If product later wants recipient-initiated upload, that requires a new
+endpoint and auth contract, not a mobile workaround.
 
 ### WP-10 — Tests, CI, demo
 
@@ -915,7 +949,13 @@ the incoming item appears, then track its chain status. Only
 - Show `LOCALLY_VERIFIED` ≠ `RECONCILED`; settlement is on chain confirmation.
 - Pin issuer keys in the build and refresh from `/config/keys`; match by
   `key_id`.
-- Use TLS; never disable certificate validation for convenience.
+- Use TLS; never disable certificate validation for convenience. Release builds
+  require `--dart-define=OFPAY_API_BASE_URL=https://...` (`ApiConfig` rejects
+  cleartext non-loopback hosts and has no release default); Android release
+  declares `INTERNET` and blocks cleartext via `network_security_config.xml`.
+  Debug builds may reach the local emulator/loopback backend over HTTP only.
+- Sign release APKs with `apps/mobile/android/key.properties` (gitignored);
+  never fall back to the debug key.
 - Clear tokens/keys on logout and on `DEVICE_KEY_REVOKED`.
 
 **Don't**
@@ -973,7 +1013,7 @@ the incoming item appears, then track its chain status. Only
 | D3 | Sender public key transport (§2.4) | wallet-ID v2 / API lookup / separate payload | C + B | WP-6 |
 | D4 | Wallet-ID QR (§2.2) | signed engine QR vs unsigned UUID MVP | C + product | Stage 2 |
 | D5 | `chain_context` exposure (§2.6) | add to `/config/keys` | B | WP-1/WP-6 |
-| D6 | Recipient upload | keep sender-only sync, or add a recipient endpoint | B + product | WP-9 |
+| D6 | Recipient upload | **Resolved:** keep sender-only sync; recipient stores locally and polls history | B + product | WP-9 |
 | D7 | iOS `staticlib` (§2.5) | add crate type | C | iOS build |
 
 ---

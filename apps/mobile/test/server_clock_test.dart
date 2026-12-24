@@ -61,7 +61,8 @@ void main() {
         () async {
       final serverNow = DateTime.utc(2026, 12, 10, 12);
       final clock = ServerClock(monotonicMs: () => 1000);
-      final walletState = WalletState(serverClock: clock);
+      final walletState = WalletState(serverClock: clock, demoMode: true);
+      await walletState.login(phoneE164: '', password: '');
       walletState.recordServerTime(serverNow);
 
       // Signed ten days ago; the seven-day payment window has closed.
@@ -70,7 +71,7 @@ void main() {
         senderWallet: 'w_sender_1',
         senderDevice: 'dev_sender_1',
         senderName: 'Kwame Mensah',
-        recipientWallet: walletState.walletId ?? '',
+        recipientWallet: walletState.walletId!,
         amount: const Pesewas(2500),
         allowanceId: 'allw_valid_1',
         counter: 30,

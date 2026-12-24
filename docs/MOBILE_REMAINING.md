@@ -39,7 +39,7 @@ Now `lib/services/server_clock.dart` anchors `meta.server_time` against a monoto
 and exposes `effectiveServerNow`. A persisted anchor is discarded after a process relaunch:
 the device wall clock is never trusted to advance it, so a fresh `meta.server_time` is required
 before creating or verifying payments offline. Payment creation and offline verification
-**refuse** when the anchor is unknown or stale (`wallet_state.dart:661` and `:795` throw/return
+**refuse** when the anchor is unknown or stale (`wallet_state.dart:955` and `:1116` throw/return
 with "Server time unavailable; connect to the network once"). Pinned by
 `test/server_clock_test.dart` (5 cases, including a relaunch and clock tamper).
 

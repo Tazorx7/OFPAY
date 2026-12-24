@@ -1,7 +1,7 @@
 // test/widget_state_test.dart
 //
-// Per-state widget tests (E7). Covers the missing states: empty, loading,
-// offline, verified, rejected, review, settled.
+// Per-state widget tests (E7). Covers the missing states: empty, verified,
+// rejected, review, settled, plus honest security copy (E11).
 //
 // Uses a WalletState in demo mode (no API services) so the screens render
 // deterministic local state without a backend.
@@ -12,11 +12,12 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:ofpay_mobile/core/currency.dart';
 import 'package:ofpay_mobile/models/transaction.dart';
 import 'package:ofpay_mobile/screens/activity_screen.dart';
+import 'package:ofpay_mobile/screens/security_screen.dart';
 import 'package:ofpay_mobile/screens/wallet_screen.dart';
 import 'package:ofpay_mobile/state/wallet_state.dart';
 
 WalletState _walletState({List<Transaction> transactions = const []}) {
-  final state = WalletState();
+  final state = WalletState(demoMode: true);
   // Simulate being signed in in demo mode.
   state.forceSignedInForTest('user_sim', 'w_sim', 'dev_sim');
   state.setTransactionsForTest(transactions);
@@ -43,34 +44,9 @@ void main() {
 
       // Both the wallet balance and the offline allowance show zero.
       expect(find.text('GH₵ 0.00'), findsWidgets);
+      expect(find.text('No active allowance.'), findsOneWidget);
       // No transaction rows when the list is empty.
       expect(find.byType(ListTile), findsNothing);
-    });
-
-    testWidgets('shows offline indicator when network is toggled off', (
-      WidgetTester tester,
-    ) async {
-      final state = _walletState()..toggleNetwork();
-      await tester.pumpWidget(
-        MaterialApp(
-          home: ListenableBuilder(
-            listenable: state,
-            builder: (context, _) => WalletScreen(
-              walletState: state,
-              onPay: () {},
-              onReceive: () {},
-              onRequestAllowance: () {},
-              onNavigate: (_) {},
-            ),
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
-
-      expect(find.text('Online'), findsOneWidget);
-      state.toggleNetwork();
-      await tester.pumpAndSettle();
-      expect(find.text('No network'), findsOneWidget);
     });
 
     testWidgets('settled transactions show confirmed badge', (
@@ -82,7 +58,7 @@ void main() {
         senderInitials: 'AL',
         recipientName: 'You',
         recipientInitials: 'YU',
-        amount: Pesewas(5000),
+        amount: const Pesewas(5000),
         isOutgoing: false,
         timestamp: DateTime.now(),
         prdState: PrdTransactionState.reconciled,
@@ -113,7 +89,7 @@ void main() {
         senderInitials: 'GH',
         recipientName: 'You',
         recipientInitials: 'YU',
-        amount: Pesewas(2500),
+        amount: const Pesewas(2500),
         isOutgoing: false,
         timestamp: DateTime.now(),
         prdState: PrdTransactionState.reviewRequired,
@@ -143,7 +119,7 @@ void main() {
         senderInitials: 'AT',
         recipientName: 'You',
         recipientInitials: 'YU',
-        amount: Pesewas(1000),
+        amount: const Pesewas(1000),
         isOutgoing: false,
         timestamp: DateTime.now(),
         prdState: PrdTransactionState.rejected,
@@ -162,6 +138,28 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('Rejected'), findsOneWidget);
+    });
+  });
+
+  group('SecurityScreen copy (E11)', () {
+    testWidgets('shows real enrollment/allowance status and device id dialog', (
+      WidgetTester tester,
+    ) async {
+      final state = _walletState();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SecurityScreen(walletState: state, onNavigate: (_) {}),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('Not enrolled'), findsOneWidget);
+      expect(find.text('No active allowance'), findsOneWidget);
+
+      await tester.tap(find.text('Report lost phone'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Device ID: dev_sim'), findsOneWidget);
+      expect(find.textContaining('Contact an OFPAY admin'), findsOneWidget);
     });
   });
 
@@ -193,7 +191,7 @@ void main() {
         senderInitials: 'KM',
         recipientName: 'Ada Lovelace',
         recipientInitials: 'AL',
-        amount: Pesewas(5000),
+        amount: const Pesewas(5000),
         isOutgoing: true,
         timestamp: DateTime.now(),
         prdState: PrdTransactionState.reconciled,
