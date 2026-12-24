@@ -113,7 +113,7 @@ treat its output as trusted.
 ```json
 // data
 {
-  "tx_id": "457a8168…",
+  "tx_id": "42308c6b…",
   "amount_minor": 3000,
   "counter": 7,
   "currency": "GHS",
@@ -121,10 +121,10 @@ treat its output as trusted.
   "recipient_wallet_id_hex": "e5e5…",
   "sender_device_id_hex": "d4d4…",
   "allowance_id_hex": "a1a1…",
-  "issuer_key_id_hex": "0a1b2c3d4e5f6071",
-  "sender_key_id_hex": "1f2e3d4c5b6a7988",
-  "payment_signature_hex": "e3b3…",
-  "allowance_signature_hex": "f812…"
+  "issuer_key_id_hex": "10ba682c8ad13513",
+  "sender_key_id_hex": "1325b850c2871916",
+  "payment_signature_hex": "81d3…",
+  "allowance_signature_hex": "cc45…"
 }
 ```
 
@@ -155,7 +155,7 @@ Offline verification performed by the recipient before showing `LOCALLY_VERIFIED
 ```json
 // data
 {
-  "tx_id": "457a8168…",
+  "tx_id": "42308c6b…",
   "amount_minor": 3000,
   "sender_wallet_id_hex": "c3c3…",
   "recipient_wallet_id_hex": "e5e5…",
@@ -206,7 +206,7 @@ object, no CBOR in Dart.
 **`ofpay_check_tx_id(json)`** — backend-style preflight:
 
 ```json
-{ "payment": { /* Payment */ }, "submitted_tx_id": "457a8168…" }
+{ "payment": { /* Payment */ }, "submitted_tx_id": "42308c6b…" }
 ```
 
 Matching id → `{ "valid": true }`; mismatch → `TX_ID_MISMATCH`.
@@ -216,9 +216,9 @@ Matching id → `{ "valid": true }`; mismatch → `TX_ID_MISMATCH`.
 ```json
 {
   "payment": { /* Payment */ },
-  "payment_signature_hex": "e3b3…",   // 64 B, device key over payment signing bytes
+  "payment_signature_hex": "81d3…",   // 64 B, device key over payment signing bytes
   "allowance": { /* Allowance */ },
-  "allowance_signature_hex": "f812…"  // 64 B, issuer key over allowance signing bytes
+  "allowance_signature_hex": "cc45…"  // 64 B, issuer key over allowance signing bytes
 }
 ```
 
