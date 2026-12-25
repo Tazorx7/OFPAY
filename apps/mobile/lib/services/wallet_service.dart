@@ -30,14 +30,19 @@ class WalletService {
   ///
   /// [deviceId] must belong to the caller and be active.
   /// [amountMinor] is the requested amount in pesewas (server caps at 10,000).
+  /// [idempotencyKey] lets callers retry the same request without reserving
+  /// twice; a UUID v4 is generated when omitted.
   Future<AllowanceResponse> requestAllowance({
     required String deviceId,
     required int amountMinor,
+    String? idempotencyKey,
   }) async {
+    final key = idempotencyKey ?? _uuid.v4();
     return client.post<AllowanceResponse>(
       '/allowances',
       AllowanceRequest(deviceId: deviceId, amountMinor: amountMinor).toJson(),
       (json) => AllowanceResponse.fromJson(json),
+      extraHeaders: {'Idempotency-Key': key},
     );
   }
 
@@ -57,18 +62,24 @@ class WalletService {
   /// Synchronise pending transactions with the backend.
   ///
   /// [items] is the list of (tx_id, qr_b64) pairs to submit.
+  /// [batchId] must be stable across retries of the same payment; when omitted
+  /// a fresh UUID v4 is generated.
   Future<SyncResponse> syncTransactions({
     required List<Map<String, String>> items,
+    String? batchId,
   }) async {
-    final batchId = _uuid.v4();
+    final id = batchId != null && batchId.isNotEmpty ? batchId : _uuid.v4();
     final syncItems = items
         .map((i) => TransactionSyncItem(txId: i['tx_id']!, qrB64: i['qr_b64']!))
         .toList();
 
     return client.post<SyncResponse>(
       '/transactions/sync',
-      TransactionSyncRequest(batchId: batchId, items: syncItems).toJson(),
+      TransactionSyncRequest(batchId: id, items: syncItems).toJson(),
       (json) => SyncResponse.fromJson(json),
+      // Reusing the batch id as the idempotency key makes a timeout/5xx retry
+      // safe: the server replays the batch instead of losing its identity.
+      extraHeaders: {'Idempotency-Key': id},
     );
   }
 

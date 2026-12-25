@@ -14,7 +14,6 @@ class ConfirmPaymentScreen extends StatefulWidget {
   final RecipientQrPayload recipient;
   final void Function(PaymentQrPayload payload) onConfirmed;
   final VoidCallback onBack;
-  final VoidCallback onAbortToWallet;
 
   const ConfirmPaymentScreen({
     super.key,
@@ -23,7 +22,6 @@ class ConfirmPaymentScreen extends StatefulWidget {
     required this.recipient,
     required this.onConfirmed,
     required this.onBack,
-    required this.onAbortToWallet,
   });
 
   @override
@@ -31,28 +29,16 @@ class ConfirmPaymentScreen extends StatefulWidget {
 }
 
 class _ConfirmPaymentScreenState extends State<ConfirmPaymentScreen> {
-  int _failureCount = 0;
   String? _authError;
   bool _isSigning = false;
-  bool _simulateFailure = false;
 
-  void _handleFingerprintConfirm() async {
-    if (_simulateFailure) {
-      simulateFingerprintFailure();
-      return;
-    }
-
+  Future<void> _handleConfirm() async {
+    if (_isSigning) return;
     setState(() {
       _isSigning = true;
       _authError = null;
     });
 
-    // Simulate cryptographic device signing
-    await Future.delayed(const Duration(milliseconds: 400));
-
-    if (!mounted) return;
-
-    // Normal success flow
     final PaymentQrPayload payload;
     try {
       payload = await widget.walletState.createPaymentPayload(
@@ -71,23 +57,29 @@ class _ConfirmPaymentScreenState extends State<ConfirmPaymentScreen> {
       return;
     }
 
-    widget.walletState.recordOutgoingPayment(
-      payload,
-      widget.recipient.recipientName,
-    );
+    try {
+      await widget.walletState.recordOutgoingPayment(
+        payload,
+        widget.recipient.recipientName,
+      );
+    } on StateError catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isSigning = false;
+        _authError = e.message;
+      });
+      return;
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _isSigning = false;
+        _authError = 'Could not save this payment. Please try again.';
+      });
+      return;
+    }
 
+    if (!mounted) return;
     widget.onConfirmed(payload);
-  }
-
-  void simulateFingerprintFailure() {
-    setState(() {
-      _failureCount++;
-      if (_failureCount >= 3) {
-        widget.onAbortToWallet();
-      } else {
-        _authError = "Fingerprint not recognised. Try again.";
-      }
-    });
   }
 
   @override
@@ -103,15 +95,6 @@ class _ConfirmPaymentScreenState extends State<ConfirmPaymentScreen> {
         leading: IconButton(
           icon: const Icon(Icons.arrow_back, color: OfpayColors.fg, size: 20),
           onPressed: widget.onBack,
-        ),
-        title: Row(
-          children: [
-            const Spacer(),
-            Text(
-              widget.walletState.isOnline ? 'Online' : 'No network',
-              style: const TextStyle(color: OfpayColors.muted, fontSize: 11),
-            ),
-          ],
         ),
       ),
       body: SafeArea(
@@ -207,7 +190,8 @@ class _ConfirmPaymentScreenState extends State<ConfirmPaymentScreen> {
 
               const OfpayAlert(
                 title: 'Signed on this phone',
-                body: 'Your private key never leaves secure hardware.',
+                body:
+                    'This payment is signed with your device key on this phone. Your key is not sent to OFPAY or shared in the QR.',
                 icon: Icon(Icons.lock_outline),
               ),
 
@@ -216,43 +200,17 @@ class _ConfirmPaymentScreenState extends State<ConfirmPaymentScreen> {
                 OfpayAlert(
                   title: _authError!,
                   variant: OfpayAlertVariant.bad,
-                  icon: const Icon(Icons.fingerprint),
+                  icon: const Icon(Icons.error_outline),
                 ),
               ],
 
-              if (_simulateFailure) ...[
-                const SizedBox(height: 10),
-                const OfpayAlert(
-                  title: 'Fingerprint failure mode enabled',
-                  body:
-                      'Tap "Confirm with fingerprint" to simulate a failed scan. After three failures the payment is aborted and nothing is sent.',
-                  variant: OfpayAlertVariant.defaultAlert,
-                  icon: Icon(Icons.info_outline),
-                ),
-              ],
-
-              Row(
-                children: [
-                  Switch(
-                    value: _simulateFailure,
-                    onChanged: (val) => setState(() => _simulateFailure = val),
-                  ),
-                  const SizedBox(width: 8),
-                  const Expanded(
-                    child: Text(
-                      'Simulate fingerprint failure',
-                      style: TextStyle(fontSize: 11, color: OfpayColors.muted),
-                    ),
-                  ),
-                ],
-              ),
               const SizedBox(height: 8),
               const Spacer(),
               OfpayButton(
-                text: 'Confirm with fingerprint',
-                icon: const Icon(Icons.fingerprint, size: 16),
+                text: 'Confirm and sign',
+                icon: const Icon(Icons.lock_outline, size: 16),
                 isLoading: _isSigning,
-                onPressed: _handleFingerprintConfirm,
+                onPressed: _handleConfirm,
               ),
               const SizedBox(height: 8),
               OfpayButton(

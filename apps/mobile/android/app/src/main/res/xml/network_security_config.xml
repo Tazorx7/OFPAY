@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Transport policy for release/profile builds: HTTPS only. Plain HTTP is
+  rejected by the platform network stack; the debug overlay relaxes this for
+  local emulator development only (see network_security_config_debug.xml).
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

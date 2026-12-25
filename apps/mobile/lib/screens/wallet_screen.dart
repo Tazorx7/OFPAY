@@ -27,29 +27,10 @@ class WalletScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final allowance = walletState.allowance;
-    final isExpired = allowance.isExpired;
+    final isExpired = walletState.isExpired;
 
     return Scaffold(
       backgroundColor: OfpayColors.bgPage,
-      appBar: AppBar(
-        backgroundColor: OfpayColors.bgPage,
-        elevation: 0,
-        title: Row(
-          children: [
-            const Spacer(),
-            InkWell(
-              onTap: walletState.toggleNetwork,
-              child: Text(
-                walletState.isOnline ? 'Online' : 'No network',
-                style: const TextStyle(
-                  color: OfpayColors.muted,
-                  fontSize: 11,
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
       body: SafeArea(
         child: SingleChildScrollView(
           padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 8),
@@ -57,24 +38,12 @@ class WalletScreen extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               // Header
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  const Text(
-                    'Wallet',
-                    style: TextStyle(
-                      color: OfpayColors.muted,
-                      fontSize: 12,
-                    ),
-                  ),
-                  if (!walletState.isOnline)
-                    const OfpayBadge(
-                      label: 'Offline mode',
-                      variant: OfpayBadgeVariant.secondary,
-                      icon: Icon(Icons.wifi_off,
-                          size: 10, color: OfpayColors.muted),
-                    ),
-                ],
+              const Text(
+                'Wallet',
+                style: TextStyle(
+                  color: OfpayColors.muted,
+                  fontSize: 12,
+                ),
               ),
               const SizedBox(height: 2),
               Text(
@@ -129,19 +98,18 @@ class WalletScreen extends StatelessWidget {
                             color: OfpayColors.muted,
                           ),
                         ),
-                        if (walletState.isOnline)
-                          GestureDetector(
-                            onTap: onRequestAllowance,
-                            child: const Text(
-                              'Request',
-                              style: TextStyle(
-                                fontSize: 10.5,
-                                color: OfpayColors.fg,
-                                fontWeight: FontWeight.w600,
-                                decoration: TextDecoration.underline,
-                              ),
+                        GestureDetector(
+                          onTap: onRequestAllowance,
+                          child: const Text(
+                            'Request',
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              color: OfpayColors.fg,
+                              fontWeight: FontWeight.w600,
+                              decoration: TextDecoration.underline,
                             ),
                           ),
+                        ),
                       ],
                     ),
                     const SizedBox(height: 4),
@@ -160,7 +128,9 @@ class WalletScreen extends StatelessWidget {
                     ),
                     const SizedBox(height: 6),
                     Text(
-                      'Of ${allowance.maxAmount.formatGhs()}. Expires 5 Dec, 18:00.',
+                      walletState.hasAllowance
+                          ? 'Of ${allowance.maxAmount.formatGhs()}. Expires ${walletState.allowanceExpiryLabel}.'
+                          : 'No active allowance.',
                       style: const TextStyle(
                         fontSize: 9.5,
                         color: OfpayColors.muted,
