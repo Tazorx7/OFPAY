@@ -22,23 +22,6 @@ class ActivityScreen extends StatelessWidget {
 
     return Scaffold(
       backgroundColor: OfpayColors.bgPage,
-      appBar: AppBar(
-        backgroundColor: OfpayColors.bgPage,
-        elevation: 0,
-        automaticallyImplyLeading: false,
-        title: Row(
-          children: [
-            const Spacer(),
-            Text(
-              walletState.isOnline ? 'Online' : 'No network',
-              style: const TextStyle(
-                color: OfpayColors.muted,
-                fontSize: 11,
-              ),
-            ),
-          ],
-        ),
-      ),
       body: SafeArea(
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 8),

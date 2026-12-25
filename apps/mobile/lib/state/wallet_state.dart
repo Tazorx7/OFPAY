@@ -2,6 +2,8 @@
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:intl/intl.dart';
+import 'package:uuid/uuid.dart';
 
 import '../core/api_client.dart';
 import '../core/currency.dart';
@@ -10,6 +12,7 @@ import '../engine/pay_engine.dart';
 import '../models/allowance.dart';
 import '../models/api_models.dart';
 import '../models/qr_payload.dart';
+import '../models/sync_outcome.dart';
 import '../models/transaction.dart';
 import '../services/auth_service.dart';
 import '../services/database.dart';
@@ -30,6 +33,10 @@ class WalletState extends ChangeNotifier {
   final PayEngine? engine;
   final OfpayDatabase? database;
 
+  /// Explicit developer/demo mode. When false (the default), every path that
+  /// would skip signatures or engine verification fails closed.
+  final bool demoMode;
+
   /// Trusted server time, advanced monotonically between API responses.
   final ServerClock serverClock;
 
@@ -39,14 +46,16 @@ class WalletState extends ChangeNotifier {
   String? _userId;
   String? _walletId;
   String _userName = 'Kwame Mensah';
-  String _userEmail = 'kwame@example.com';
   String _deviceId = '';
+  bool _isDeviceEnrolled = false;
 
   String? get userId => _userId;
   String? get walletId => _walletId;
   String get userName => _userName;
-  String get userEmail => _userEmail;
   String get deviceId => _deviceId;
+
+  /// Whether this device's public key has been registered with OFPAY.
+  bool get isDeviceEnrolled => _isDeviceEnrolled;
 
   // --- Auth ---------------------------------------------------------------
   bool _isSignedIn = false;
@@ -73,9 +82,58 @@ class WalletState extends ChangeNotifier {
 
   OfflineAllowance get allowance => _allowance;
 
-  bool get isExpired => _allowance.isExpired;
+  /// Unix seconds of the trusted current time for display checks. Falls back
+  /// to the device clock only when no server anchor exists; payment flows
+  /// refuse an unanchored clock.
+  int get _displayNowSeconds {
+    final now = serverClock.effectiveServerNow ?? DateTime.now();
+    return now.millisecondsSinceEpoch ~/ 1000;
+  }
+
+  /// Whether the current allowance is expired according to the trusted
+  /// [serverClock] (see [_displayNowSeconds] for the fallback).
+  bool get isExpired => _allowance.isExpiredAt(_displayNowSeconds);
+
+  /// Whether the current allowance's signed `not_before` is still in the
+  /// future according to the trusted server clock.
+  bool get isAllowanceNotYetValid =>
+      _allowance.isNotYetValidAt(_displayNowSeconds);
+
+  /// Whether an allowance has been issued to this device.
+  bool get hasAllowance => _allowance.id.isNotEmpty;
+
+  /// The real expiry of the current allowance, formatted for display.
+  String get allowanceExpiryLabel => hasAllowance
+      ? DateFormat('d MMM, HH:mm').format(_allowance.expiry.toLocal())
+      : 'No active allowance';
+
+  /// Returns why [amount] cannot be paid with the current allowance, or null
+  /// when it can. Used by the UI and payment creation for the same rules.
+  String? paymentErrorForAmount(Pesewas amount) {
+    if (amount <= Pesewas.zero) {
+      return 'Please enter an amount greater than zero.';
+    }
+    if (!_allowance.isSigned) {
+      return demoMode ? null : 'No signed offline allowance is available.';
+    }
+    final now = serverClock.effectiveServerNow;
+    if (now == null) {
+      return 'Server time unavailable; connect to the network once.';
+    }
+    return _allowance.validateSpend(
+      amountMinor: amount.amount,
+      nowSeconds: now.millisecondsSinceEpoch ~/ 1000,
+    );
+  }
 
   // --- Server config (issuer keys + chain context) ------------------------
+  static const String _metaChainContext = 'chain_context';
+  static const String _metaIssuerKeys = 'issuer_keys';
+  static const String _metaWalletBalance = 'wallet_balance_minor';
+  static const String _metaPendingAllowanceKey = 'pending_allowance_key';
+  static const String _metaPendingAllowanceFingerprint =
+      'pending_allowance_fingerprint';
+
   List<IssuerKey> _issuerKeys = const [];
   String _chainContext = '';
 
@@ -96,19 +154,15 @@ class WalletState extends ChangeNotifier {
   String? get walletCardError => _walletCardError;
 
   // --- Cached verification keys -------------------------------------------
-  /// `key_id` (hex) -> 32-byte Ed25519 public key (hex), so a payment can be
-  /// verified while offline after the key was fetched once.
-  final Map<String, String> _deviceKeyHex = {};
+  /// `key_id` (hex) -> device key metadata (public key, status, validity
+  /// window), so a payment can be verified while offline and unusable keys are
+  /// rejected instead of cached forever as raw bytes.
+  final Map<String, DeviceKeyResponse> _deviceKeys = {};
   final Map<String, String> _issuerKeyHex = {};
 
   // --- Transactions -------------------------------------------------------
   final List<Transaction> _transactions = [];
-  final Set<String> _seenTransactionIds = {
-    'tx_91b2e04d0001',
-    'tx_82c1f92a0002',
-    'tx_73d4a13b0003',
-    'tx_64e5b24c0004',
-  };
+  final Set<String> _seenTransactionIds = {};
 
   List<Transaction> get transactions => List.unmodifiable(_transactions);
 
@@ -119,6 +173,7 @@ class WalletState extends ChangeNotifier {
     this.deviceSigner,
     this.engine,
     this.database,
+    this.demoMode = false,
     ServerClock? serverClock,
   }) : serverClock = serverClock ?? ServerClock(database: database);
 
@@ -132,7 +187,51 @@ class WalletState extends ChangeNotifier {
   Future<bool> restoreSession() async {
     if (!_useApi) return false;
     await serverClock.load();
-    return authService!.restoreSession();
+    final auth = authService!;
+    final restored = await auth.restoreSession();
+    if (!restored) return false;
+
+    _userId = auth.storage.userId;
+    _walletId = auth.storage.walletId;
+    _isSignedIn = true;
+    await _restoreLocalState();
+
+    // Hydrate from the backend before the UI treats startup as complete, but
+    // never block a returning user on a slow or missing network: the local
+    // snapshot above is already usable offline.
+    try {
+      await refresh().timeout(const Duration(seconds: 3));
+    } catch (_) {
+      // Offline or slow network: keep the restored local snapshot.
+    }
+    notifyListeners();
+    return true;
+  }
+
+  /// Loads the persisted local snapshot (device, config, allowance, balance)
+  /// so a restored session works before (or without) the first network call.
+  Future<void> _restoreLocalState() async {
+    final signer = deviceSigner;
+    if (signer != null && await signer.isEnrolled) {
+      _deviceId = await signer.deviceId;
+      _isDeviceEnrolled = true;
+      final keyId = await signer.enrolledKeyId;
+      final publicKeyHex = await signer.readPublicKeyHex();
+      if (keyId != null && keyId.isNotEmpty && publicKeyHex != null) {
+        _rememberLocalDeviceKey(keyId, publicKeyHex);
+      }
+    } else if (_deviceId.isEmpty) {
+      final row = await database?.getDevice();
+      final storedId = row?['device_id'] as String?;
+      if (storedId != null && storedId.isNotEmpty) _deviceId = storedId;
+    }
+    await _restoreLocalConfig();
+    await _restoreLocalAllowance();
+    final balanceRaw = await database?.getMeta(_metaWalletBalance);
+    if (balanceRaw != null) {
+      final minor = int.tryParse(balanceRaw);
+      if (minor != null && minor >= 0) _walletBalance = Pesewas(minor);
+    }
   }
 
   Future<void> register({
@@ -141,6 +240,10 @@ class WalletState extends ChangeNotifier {
     String? displayName,
   }) async {
     if (!_useApi) {
+      if (!demoMode) {
+        _error = 'API not configured';
+        throw StateError('API not configured');
+      }
       _isSignedIn = true;
       _userId = 'user_sim';
       _walletId = 'w_sim';
@@ -160,6 +263,11 @@ class WalletState extends ChangeNotifier {
       _walletId = response.walletId;
       _isSignedIn = true;
       _deviceId = await deviceSigner?.deviceId ?? 'dev_sim';
+      final chosenName = displayName?.trim();
+      if (chosenName != null && chosenName.isNotEmpty) {
+        _userName = chosenName;
+      }
+      _isDeviceEnrolled = false;
       await _loadWallet();
     } on ApiException catch (e) {
       _error = e.message;
@@ -177,6 +285,10 @@ class WalletState extends ChangeNotifier {
     required String password,
   }) async {
     if (!_useApi) {
+      if (!demoMode) {
+        _error = 'API not configured';
+        throw StateError('API not configured');
+      }
       _isSignedIn = true;
       _userId = 'user_sim';
       _walletId = 'w_sim';
@@ -195,6 +307,7 @@ class WalletState extends ChangeNotifier {
       _walletId = response.walletId;
       _isSignedIn = true;
       _deviceId = await deviceSigner?.deviceId ?? 'dev_sim';
+      _isDeviceEnrolled = false;
       await _loadWallet();
     } on ApiException catch (e) {
       _error = e.message;
@@ -211,12 +324,15 @@ class WalletState extends ChangeNotifier {
     if (_useApi) {
       await authService!.logout();
     }
+    await deviceSigner?.delete();
+    await database?.clearUserData();
     _userId = null;
     _walletId = null;
     _userName = 'Kwame Mensah';
-    _userEmail = 'kwame@example.com';
     _deviceId = '';
+    _isDeviceEnrolled = false;
     _isSignedIn = false;
+    _error = null;
     _walletBalance = Pesewas.zero;
     _allowance = OfflineAllowance(
       id: '',
@@ -226,6 +342,13 @@ class WalletState extends ChangeNotifier {
       deviceId: '',
     );
     _transactions.clear();
+    _seenTransactionIds.clear();
+    _issuerKeys = const [];
+    _chainContext = '';
+    _issuerKeyHex.clear();
+    _deviceKeys.clear();
+    _walletCard = null;
+    _walletCardError = null;
     notifyListeners();
   }
 
@@ -284,7 +407,8 @@ class WalletState extends ChangeNotifier {
 
       // 5. Remember the key and persist the device row.
       await deviceSigner!.markEnrolled(keyIdHex);
-      _deviceKeyHex[keyIdHex] = publicKeyHex;
+      _isDeviceEnrolled = true;
+      _rememberLocalDeviceKey(keyIdHex, publicKeyHex);
       await database?.upsertDevice(
         deviceId: devId,
         keyAlias: 'device_key_1',
@@ -349,7 +473,7 @@ class WalletState extends ChangeNotifier {
         qrHex: qrHex,
       );
       _walletCardError = null;
-      _deviceKeyHex[keyIdHex] = publicKeyHex;
+      _rememberLocalDeviceKey(keyIdHex, publicKeyHex);
     } catch (e) {
       _walletCardError = e.toString();
     }
@@ -363,13 +487,24 @@ class WalletState extends ChangeNotifier {
   /// the published device key.
   Future<RecipientQrPayload?> readWalletCard(String raw) async {
     final engine = this.engine;
-    if (engine == null) return RecipientQrPayload.decode(raw);
+    if (engine == null) {
+      if (!demoMode) {
+        _error = 'Payment engine unavailable';
+        return null;
+      }
+      return RecipientQrPayload.decode(raw);
+    }
     try {
+      final now = serverClock.effectiveServerNow;
+      if (now == null) {
+        _error = 'Server time unavailable; connect to the network once';
+        return null;
+      }
       final fields = engine.decodeWalletIdQr(raw);
       final keyIdHex = fields['key_id_hex'] as String;
       final publicKeyHex = await _devicePublicKeyHex(keyIdHex);
       if (publicKeyHex == null) {
-        _error = 'Unknown recipient device key';
+        _error ??= 'Unknown recipient device key';
         return null;
       }
       final verified = engine.verifyWalletIdQr(
@@ -378,8 +513,7 @@ class WalletState extends ChangeNotifier {
       );
       if (verified['valid'] != true) return null;
       final expiresAt = verified['expires_at'] as int;
-      final now = serverClock.effectiveServerNow;
-      if (now != null && now.millisecondsSinceEpoch ~/ 1000 > expiresAt) {
+      if (now.millisecondsSinceEpoch ~/ 1000 >= expiresAt) {
         _error = 'This wallet code has expired';
         return null;
       }
@@ -403,7 +537,8 @@ class WalletState extends ChangeNotifier {
   ///
   /// Signed `OFPAY1` payloads are decoded by the engine; the preview is not
   /// trusted until [verifyIncomingPayment] passes. The legacy unsigned
-  /// `OFPAY_PAY:` string is accepted only for the no-engine demo path.
+  /// `OFPAY_PAY:` string is accepted only in explicit demo mode without an
+  /// engine; a production build fails closed.
   /// Returns null for anything that is not an OFPAY payment.
   Future<PaymentQrPayload?> readPaymentPayload(String qrHex) async {
     final engine = this.engine;
@@ -433,8 +568,15 @@ class WalletState extends ChangeNotifier {
         return null;
       }
     }
+    if (!demoMode) {
+      _error = 'Payment engine unavailable';
+      return null;
+    }
     try {
-      return PaymentQrPayload.decode(utf8.decode(hexToBytes(qrHex)));
+      final text = qrHex.startsWith('OFPAY_PAY:')
+          ? qrHex
+          : utf8.decode(hexToBytes(qrHex));
+      return PaymentQrPayload.decode(text);
     } catch (_) {
       return null;
     }
@@ -451,13 +593,25 @@ class WalletState extends ChangeNotifier {
     if (!_useApi) return;
     try {
       final wallet = await walletService!.getWallet();
+      if (_walletId == null || _walletId!.isEmpty) {
+        _walletId = wallet.walletId;
+      }
       _walletBalance = Pesewas(wallet.availableMinor);
+      await _persistMeta(_metaWalletBalance, '${wallet.availableMinor}');
       await _loadConfig();
       await _ensureDeviceReady();
-      _loadAllowances();
-      _loadTransactions();
+      await _loadAllowances();
+      await _loadTransactions();
     } catch (e) {
       _error = e.toString();
+    }
+  }
+
+  Future<void> _persistMeta(String key, String value) async {
+    try {
+      await database?.setMeta(key, value);
+    } catch (_) {
+      // Local cache write failures must not break online operations.
     }
   }
 
@@ -469,11 +623,49 @@ class WalletState extends ChangeNotifier {
       final config = await walletService!.getConfigKeys();
       _issuerKeys = config.keys;
       _chainContext = config.chainContext;
+      _issuerKeyHex.clear();
       for (final key in config.keys) {
         _issuerKeyHex[key.keyId] = base64ToHex(key.publicKeyB64);
       }
+      // Persist for offline verification after a relaunch.
+      await _persistMeta(_metaChainContext, _chainContext);
+      await _persistMeta(
+        _metaIssuerKeys,
+        jsonEncode(config.keys
+            .map((k) => {
+                  'key_id': k.keyId,
+                  'public_key_b64': k.publicKeyB64,
+                  'algorithm': k.algorithm,
+                })
+            .toList()),
+      );
     } catch (_) {
       // Leave the cache empty; verification reports a clear error instead.
+    }
+  }
+
+  /// Loads the persisted chain context and issuer keys for offline verification
+  /// after a relaunch.
+  Future<void> _restoreLocalConfig() async {
+    final db = database;
+    if (db == null) return;
+    final storedContext = await db.getMeta(_metaChainContext);
+    if (storedContext != null && storedContext.isNotEmpty) {
+      _chainContext = storedContext;
+    }
+    final rawKeys = await db.getMeta(_metaIssuerKeys);
+    if (rawKeys == null || rawKeys.isEmpty) return;
+    try {
+      final decoded = jsonDecode(rawKeys) as List<dynamic>;
+      final keys = decoded
+          .map((k) => IssuerKey.fromJson(k as Map<String, dynamic>))
+          .toList();
+      _issuerKeys = keys;
+      for (final key in keys) {
+        _issuerKeyHex[key.keyId] = base64ToHex(key.publicKeyB64);
+      }
+    } catch (_) {
+      // Corrupt cache: fetched again on the next successful config call.
     }
   }
 
@@ -483,6 +675,7 @@ class WalletState extends ChangeNotifier {
     try {
       _deviceId = await deviceSigner!.deviceId;
       if (await deviceSigner!.isEnrolled) {
+        _isDeviceEnrolled = true;
         await _buildWalletCard();
       } else {
         await enrolDevice();
@@ -500,16 +693,44 @@ class WalletState extends ChangeNotifier {
     return engine.keyId(await signer.publicKeyHex);
   }
 
+  /// Caches this device's own key locally (no network metadata available).
+  void _rememberLocalDeviceKey(String keyIdHex, String publicKeyHex) {
+    _deviceKeys[keyIdHex] = DeviceKeyResponse(
+      keyId: keyIdHex,
+      deviceId: _deviceId,
+      publicKeyB64: hexToBase64(publicKeyHex),
+      status: 'active',
+    );
+  }
+
+  /// True when [key] is usable at the trusted server time; sets `_error` when
+  /// the clock is unavailable or the key is revoked/expired/not yet valid.
+  bool _deviceKeyUsable(DeviceKeyResponse key, String keyIdHex) {
+    final now = serverClock.effectiveServerNow;
+    if (now == null) {
+      _error = 'Server time unavailable; connect to the network once';
+      return false;
+    }
+    if (!key.isUsableAt(now)) {
+      _error = 'Device key $keyIdHex is revoked, expired, or not yet valid';
+      return false;
+    }
+    return true;
+  }
+
   /// 32-byte public key (hex) for [keyIdHex], from cache or `/devices/keys`.
   Future<String?> _devicePublicKeyHex(String keyIdHex) async {
-    final cached = _deviceKeyHex[keyIdHex];
-    if (cached != null) return cached;
+    final cached = _deviceKeys[keyIdHex];
+    if (cached != null) {
+      if (!_deviceKeyUsable(cached, keyIdHex)) return null;
+      return base64ToHex(cached.publicKeyB64);
+    }
     if (deviceService == null) return null;
     try {
       final key = await deviceService!.getDeviceKey(keyIdHex);
-      final hex = base64ToHex(key.publicKeyB64);
-      _deviceKeyHex[keyIdHex] = hex;
-      return hex;
+      if (!_deviceKeyUsable(key, keyIdHex)) return null;
+      _deviceKeys[keyIdHex] = key;
+      return base64ToHex(key.publicKeyB64);
     } on ApiException catch (e) {
       _error = e.message;
       return null;
@@ -533,25 +754,84 @@ class WalletState extends ChangeNotifier {
       final allowances = await walletService!.getActiveAllowances(
         deviceId: _deviceId,
       );
-      if (allowances.isNotEmpty) {
-        final a = allowances.first;
-        _allowance = OfflineAllowance(
-          id: a.allowanceId,
-          maxAmount: Pesewas(a.maxAmountMinor),
-          spentAmount: Pesewas.zero,
-          expiry: a.expiryDateTime,
-          deviceId: _deviceId,
-          nonceB64: a.nonce,
-          signatureB64: a.signatureB64,
-          issuerKeyId: a.issuerKeyId,
-          notBefore: a.notBefore,
-          mode: a.mode,
-        );
-        await database?.upsertAllowance(_allowance);
+      if (allowances.isEmpty) {
+        await _restoreLocalAllowance();
+        return;
       }
+
+      // Keep the allowance already in use when the server still lists it,
+      // otherwise take the newest active one.
+      var selected = allowances.first;
+      for (final candidate in allowances) {
+        if (candidate.allowanceId == _allowance.id) {
+          selected = candidate;
+          break;
+        }
+      }
+
+      // Never lose spend recorded locally but not yet reflected by the
+      // server (in-flight or failed syncs). The larger of the server's
+      // consumed total and local spend wins for the same allowance id.
+      var localSpent = 0;
+      if (_allowance.id == selected.allowanceId) {
+        localSpent = _allowance.spentAmount.amount;
+      }
+      final stored = await database?.getAllowances();
+      if (stored != null) {
+        for (final row in stored) {
+          if (row.id == selected.allowanceId &&
+              row.spentAmount.amount > localSpent) {
+            localSpent = row.spentAmount.amount;
+          }
+        }
+      }
+      final consumed = selected.consumedMinor > localSpent
+          ? selected.consumedMinor
+          : localSpent;
+
+      _allowance = OfflineAllowance(
+        id: selected.allowanceId,
+        maxAmount: Pesewas(selected.maxAmountMinor),
+        spentAmount: Pesewas(consumed),
+        expiry: selected.expiryDateTime,
+        deviceId: _deviceId,
+        nonceB64: selected.nonce,
+        signatureB64: selected.signatureB64,
+        issuerKeyId: selected.issuerKeyId,
+        notBefore: selected.notBefore,
+        mode: selected.mode,
+      );
+      await database?.upsertAllowance(_allowance);
     } catch (e) {
-      // Non-fatal: allowance may not exist yet
+      // Offline or endpoint failure: keep/hydrate what was persisted locally,
+      // including the signed fields needed to spend offline.
+      await _restoreLocalAllowance();
     }
+  }
+
+  /// Hydrates the current allowance from SQLite without discarding a fresher
+  /// in-memory allowance or any spend that only exists in memory.
+  Future<void> _restoreLocalAllowance() async {
+    final db = database;
+    if (db == null) return;
+    final stored = await db.getAllowances();
+    if (stored.isEmpty) return;
+
+    if (_allowance.isSigned) {
+      OfflineAllowance? match;
+      for (final row in stored) {
+        if (row.id == _allowance.id) {
+          match = row;
+          break;
+        }
+      }
+      final localSpent = match?.spentAmount.amount ?? 0;
+      if (localSpent > _allowance.spentAmount.amount) {
+        _allowance = _allowance.copyWith(spentAmount: Pesewas(localSpent));
+      }
+      return;
+    }
+    _allowance = stored.first;
   }
 
   Future<void> _loadTransactions() async {
@@ -569,7 +849,7 @@ class WalletState extends ChangeNotifier {
   Future<void> refresh() async {
     if (!_isSignedIn) return;
     if (_useApi) {
-      _loadWallet();
+      await _loadWallet();
     }
     notifyListeners();
   }
@@ -587,14 +867,16 @@ class WalletState extends ChangeNotifier {
     _setLoading(true);
     _error = null;
     try {
+      final idempotencyKey = await _allowanceIdempotencyKey(amountMinor);
       final response = await walletService!.requestAllowance(
         deviceId: _deviceId,
         amountMinor: amountMinor,
+        idempotencyKey: idempotencyKey,
       );
       _allowance = OfflineAllowance(
         id: response.allowanceId,
         maxAmount: Pesewas(response.maxAmountMinor),
-        spentAmount: Pesewas.zero,
+        spentAmount: Pesewas(response.consumedMinor),
         expiry: response.expiryDateTime,
         deviceId: _deviceId,
         nonceB64: response.nonce,
@@ -605,6 +887,8 @@ class WalletState extends ChangeNotifier {
       );
       _walletBalance = Pesewas(_walletBalance.amount - response.maxAmountMinor);
       await database?.upsertAllowance(_allowance);
+      await _persistMeta(_metaWalletBalance, '${_walletBalance.amount}');
+      await _clearAllowanceIdempotencyKey();
       notifyListeners();
     } on ApiException catch (e) {
       _error = e.message;
@@ -639,6 +923,13 @@ class WalletState extends ChangeNotifier {
     final engine = this.engine;
     final signer = deviceSigner;
     if (engine == null || signer == null || !_allowance.isSigned) {
+      if (!demoMode) {
+        throw StateError(
+          _allowance.isSigned
+              ? 'Payment engine unavailable; cannot sign this payment'
+              : 'No signed offline allowance; request one while online',
+        );
+      }
       return _createUnsignedPayload(
         recipientWallet: recipientWallet,
         amount: amount,
@@ -659,12 +950,22 @@ class WalletState extends ChangeNotifier {
       );
     }
 
-    final counter = await database?.incrementCounter() ?? 1;
     final serverNow = serverClock.effectiveServerNow;
     if (serverNow == null) {
       throw StateError('Server time unavailable; connect to the network once');
     }
     final now = serverNow.millisecondsSinceEpoch ~/ 1000;
+
+    // Local enforcement mirrors the engine/backend: signed allowance required,
+    // not_before reached, unexpired, single-use at most once, amount within
+    // the remaining cap. Evaluated with the trusted server clock.
+    final spendError = _allowance.validateSpend(
+      amountMinor: amount.amount,
+      nowSeconds: now,
+    );
+    if (spendError != null) throw StateError(spendError);
+
+    final counter = await database?.incrementCounter() ?? 1;
     final senderKeyId = await _senderKeyIdHex();
 
     // The allowance exactly as the issuer signed it.
@@ -688,7 +989,7 @@ class WalletState extends ChangeNotifier {
       'currency': 'GHS',
       'counter': counter,
       'created_at_device': now,
-      'expires_at': now + 3600,
+      'expires_at': _allowance.paymentExpiresAt(now),
       'chain_context': _chainContext,
     };
 
@@ -716,11 +1017,15 @@ class WalletState extends ChangeNotifier {
       qrHex: qrHex,
     );
 
-    // Persist the outgoing payment (the API wants base64 of the QR bytes).
+    // Persist the outgoing payment before it can be shown or synced. The
+    // stable batch id doubles as the Idempotency-Key for every retry.
     await database?.insertOutgoing(
       txId: txId,
       qrB64: _qrB64(payload),
       paymentJson: jsonEncode(paymentJson),
+      batchId: const Uuid().v4(),
+      amountMinor: amount.amount,
+      allowanceId: _allowance.id,
     );
 
     return payload;
@@ -731,6 +1036,9 @@ class WalletState extends ChangeNotifier {
     required String recipientWallet,
     required Pesewas amount,
   }) async {
+    if (!demoMode) {
+      throw StateError('Unsigned payments are disabled');
+    }
     final counter = await database?.incrementCounter() ?? 1;
     final now = serverClock.effectiveServerNow ?? DateTime.now();
     return PaymentQrPayload(
@@ -772,6 +1080,17 @@ class WalletState extends ChangeNotifier {
         final preview = engine.decodeQr(qrHex);
         final issuerKeyId = preview['issuer_key_id_hex'] as String;
         final senderKeyId = preview['sender_key_id_hex'] as String;
+        final txId = preview['tx_id'] as String;
+        final recipientHex = preview['recipient_wallet_id_hex'] as String?;
+
+        if (!await _isRecipientOf(recipientHex)) {
+          _error = 'This payment is addressed to a different wallet';
+          return false;
+        }
+        if (await _hasSeenTransaction(txId)) {
+          _error = 'This payment has already been accepted';
+          return false;
+        }
 
         if (_chainContext.isEmpty) await _loadConfig();
         if (_chainContext.isEmpty) {
@@ -781,12 +1100,12 @@ class WalletState extends ChangeNotifier {
 
         final issuerHex = await _issuerPublicKeyHex(issuerKeyId);
         if (issuerHex == null) {
-          _error = 'Unknown issuer key $issuerKeyId';
+          _error ??= 'Unknown issuer key $issuerKeyId';
           return false;
         }
         final deviceHex = await _devicePublicKeyHex(senderKeyId);
         if (deviceHex == null) {
-          _error = 'Unknown sender device key $senderKeyId';
+          _error ??= 'Unknown sender device key $senderKeyId';
           return false;
         }
 
@@ -805,27 +1124,75 @@ class WalletState extends ChangeNotifier {
           serverNow: serverNow.millisecondsSinceEpoch ~/ 1000,
           expectedChainContext: _chainContext,
         );
-        return result['tx_id'] != null;
+        if (result['tx_id'] == null) return false;
+        if (result['recipient_wallet_id_hex'] !=
+            preview['recipient_wallet_id_hex']) {
+          _error = 'This payment is addressed to a different wallet';
+          return false;
+        }
+        return true;
       } catch (e) {
         _error = e.toString();
         return false;
       }
     }
 
-    // Simulated verification (no engine): decode QR payload and do basic checks
+    // Simulated verification (no engine): only available in explicit demo
+    // mode; a production build without the engine must fail closed.
+    if (!demoMode) {
+      _error = 'Payment engine unavailable';
+      return false;
+    }
     try {
       final decoded = PaymentQrPayload.decode(qrHex);
       if (decoded == null) return false;
+      if (!_isRecipientAddress(decoded.recipientWallet)) {
+        _error = 'This payment is addressed to a different wallet';
+        return false;
+      }
+      if (await _hasSeenTransaction(decoded.transactionId)) {
+        _error = 'This payment has already been accepted';
+        return false;
+      }
       final now = serverClock.effectiveServerNow ?? DateTime.now();
       final notExpired = now.isBefore(
         decoded.timestamp.add(const Duration(days: 7)),
       );
       final signatureValid = decoded.signature.startsWith('ed25519_sig_');
-      final notSeen = !_seenTransactionIds.contains(decoded.transactionId);
-      return signatureValid && notExpired && notSeen;
+      return signatureValid && notExpired;
     } catch (_) {
       return false;
     }
+  }
+
+  /// Checks a 16-byte hex recipient wallet id against the signed-in wallet.
+  Future<bool> _isRecipientOf(String? walletHex) async {
+    final walletId = _walletId;
+    if (walletId == null || walletId.isEmpty || walletHex == null) {
+      return false;
+    }
+    try {
+      return uuidToHex16(walletId) == walletHex.toLowerCase();
+    } on FormatException {
+      return false;
+    }
+  }
+
+  /// Checks the legacy string form's recipient wallet against the signed-in
+  /// wallet. Only used by the no-engine demo path.
+  bool _isRecipientAddress(String recipient) {
+    final walletId = _walletId;
+    if (walletId == null || walletId.isEmpty) return false;
+    return recipient.trim() == walletId;
+  }
+
+  /// True when [txId] was already accepted on this device (memory or SQLite).
+  Future<bool> _hasSeenTransaction(String txId) async {
+    if (_seenTransactionIds.contains(txId)) return true;
+    if (_transactions.any((t) => t.id == txId && !t.isOutgoing)) return true;
+    final db = database;
+    if (db != null && await db.hasIncoming(txId)) return true;
+    return false;
   }
 
   /// Record an outgoing payment locally and sync to the backend.
@@ -833,6 +1200,46 @@ class WalletState extends ChangeNotifier {
     PaymentQrPayload payload,
     String recipientName,
   ) async {
+    // Defensive re-check before charging local spend: the allowance cap,
+    // expiry, `not_before` and single-use rules must hold at record time too.
+    if (_allowance.isSigned) {
+      final serverNow = serverClock.effectiveServerNow;
+      if (serverNow == null) {
+        throw StateError(
+          'Server time unavailable; connect to the network once',
+        );
+      }
+      final spendError = _allowance.validateSpend(
+        amountMinor: payload.amount.amount,
+        nowSeconds: serverNow.millisecondsSinceEpoch ~/ 1000,
+      );
+      if (spendError != null) throw StateError(spendError);
+    }
+    // Guarantee a durable outbox row even when the caller did not come from
+    // `createPaymentPayload` (e.g. tests or legacy payloads).
+    final db = database;
+    if (db != null) {
+      final existing = await db.getOutgoing(payload.transactionId);
+      if (existing == null) {
+        await db.insertOutgoing(
+          txId: payload.transactionId,
+          qrB64: _qrB64(payload),
+          paymentJson: jsonEncode({
+            'tx_id': payload.transactionId,
+            'allowance_id': payload.allowanceId.isNotEmpty
+                ? payload.allowanceId
+                : _allowance.id,
+            'amount_minor': payload.amount.amount,
+            'counter': payload.counter,
+          }),
+          batchId: const Uuid().v4(),
+          amountMinor: payload.amount.amount,
+          allowanceId: payload.allowanceId.isNotEmpty
+              ? payload.allowanceId
+              : _allowance.id,
+        );
+      }
+    }
     _allowance = _allowance.copyWith(
       spentAmount: _allowance.spentAmount + payload.amount,
     );
@@ -864,47 +1271,126 @@ class WalletState extends ChangeNotifier {
     );
     notifyListeners();
 
-    // Sync to backend
+    // Sync to backend. Only the per-item results say whether the payment was
+    // accepted, needs review, or was rejected; HTTP 200 alone means nothing.
     if (_useApi) {
       try {
-        await walletService!.syncTransactions(
+        final txId = payload.transactionId;
+        final row = await database?.getOutgoing(txId);
+        var batchId = (row?['batch_id'] as String?) ?? '';
+        if (batchId.isEmpty) {
+          batchId = const Uuid().v4();
+          await database?.updateOutgoingBatchId(txId, batchId);
+        }
+        final response = await walletService!.syncTransactions(
           items: [
-            {'tx_id': payload.transactionId, 'qr_b64': _qrB64(payload)},
+            {'tx_id': txId, 'qr_b64': _qrB64(payload)},
           ],
+          batchId: batchId,
         );
-        await database?.updateOutgoingState(
-          payload.transactionId,
-          'BLOCKCHAIN_SUBMISSION',
-        );
+        final outcome = interpretSyncResponse(response, txId);
+        if (outcome.transient) {
+          final nowMs = DateTime.now().millisecondsSinceEpoch;
+          await database?.markOutgoingAttempt(
+            txId,
+            error: outcome.error ?? 'TRANSIENT',
+            nextAttemptAtMs: nowMs + retryDelayMs(0),
+          );
+          _error = 'Payment saved locally. Sync will retry when online.';
+          notifyListeners();
+        } else {
+          await applyOutgoingOutcome(txId, outcome.state);
+        }
       } catch (e) {
         _error = 'Payment saved locally. Sync will retry when online.';
       }
     }
   }
 
-  /// Accept an incoming payment: verify, store locally, sync to backend.
-  Future<void> acceptIncomingPayment(
+  /// Applies a definitive server sync/chain outcome to a persisted outgoing
+  /// payment.
+  ///
+  /// Honors the exact server state instead of assuming success. Terminal
+  /// failures refund the locally reserved allowance spend once, guarded by the
+  /// atomic row transition so retries cannot double-refund.
+  Future<bool> applyOutgoingOutcome(String txId, String state) async {
+    final normalized = normalizeServerTransactionState(state) ?? state;
+    final db = database;
+    var changed = false;
+    if (db != null) {
+      try {
+        final previous = await db.transitionOutgoingState(
+          txId,
+          normalized,
+          refundSpend: isTerminalFailureState(normalized),
+        );
+        if (previous != null) {
+          changed = true;
+          if (isTerminalFailureState(normalized) &&
+              !isTerminalFailureState(previous)) {
+            await _reloadCurrentAllowanceSpend();
+          }
+        }
+      } catch (_) {
+        // Local persistence failed; still show the honest server state.
+      }
+    }
+    _updateTransactionState(txId, prdStateFromStatus(normalized));
+    notifyListeners();
+    return changed;
+  }
+
+  /// Applies a server chain outcome to a locally accepted incoming payment.
+  Future<bool> applyIncomingOutcome(String txId, String state) async {
+    final normalized = normalizeServerTransactionState(state) ?? state;
+    final db = database;
+    var changed = false;
+    if (db != null) {
+      try {
+        final previous = await db.transitionIncomingState(txId, normalized);
+        changed = previous != null;
+      } catch (_) {
+        // Local persistence failed; still show the honest server state.
+      }
+    }
+    _updateTransactionState(txId, prdStateFromStatus(normalized));
+    notifyListeners();
+    return changed;
+  }
+
+  /// Accept an incoming payment: verify, store locally as `LOCALLY_VERIFIED`.
+  ///
+  /// Only the sender's own device may upload a payment to `POST
+  /// /transactions/sync`; the recipient records the locally verified QR and
+  /// sees settlement when the sender syncs and the chain confirms.
+  Future<bool> acceptIncomingPayment(
     String qrHex,
     PaymentQrPayload payload,
   ) async {
     final verified = await verifyIncomingPayment(qrHex);
     if (!verified) {
-      _error = 'Payment verification failed';
-      return;
+      _error ??= 'Payment verification failed';
+      return false;
     }
 
-    if (_useApi) {
-      try {
-        await walletService!.syncTransactions(
-          items: [
-            {'tx_id': payload.transactionId, 'qr_b64': _qrB64(payload)},
-          ],
-        );
-      } catch (e) {
-        _error = e.toString();
-        rethrow;
+    final db = database;
+    if (db != null) {
+      final inserted = await db.insertIncoming(
+        txId: payload.transactionId,
+        qrB64: _qrB64Raw(qrHex),
+        amountMinor: payload.amount.amount,
+        senderWalletId: payload.senderWallet,
+        senderDeviceId: payload.senderDevice,
+        senderName: payload.senderName,
+      );
+      if (!inserted) {
+        _seenTransactionIds.add(payload.transactionId);
+        _error = 'This payment has already been accepted';
+        return false;
       }
     }
+    _seenTransactionIds.add(payload.transactionId);
+    _error = null;
 
     final initials = payload.senderName.trim().isNotEmpty
         ? payload.senderName
@@ -930,27 +1416,8 @@ class WalletState extends ChangeNotifier {
         prdState: PrdTransactionState.locallyVerified,
       ),
     );
-    await database?.insertIncoming(
-      txId: payload.transactionId,
-      qrB64: _qrB64Raw(qrHex),
-      amountMinor: payload.amount.amount,
-      senderWalletId: payload.senderWallet,
-      senderDeviceId: payload.senderDevice,
-      senderName: payload.senderName,
-    );
     notifyListeners();
-  }
-
-  // -----------------------------------------------------------------------
-  // Network toggle (demo / offline testing)
-  // -----------------------------------------------------------------------
-
-  bool _isOnline = false;
-  bool get isOnline => _isOnline;
-
-  void toggleNetwork() {
-    _isOnline = !_isOnline;
-    notifyListeners();
+    return true;
   }
 
   // -----------------------------------------------------------------------
@@ -973,25 +1440,53 @@ class WalletState extends ChangeNotifier {
       amount: Pesewas(s.amountMinor),
       isOutgoing: isOutgoing,
       timestamp: s.serverReceivedAt ?? DateTime.now(),
-      prdState: _prdStateFromStatus(s.status),
+      prdState: prdStateFromStatus(s.status),
     );
   }
 
-  PrdTransactionState _prdStateFromStatus(String status) {
-    switch (status) {
-      case 'RECONCILED':
-        return PrdTransactionState.reconciled;
-      case 'REJECTED':
-        return PrdTransactionState.rejected;
-      case 'CONFLICT':
-        return PrdTransactionState.conflict;
-      case 'EXPIRED':
-        return PrdTransactionState.expired;
-      case 'REVIEW_REQUIRED':
-        return PrdTransactionState.reviewRequired;
-      default:
-        return PrdTransactionState.pendingSync;
+  void _updateTransactionState(String txId, PrdTransactionState state) {
+    final index = _transactions.indexWhere((t) => t.id == txId);
+    if (index == -1) return;
+    final current = _transactions[index];
+    if (current.prdState == state) return;
+    _transactions[index] = current.copyWith(prdState: state);
+  }
+
+  Future<void> _reloadCurrentAllowanceSpend() async {
+    final db = database;
+    if (db == null) return;
+    final rows = await db.getAllowances();
+    for (final row in rows) {
+      if (row.id == _allowance.id) {
+        _allowance = _allowance.copyWith(spentAmount: row.spentAmount);
+        return;
+      }
     }
+  }
+
+  Future<String> _allowanceIdempotencyKey(int amountMinor) async {
+    final db = database;
+    final fingerprint = '$_deviceId:$amountMinor';
+    if (db != null) {
+      final storedKey = await db.getMeta(_metaPendingAllowanceKey);
+      const fingerprintKey = _metaPendingAllowanceFingerprint;
+      final storedFingerprint = await db.getMeta(fingerprintKey);
+      if (storedKey != null &&
+          storedKey.isNotEmpty &&
+          storedFingerprint == fingerprint) {
+        return storedKey;
+      }
+      final key = const Uuid().v4();
+      await _persistMeta(_metaPendingAllowanceKey, key);
+      await _persistMeta(_metaPendingAllowanceFingerprint, fingerprint);
+      return key;
+    }
+    return const Uuid().v4();
+  }
+
+  Future<void> _clearAllowanceIdempotencyKey() async {
+    await database?.deleteMeta(_metaPendingAllowanceKey);
+    await database?.deleteMeta(_metaPendingAllowanceFingerprint);
   }
 
   // -----------------------------------------------------------------------

@@ -247,6 +247,7 @@ async fn issuance_reserves_funds_and_returns_a_verifiable_signature() {
         .parse()
         .expect("uuid");
     assert_eq!(data["max_amount_minor"].as_u64(), Some(3_000));
+    assert_eq!(data["consumed_minor"].as_u64(), Some(0));
     assert_eq!(data["mode"], "multi_spend");
     let not_before = data["not_before"].as_i64().expect("not_before");
     let expires_at = data["expires_at"].as_i64().expect("expires_at");
@@ -498,6 +499,41 @@ async fn active_lists_owned_unexpired_allowances() {
     let (status, _, body) = call(&app, "GET", "/allowances/active", Some(&owner_token), None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"]["allowances"].as_array().unwrap().len(), 2);
+    assert!(
+        body["data"]["allowances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["consumed_minor"].as_u64() == Some(0)),
+        "{body}"
+    );
+
+    // Consumed spend is exposed so a refreshed client does not reset it to 0.
+    let second_id: Uuid = second["data"]["allowance_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    sqlx_core::query::query(
+        "UPDATE offline_allowances SET consumed_minor = 400 WHERE allowance_id = $1",
+    )
+    .bind(second_id)
+    .execute(&pool)
+    .await
+    .expect("record consumption");
+    let (status, _, body) = call(&app, "GET", "/allowances/active", Some(&owner_token), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["data"]["allowances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["allowance_id"] == second_id.to_string())
+            .expect("second allowance")["consumed_minor"]
+            .as_u64(),
+        Some(400),
+        "{body}"
+    );
 
     let uri = format!("/allowances/active?device_id={device_id}");
     let (status, _, body) = call(&app, "GET", &uri, Some(&owner_token), None).await;
