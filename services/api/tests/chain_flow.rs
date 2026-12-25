@@ -1381,6 +1381,65 @@ async fn checkpoint_worker_retries_a_failed_epoch_in_place() {
 }
 
 #[tokio::test]
+async fn checkpoint_worker_recovers_from_a_terminal_failed_epoch() {
+    let _guard = chain_guard().await;
+    let pool = pool().await;
+    let _ = settle_one(&pool).await;
+
+    let mock = MockChain::new(Vec::new());
+    assert_eq!(
+        ofpay_api::checkpoint::run_once(&pool, &mock)
+            .await
+            .expect("first anchor"),
+        1
+    );
+    let first = latest_checkpoint(&pool).await;
+    let failed_epoch = first.get::<i64, _>("epoch");
+    let failed_root: String = first.get("root");
+
+    // Simulate a mined anchor transaction that reverted: the row records the
+    // transaction hash and becomes terminal, and the epoch is not on chain.
+    sqlx_core::query::query(
+        "UPDATE chain_checkpoints \
+         SET status = 'failed', anchor_tx_hash = $2, last_error = 'anchor reverted' \
+         WHERE epoch = $1",
+    )
+    .bind(failed_epoch)
+    .bind(format!("0x{}", "ab".repeat(32)))
+    .execute(&pool)
+    .await
+    .expect("mark epoch failed");
+    mock.checkpoints
+        .lock()
+        .expect("mock checkpoints")
+        .remove(&(failed_epoch as u64));
+
+    // The worker must not wedge: it keeps the failed row and opens the next
+    // epoch for the same confirmed set.
+    assert_eq!(
+        ofpay_api::checkpoint::run_once(&pool, &mock)
+            .await
+            .expect("recover after terminal failure"),
+        1
+    );
+    let second = latest_checkpoint(&pool).await;
+    assert_eq!(second.get::<i64, _>("epoch"), failed_epoch + 1);
+    assert_eq!(second.get::<String, _>("status"), "submitted");
+    assert_eq!(second.get::<String, _>("root"), failed_root);
+    assert_eq!(second.get::<Option<String>, _>("previous_hash"), None);
+    assert_eq!(checkpoint_count(&pool).await, 2);
+
+    // The next epoch is in flight, so a further tick does not pile up epochs.
+    assert_eq!(
+        ofpay_api::checkpoint::run_once(&pool, &mock)
+            .await
+            .expect("in flight"),
+        0
+    );
+    assert_eq!(checkpoint_count(&pool).await, 2);
+}
+
+#[tokio::test]
 async fn checkpoint_worker_accepts_an_epoch_the_chain_already_has() {
     let _guard = chain_guard().await;
     let pool = pool().await;

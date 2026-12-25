@@ -316,7 +316,10 @@ notary. A checkpoint is only created when the root changes, and each anchor
 links to the previous one through `previous_hash`, forming a hash chain. One
 anchor is in flight at a time; a submit is recovered from `checkpointAt` if the
 process dies between the node accepting it and the database update. Epochs are
-strictly increasing and each is written once on-chain.
+strictly increasing and each is written once on-chain. A transport failure
+without a transaction hash retries the same epoch; a terminal mined revert keeps
+its `failed` row for the audit and the worker opens the next epoch instead of
+wedging.
 
 The audit recomputes the root and hash from the stored `registrations`, checks
 that `checkpointAt(epoch)` returns the same hash, verifies the chain link, and
