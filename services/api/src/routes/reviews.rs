@@ -4,12 +4,16 @@
 //! `first` claim, the incoming payment is stored in `review_claims` as the
 //! `other` claim. App admins cast one immutable vote each; the second matching
 //! vote resolves the case in the same transaction. An admin who owns a wallet on
-//! either side is recused, and reviews whose first claim already reached the
-//! chain are refused.
+//! either side is recused. Once the first claim is `submitted`/`confirming`/
+//! `confirmed` on the outbox it is chain-bound: no new review is opened against
+//! it (the chain registration is final), and existing reviews on such a claim
+//! can only `CONFIRM_FIRST`.
 //!
 //! Wallet settlement is still deferred: resolving a decision corrects
 //! `offline_allowances.consumed_minor`, so the §4.8 release job later returns the
 //! right unused reserve. No `reserved_minor` is moved here.
+
+use std::collections::HashMap;
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
@@ -151,15 +155,14 @@ pub async fn list(
     .await
     .map_err(|error| ApiError::from_db(error, "list reviews"))?;
 
-    let mut reviews = Vec::with_capacity(rows.len());
-    for row in rows {
-        let review_id: Uuid = row
-            .try_get("review_id")
-            .map_err(|_| ApiError::internal("could not read a review row"))?;
-        if let Some(view) = load_review(&state, review_id).await? {
-            reviews.push(view);
-        }
-    }
+    let review_ids = rows
+        .iter()
+        .map(|row| {
+            row.try_get::<Uuid, _>("review_id")
+                .map_err(|_| ApiError::internal("could not read a review row"))
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    let reviews = load_reviews(&state, &review_ids).await?;
     Ok(ok(ReviewListResponse { reviews }))
 }
 
@@ -307,7 +310,15 @@ pub async fn decide(
 }
 
 async fn load_review(state: &AppState, review_id: Uuid) -> Result<Option<ReviewView>, ApiError> {
-    let row = sqlx_core::query::query(
+    Ok(load_reviews(state, &[review_id]).await?.into_iter().next())
+}
+
+async fn load_reviews(state: &AppState, review_ids: &[Uuid]) -> Result<Vec<ReviewView>, ApiError> {
+    if review_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let rows = sqlx_core::query::query(
         "SELECT r.review_id, r.state, r.decision, r.reason, r.created_at, r.resolved_at, \
                 t.tx_id AS first_tx_id, t.amount_minor AS first_amount, \
                 t.sender_wallet_id AS first_sender, t.recipient_wallet_id AS first_recipient, \
@@ -318,28 +329,35 @@ async fn load_review(state: &AppState, review_id: Uuid) -> Result<Option<ReviewV
          FROM reviews r \
          JOIN transactions t ON t.tx_id = r.first_tx_id \
          JOIN review_claims c ON c.review_id = r.review_id \
-         WHERE r.review_id = $1",
+         WHERE r.review_id = ANY($1) \
+         ORDER BY r.created_at DESC, r.review_id",
     )
-    .bind(review_id)
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(|error| ApiError::from_db(error, "read review"))?;
-
-    let Some(row) = row else {
-        return Ok(None);
-    };
-
-    let votes = sqlx_core::query::query(
-        "SELECT admin_user_id, decision, created_at FROM review_votes \
-         WHERE review_id = $1 ORDER BY created_at, admin_user_id",
-    )
-    .bind(review_id)
+    .bind(review_ids)
     .fetch_all(&state.pool)
     .await
-    .map_err(|error| ApiError::from_db(error, "read review votes"))?
-    .iter()
-    .map(|vote| -> Result<VoteView, ApiError> {
-        Ok(VoteView {
+    .map_err(|error| ApiError::from_db(error, "read reviews"))?;
+
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // One query for every review's votes, then group by review in memory, so
+    // listing N reviews stays at a constant number of queries.
+    let vote_rows = sqlx_core::query::query(
+        "SELECT review_id, admin_user_id, decision, created_at FROM review_votes \
+         WHERE review_id = ANY($1) ORDER BY review_id, created_at, admin_user_id",
+    )
+    .bind(review_ids)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|error| ApiError::from_db(error, "read review votes"))?;
+
+    let mut votes_by_review: HashMap<Uuid, Vec<VoteView>> = HashMap::new();
+    for vote in &vote_rows {
+        let review_id: Uuid = vote
+            .try_get("review_id")
+            .map_err(|_| ApiError::internal("could not read a vote"))?;
+        let view = VoteView {
             admin_user_id: vote
                 .try_get("admin_user_id")
                 .map_err(|_| ApiError::internal("could not read a vote"))?,
@@ -349,71 +367,77 @@ async fn load_review(state: &AppState, review_id: Uuid) -> Result<Option<ReviewV
             created_at: vote
                 .try_get("created_at")
                 .map_err(|_| ApiError::internal("could not read a vote"))?,
-        })
-    })
-    .collect::<Result<Vec<_>, ApiError>>()?;
+        };
+        votes_by_review.entry(review_id).or_default().push(view);
+    }
 
-    Ok(Some(ReviewView {
-        review_id: row
+    let mut reviews = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let review_id: Uuid = row
             .try_get("review_id")
-            .map_err(|_| ApiError::internal("could not read the review"))?,
-        state: row
-            .try_get("state")
-            .map_err(|_| ApiError::internal("could not read the review"))?,
-        decision: row
-            .try_get("decision")
-            .map_err(|_| ApiError::internal("could not read the review"))?,
-        reason: row
-            .try_get("reason")
-            .map_err(|_| ApiError::internal("could not read the review"))?,
-        created_at: row
-            .try_get("created_at")
-            .map_err(|_| ApiError::internal("could not read the review"))?,
-        resolved_at: row
-            .try_get("resolved_at")
-            .map_err(|_| ApiError::internal("could not read the review"))?,
-        first: ClaimView {
-            tx_id: row
-                .try_get("first_tx_id")
-                .map_err(|_| ApiError::internal("could not read the first claim"))?,
-            amount_minor: row
-                .try_get("first_amount")
-                .map_err(|_| ApiError::internal("could not read the first claim"))?,
-            sender_wallet_id: row
-                .try_get("first_sender")
-                .map_err(|_| ApiError::internal("could not read the first claim"))?,
-            recipient_wallet_id: row
-                .try_get("first_recipient")
-                .map_err(|_| ApiError::internal("could not read the first claim"))?,
-            counter: row
-                .try_get("first_counter")
-                .map_err(|_| ApiError::internal("could not read the first claim"))?,
+            .map_err(|_| ApiError::internal("could not read the review"))?;
+        let votes = votes_by_review.remove(&review_id).unwrap_or_default();
+        reviews.push(ReviewView {
+            review_id,
             state: row
-                .try_get("first_state")
-                .map_err(|_| ApiError::internal("could not read the first claim"))?,
-        },
-        other: ClaimView {
-            tx_id: row
-                .try_get("other_tx_id")
-                .map_err(|_| ApiError::internal("could not read the other claim"))?,
-            amount_minor: row
-                .try_get("other_amount")
-                .map_err(|_| ApiError::internal("could not read the other claim"))?,
-            sender_wallet_id: row
-                .try_get("other_sender")
-                .map_err(|_| ApiError::internal("could not read the other claim"))?,
-            recipient_wallet_id: row
-                .try_get("other_recipient")
-                .map_err(|_| ApiError::internal("could not read the other claim"))?,
-            counter: row
-                .try_get("other_counter")
-                .map_err(|_| ApiError::internal("could not read the other claim"))?,
-            state: row
-                .try_get("other_state")
-                .map_err(|_| ApiError::internal("could not read the other claim"))?,
-        },
-        votes,
-    }))
+                .try_get("state")
+                .map_err(|_| ApiError::internal("could not read the review"))?,
+            decision: row
+                .try_get("decision")
+                .map_err(|_| ApiError::internal("could not read the review"))?,
+            reason: row
+                .try_get("reason")
+                .map_err(|_| ApiError::internal("could not read the review"))?,
+            created_at: row
+                .try_get("created_at")
+                .map_err(|_| ApiError::internal("could not read the review"))?,
+            resolved_at: row
+                .try_get("resolved_at")
+                .map_err(|_| ApiError::internal("could not read the review"))?,
+            first: ClaimView {
+                tx_id: row
+                    .try_get("first_tx_id")
+                    .map_err(|_| ApiError::internal("could not read the first claim"))?,
+                amount_minor: row
+                    .try_get("first_amount")
+                    .map_err(|_| ApiError::internal("could not read the first claim"))?,
+                sender_wallet_id: row
+                    .try_get("first_sender")
+                    .map_err(|_| ApiError::internal("could not read the first claim"))?,
+                recipient_wallet_id: row
+                    .try_get("first_recipient")
+                    .map_err(|_| ApiError::internal("could not read the first claim"))?,
+                counter: row
+                    .try_get("first_counter")
+                    .map_err(|_| ApiError::internal("could not read the first claim"))?,
+                state: row
+                    .try_get("first_state")
+                    .map_err(|_| ApiError::internal("could not read the first claim"))?,
+            },
+            other: ClaimView {
+                tx_id: row
+                    .try_get("other_tx_id")
+                    .map_err(|_| ApiError::internal("could not read the other claim"))?,
+                amount_minor: row
+                    .try_get("other_amount")
+                    .map_err(|_| ApiError::internal("could not read the other claim"))?,
+                sender_wallet_id: row
+                    .try_get("other_sender")
+                    .map_err(|_| ApiError::internal("could not read the other claim"))?,
+                recipient_wallet_id: row
+                    .try_get("other_recipient")
+                    .map_err(|_| ApiError::internal("could not read the other claim"))?,
+                counter: row
+                    .try_get("other_counter")
+                    .map_err(|_| ApiError::internal("could not read the other claim"))?,
+                state: row
+                    .try_get("other_state")
+                    .map_err(|_| ApiError::internal("could not read the other claim"))?,
+            },
+            votes,
+        });
+    }
+    Ok(reviews)
 }
 
 async fn is_recused(
@@ -478,12 +502,88 @@ async fn execute_decision(
     other_tx_id: &str,
     admin_user_id: Uuid,
 ) -> Result<(), ApiError> {
-    let first = sqlx_core::query::query(
-        "SELECT t.allowance_id, t.amount_minor, t.state AS tx_state, \
-                o.status AS outbox_status \
+    // Take every lock in the global order shared with sync and the chain
+    // worker: devices → offline_allowances → transactions → blockchain_outbox
+    // → review_claims. The immutable ids needed to find the rows are read
+    // without a lock first.
+    let ids = sqlx_core::query::query(
+        "SELECT t.allowance_id AS first_allowance, t.sender_device_id AS first_device, \
+                c.allowance_id AS other_allowance, c.sender_device_id AS other_device \
          FROM transactions t \
-         LEFT JOIN blockchain_outbox o ON o.tx_id = t.tx_id \
-         WHERE t.tx_id = $1 FOR UPDATE OF t",
+         JOIN review_claims c ON c.review_id = $2 \
+         WHERE t.tx_id = $1",
+    )
+    .bind(first_tx_id)
+    .bind(review_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|error| ApiError::from_db(error, "read claim lock ids"))?;
+    let Some(ids) = ids else {
+        return Err(ApiError::internal("the first or other claim vanished"));
+    };
+    let pre_first_allowance: Uuid = ids
+        .try_get("first_allowance")
+        .map_err(|_| ApiError::internal("could not read the first claim"))?;
+    let first_device: Uuid = ids
+        .try_get("first_device")
+        .map_err(|_| ApiError::internal("could not read the first claim"))?;
+    let pre_other_allowance: Uuid = ids
+        .try_get("other_allowance")
+        .map_err(|_| ApiError::internal("could not read the other claim"))?;
+    let other_device: Uuid = ids
+        .try_get("other_device")
+        .map_err(|_| ApiError::internal("could not read the other claim"))?;
+
+    let mut device_ids = [first_device, other_device];
+    device_ids.sort();
+    let mut locked_device: Option<Uuid> = None;
+    for device_id in device_ids {
+        if locked_device == Some(device_id) {
+            continue;
+        }
+        locked_device = Some(device_id);
+        sqlx_core::query::query("SELECT 1 FROM devices WHERE id = $1 FOR UPDATE")
+            .bind(device_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|error| ApiError::from_db(error, "lock claim device"))?;
+    }
+
+    let mut allowance_ids = [pre_first_allowance, pre_other_allowance];
+    allowance_ids.sort();
+    let mut locked_allowance: Option<Uuid> = None;
+    let mut other_allowance_expires_at: Option<i64> = None;
+    let mut other_allowance_not_before: Option<i64> = None;
+    for allowance_id in allowance_ids {
+        if locked_allowance == Some(allowance_id) {
+            continue;
+        }
+        locked_allowance = Some(allowance_id);
+        let row = sqlx_core::query::query(
+            "SELECT expires_at, not_before FROM offline_allowances \
+             WHERE allowance_id = $1 FOR UPDATE",
+        )
+        .bind(allowance_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|error| ApiError::from_db(error, "lock claim allowance"))?;
+        if allowance_id == pre_other_allowance {
+            if let Some(row) = row {
+                other_allowance_expires_at = Some(
+                    row.try_get("expires_at")
+                        .map_err(|_| ApiError::internal("could not read the other allowance"))?,
+                );
+                other_allowance_not_before = Some(
+                    row.try_get("not_before")
+                        .map_err(|_| ApiError::internal("could not read the other allowance"))?,
+                );
+            }
+        }
+    }
+
+    let first = sqlx_core::query::query(
+        "SELECT allowance_id, amount_minor, state AS tx_state \
+         FROM transactions WHERE tx_id = $1 FOR UPDATE",
     )
     .bind(first_tx_id)
     .fetch_optional(&mut *conn)
@@ -493,13 +593,6 @@ async fn execute_decision(
     let Some(first) = first else {
         return Err(ApiError::internal("the first claim vanished"));
     };
-    // Lock the outbox row too: the left join above cannot take a row lock on the
-    // nullable side, and a concurrent chain worker must not submit mid-decision.
-    sqlx_core::query::query("SELECT 1 FROM blockchain_outbox WHERE tx_id = $1 FOR UPDATE")
-        .bind(first_tx_id)
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(|error| ApiError::from_db(error, "lock first outbox row"))?;
     let first_allowance: Uuid = first
         .try_get("allowance_id")
         .map_err(|_| ApiError::internal("could not read the first claim"))?;
@@ -509,19 +602,36 @@ async fn execute_decision(
     let first_state: String = first
         .try_get("tx_state")
         .map_err(|_| ApiError::internal("could not read the first claim"))?;
-    let outbox_status: Option<String> = first
-        .try_get("outbox_status")
-        .map_err(|_| ApiError::internal("could not read the first claim"))?;
 
-    if let Some(status) = outbox_status.as_deref() {
-        if CHAIN_BOUND.contains(&status) {
-            return Err(ApiError::new(
-                ErrorCode::Conflict,
-                "the first claim has already been submitted to the chain",
-            )
-            .with_details(json!({ "chain_status": status })));
-        }
-    }
+    // Lock the outbox row too: a concurrent chain worker must not submit
+    // mid-decision, and a submission already in flight must not be reversed.
+    let outbox = sqlx_core::query::query(
+        "SELECT status, \
+                (locked_at IS NOT NULL \
+                 AND locked_at > now() - make_interval(secs => $2)) AS in_flight \
+         FROM blockchain_outbox WHERE tx_id = $1 FOR UPDATE",
+    )
+    .bind(first_tx_id)
+    .bind(crate::chain::LOCK_TIMEOUT_SECS as f64)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|error| ApiError::from_db(error, "lock first outbox row"))?;
+    let outbox_status: Option<String> = match &outbox {
+        Some(row) => Some(
+            row.try_get("status")
+                .map_err(|_| ApiError::internal("could not read the outbox row"))?,
+        ),
+        None => None,
+    };
+    let submission_in_flight: bool = match &outbox {
+        Some(row) => row
+            .try_get("in_flight")
+            .map_err(|_| ApiError::internal("could not read the outbox row"))?,
+        None => false,
+    };
+    let chain_bound = outbox_status
+        .as_deref()
+        .filter(|status| CHAIN_BOUND.contains(status));
 
     let other = sqlx_core::query::query(
         "SELECT allowance_id, amount_minor, batch_id, sender_wallet_id, \
@@ -540,6 +650,13 @@ async fn execute_decision(
 
     match decision {
         Decision::ConfirmFirst => {
+            if first_state == "CONFLICT" || first_state == "REJECTED" {
+                return Err(ApiError::new(
+                    ErrorCode::Conflict,
+                    "the first claim is already closed",
+                )
+                .with_details(json!({ "tx_id": first_tx_id, "state": first_state })));
+            }
             sqlx_core::query::query(
                 "UPDATE review_claims SET state = 'rejected' WHERE review_id = $1",
             )
@@ -549,26 +666,63 @@ async fn execute_decision(
             .map_err(|error| ApiError::from_db(error, "reject the other claim"))?;
         }
         Decision::AwardOther => {
-            reverse_consumption(conn, first_allowance, first_amount, first_tx_id).await?;
+            if let Some(status) = chain_bound {
+                return Err(ApiError::new(
+                    ErrorCode::Conflict,
+                    "the first claim has already been submitted to the chain",
+                )
+                .with_details(json!({ "chain_status": status })));
+            }
+            if submission_in_flight {
+                return Err(ApiError::new(
+                    ErrorCode::Conflict,
+                    "the first claim is being submitted to the chain",
+                )
+                .with_details(json!({ "tx_id": first_tx_id })));
+            }
 
-            // Move the first claim out of the live states before inserting the
-            // awarded claim; the partial unique indexes only cover live claims.
-            sqlx_core::query::query(
-                "UPDATE transactions SET state = 'CONFLICT', failure_code = 'AWARDED_OTHER' \
-                 WHERE tx_id = $1",
-            )
-            .bind(first_tx_id)
-            .execute(&mut *conn)
-            .await
-            .map_err(|error| ApiError::from_db(error, "close the first claim"))?;
-            sqlx_core::query::query(
-                "UPDATE blockchain_outbox SET status = 'failed', decision = 'AWARD_OTHER', \
-                 updated_at = now() WHERE tx_id = $1",
-            )
-            .bind(first_tx_id)
-            .execute(&mut *conn)
-            .await
-            .map_err(|error| ApiError::from_db(error, "cancel the first outbox row"))?;
+            // Re-validate the awarded claim's time bounds under lock: a review
+            // can sit open well past the payment's expiry.
+            let server_now: i64 =
+                sqlx_core::query::query("SELECT EXTRACT(EPOCH FROM now())::bigint AS server_now")
+                    .fetch_one(&mut *conn)
+                    .await
+                    .map_err(|error| ApiError::from_db(error, "read server time"))?
+                    .try_get("server_now")
+                    .map_err(|_| ApiError::internal("could not read the server clock"))?;
+            let payment_expires_at: i64 = other
+                .try_get("payment_expires_at")
+                .map_err(|_| ApiError::internal("could not read the other claim"))?;
+            if server_now >= payment_expires_at
+                || other_allowance_expires_at.is_some_and(|expires_at| server_now >= expires_at)
+            {
+                return Err(
+                    ApiError::new(ErrorCode::Expired, "the awarded claim has expired")
+                        .with_details(json!({ "tx_id": other_tx_id })),
+                );
+            }
+            if other_allowance_not_before.is_some_and(|not_before| server_now < not_before) {
+                return Err(ApiError::new(
+                    ErrorCode::Conflict,
+                    "the awarded claim's allowance is not valid yet",
+                )
+                .with_details(json!({ "tx_id": other_tx_id })));
+            }
+
+            // Only the review that moves the first claim out of a live state
+            // returns its consumption; a second review sharing `first_tx_id`
+            // must not credit the allowance again.
+            if close_first_claim(conn, first_tx_id, "AWARDED_OTHER").await? {
+                reverse_consumption(conn, first_allowance, first_amount, first_tx_id).await?;
+                sqlx_core::query::query(
+                    "UPDATE blockchain_outbox SET status = 'failed', decision = 'AWARD_OTHER', \
+                     updated_at = now() WHERE tx_id = $1",
+                )
+                .bind(first_tx_id)
+                .execute(&mut *conn)
+                .await
+                .map_err(|error| ApiError::from_db(error, "cancel the first outbox row"))?;
+            }
 
             let other_allowance: Uuid = other
                 .try_get("allowance_id")
@@ -665,6 +819,21 @@ async fn execute_decision(
             .await
             .map_err(|error| ApiError::from_db(error, "accept the other claim"))?;
 
+            // The awarded claim may carry a higher counter than the device's
+            // stored `last_counter` (the losing claim owned the previous one).
+            sqlx_core::query::query(
+                "UPDATE devices SET last_counter = GREATEST(last_counter, $2) WHERE id = $1",
+            )
+            .bind(other_device)
+            .bind(
+                other
+                    .try_get::<i64, _>("counter")
+                    .map_err(|_| ApiError::internal("could not read the other claim"))?,
+            )
+            .execute(&mut *conn)
+            .await
+            .map_err(|error| ApiError::from_db(error, "advance device counter"))?;
+
             append_event(
                 conn,
                 Some(other_tx_id),
@@ -677,24 +846,31 @@ async fn execute_decision(
             .await?;
         }
         Decision::RejectBoth => {
-            reverse_consumption(conn, first_allowance, first_amount, first_tx_id).await?;
-
-            sqlx_core::query::query(
-                "UPDATE transactions SET state = 'CONFLICT', failure_code = 'REJECTED_BOTH' \
-                 WHERE tx_id = $1",
-            )
-            .bind(first_tx_id)
-            .execute(&mut *conn)
-            .await
-            .map_err(|error| ApiError::from_db(error, "close the first claim"))?;
-            sqlx_core::query::query(
-                "UPDATE blockchain_outbox SET status = 'failed', decision = 'REJECT_BOTH', \
-                 updated_at = now() WHERE tx_id = $1",
-            )
-            .bind(first_tx_id)
-            .execute(&mut *conn)
-            .await
-            .map_err(|error| ApiError::from_db(error, "cancel the first outbox row"))?;
+            if let Some(status) = chain_bound {
+                return Err(ApiError::new(
+                    ErrorCode::Conflict,
+                    "the first claim has already been submitted to the chain",
+                )
+                .with_details(json!({ "chain_status": status })));
+            }
+            if submission_in_flight {
+                return Err(ApiError::new(
+                    ErrorCode::Conflict,
+                    "the first claim is being submitted to the chain",
+                )
+                .with_details(json!({ "tx_id": first_tx_id })));
+            }
+            if close_first_claim(conn, first_tx_id, "REJECTED_BOTH").await? {
+                reverse_consumption(conn, first_allowance, first_amount, first_tx_id).await?;
+                sqlx_core::query::query(
+                    "UPDATE blockchain_outbox SET status = 'failed', decision = 'REJECT_BOTH', \
+                     updated_at = now() WHERE tx_id = $1",
+                )
+                .bind(first_tx_id)
+                .execute(&mut *conn)
+                .await
+                .map_err(|error| ApiError::from_db(error, "cancel the first outbox row"))?;
+            }
 
             sqlx_core::query::query(
                 "UPDATE review_claims SET state = 'rejected' WHERE review_id = $1",
@@ -743,6 +919,28 @@ async fn execute_decision(
     .map_err(|error| ApiError::from_db(error, "resolve the review"))?;
 
     Ok(())
+}
+
+/// Moves the first claim out of the live states before a decision inserts the
+/// awarded claim (the partial unique indexes only cover live claims). Returns
+/// `false` when another review already closed the same `first_tx_id`, which
+/// must not reverse its consumption again.
+async fn close_first_claim(
+    conn: &mut sqlx_postgres::PgConnection,
+    first_tx_id: &str,
+    failure_code: &'static str,
+) -> Result<bool, ApiError> {
+    let updated = sqlx_core::query::query(
+        "UPDATE transactions SET state = 'CONFLICT', failure_code = $2 \
+         WHERE tx_id = $1 \
+           AND state IN ('BLOCKCHAIN_SUBMISSION', 'REVIEW_REQUIRED')",
+    )
+    .bind(first_tx_id)
+    .bind(failure_code)
+    .execute(&mut *conn)
+    .await
+    .map_err(|error| ApiError::from_db(error, "close the first claim"))?;
+    Ok(updated.rows_affected() == 1)
 }
 
 /// Returns the claim's amount to the allowance's unused cap. The reserve itself

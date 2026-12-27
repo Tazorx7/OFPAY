@@ -380,6 +380,60 @@ async fn idempotency_key_replays_the_same_allowance() {
 }
 
 #[tokio::test]
+async fn expired_idempotency_key_is_replaced_by_a_fresh_claim() {
+    let pool = pool().await;
+    let app = test_app(pool.clone(), test_config(500_000, 10_000));
+    let (user_id, token, device_id, _) = user_with_device(&app).await;
+    let key = Uuid::new_v4().to_string();
+
+    let (status, first) = issue(&app, &token, device_id, 1_000, Some(&key)).await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    let first_id = first["data"]["allowance_id"].as_str().unwrap().to_owned();
+
+    // Move the stored row past its retention window without running the sweep.
+    sqlx_core::query::query(
+        "UPDATE idempotency_keys SET expires_at = now() - interval '1 second' \
+         WHERE user_id = $1 AND device_id = $2 AND scope = 'POST /allowances' AND key = $3",
+    )
+    .bind(user_id)
+    .bind(device_id)
+    .bind(&key)
+    .execute(&pool)
+    .await
+    .expect("expire idempotency row");
+
+    // Same key with a different body now starts a fresh claim instead of
+    // conflicting with or replaying the expired row.
+    let (status, second) = issue(&app, &token, device_id, 2_000, Some(&key)).await;
+    assert_eq!(status, StatusCode::CREATED, "{second}");
+    let second_id = second["data"]["allowance_id"].as_str().unwrap().to_owned();
+    assert_ne!(second_id, first_id);
+
+    let (status, replay) = issue(&app, &token, device_id, 2_000, Some(&key)).await;
+    assert_eq!(status, StatusCode::CREATED, "{replay}");
+    assert_eq!(replay["data"]["allowance_id"].as_str().unwrap(), second_id);
+
+    // The expired row was replaced rather than accumulated, and only the two
+    // issued allowances are reserved.
+    let rows: i64 = sqlx_core::query::query(
+        "SELECT count(*) AS n FROM idempotency_keys \
+         WHERE user_id = $1 AND device_id = $2 AND scope = 'POST /allowances' AND key = $3",
+    )
+    .bind(user_id)
+    .bind(device_id)
+    .bind(&key)
+    .fetch_one(&pool)
+    .await
+    .expect("count idempotency rows")
+    .get("n");
+    assert_eq!(rows, 1);
+
+    let (_, available_after, reserved_after, _) = wallet(&pool, user_id).await;
+    assert_eq!(available_after, 497_000);
+    assert_eq!(reserved_after, 3_000);
+}
+
+#[tokio::test]
 async fn cleanup_deletes_only_expired_idempotency_records() {
     let pool = pool().await;
     let app = test_app(pool.clone(), test_config(500_000, 10_000));

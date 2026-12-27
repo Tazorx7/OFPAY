@@ -88,9 +88,11 @@ pub fn request_hash(body: &Value) -> [u8; 32] {
 }
 
 /// Inserts-or-selects the scoped row and rejects a key reused with a different
-/// body. Run it inside the caller's transaction when the claim must be ordered
-/// against the work it guards (allowance issuance); sync uses a short
-/// transaction of its own.
+/// body. A row past its retention window is treated as absent even before the
+/// hourly sweep: it is replaced by a fresh claim (new id, hash, response and
+/// expiry) instead of enforcing an expired key. Run it inside the caller's
+/// transaction when the claim must be ordered against the work it guards
+/// (allowance issuance); sync uses a short transaction of its own.
 pub async fn claim(
     conn: &mut PgConnection,
     user_id: Uuid,
@@ -104,7 +106,14 @@ pub async fn claim(
         "INSERT INTO idempotency_keys \
          (id, user_id, device_id, scope, key, request_hash, expires_at) \
          VALUES ($1, $2, $3, $4, $5, $6, $7) \
-         ON CONFLICT (user_id, device_id, scope, key) DO NOTHING",
+         ON CONFLICT (user_id, device_id, scope, key) DO UPDATE SET \
+             id = EXCLUDED.id, \
+             request_hash = EXCLUDED.request_hash, \
+             status_code = NULL, \
+             response = NULL, \
+             created_at = now(), \
+             expires_at = EXCLUDED.expires_at \
+         WHERE idempotency_keys.expires_at <= now()",
     )
     .bind(Uuid::new_v4())
     .bind(user_id)
