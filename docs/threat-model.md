@@ -16,6 +16,11 @@ PRD §19: OFPAY does **not** perform offline consensus. Phones exchange and loca
 
 Assets: device private keys, backend allowance issuer key, signed allowances, pending transactions, simulated wallet balances, canonical payload format. No real money, bank or mobile-money integration (PRD §4).
 
+### Accepted residual risks and known scaling notes
+
+- **Registration phone enumeration (B7).** `POST /auth/register` still returns `PHONE_ALREADY_REGISTERED` for an existing `phone_e164`, so a caller can test whether a number has an account. The MVP has no SMS/OTP verification, and a generic registration response would require a different enrolment flow, so this residual risk is accepted. Mitigations: login returns one generic error with equal-cost Argon2 verification for unknown phones, and register/login are rate-limited per phone (10 attempts per 15 minutes, in-process). A per-number probe is not blocked, but bulk enumeration from one caller is throttled; multi-instance deployments need a shared limiter or edge rate limiting.
+- **Checkpoint snapshot cost (E5).** Each new checkpoint epoch loads all settled transactions, persists the full sorted `tx_id` snapshot in `registrations`, and recomputes the domain-separated root over the entire set (`services/api/src/checkpoint.rs`). Time and storage per new epoch are linear in the number of reconciled transactions; an epoch is created only when that set's root changes. This is deliberate so the root can be recomputed exactly from the database, and is acceptable at MVP volume. Larger histories would need incremental/chained proofs (or pruning of anchored snapshots) instead of full snapshots.
+
 ## 2. Layered defences
 
 Preventive → detective → corrective:

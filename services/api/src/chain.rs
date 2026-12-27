@@ -3,8 +3,11 @@
 //! The outbox is the queue. Ready rows are claimed by moving `locked_at`
 //! forward in a short transaction, then processed without holding a database
 //! lock across the JSON-RPC call. A crashed worker's lock is reclaimed after
-//! [`LOCK_TIMEOUT_SECS`]; a live worker's row is protected by `locked_at`, and
-//! rows attached to an open review are never submitted.
+//! [`LOCK_TIMEOUT_SECS`]; a live worker's row is protected by `locked_at`.
+//! Rows attached to an open review are never *submitted*, but a row that is
+//! already `submitted`/`confirming` keeps polling while a review is open so
+//! chain settlement can finish. A held payment whose time bounds have passed
+//! is expired instead of submitted.
 //!
 //! Submission signs a legacy EIP-155 Ethereum transaction that calls
 //! `registerTransaction(bytes32)` on the notary. A successful receipt is
@@ -166,7 +169,23 @@ pub async fn run_once<C: ChainClient>(
         let Some(claim) = claim_next(pool).await? else {
             break;
         };
-        process(pool, client, confirmations, claim).await?;
+        // One bad row must not stall the batch: record the failure (which also
+        // releases the claim and applies backoff/escalation) and move on.
+        if let Err(error) = process(pool, client, confirmations, &claim).await {
+            tracing::error!(
+                tx_id = %claim.tx_id,
+                %error,
+                "chain worker failed to process an outbox row"
+            );
+            if let Err(record_error) = record_failure(pool, &claim, &error).await {
+                tracing::error!(
+                    tx_id = %claim.tx_id,
+                    error = %record_error,
+                    "could not record the chain row failure"
+                );
+                let _ = unlock_pool(pool, &claim.tx_id).await;
+            }
+        }
         processed += 1;
     }
     Ok(processed)
@@ -178,21 +197,20 @@ async fn claim_next(pool: &PgPool) -> Result<Option<Claim>, ChainError> {
          SET locked_at = now(), updated_at = now() \
          WHERE o.tx_id = ( \
              SELECT c.tx_id FROM blockchain_outbox c \
-             WHERE ( \
+             WHERE (c.locked_at IS NULL \
+                    OR c.locked_at < now() - interval '{LOCK_TIMEOUT_SECS} seconds') \
+               AND ( \
                      (c.status = 'held' \
                       AND c.held_until <= EXTRACT(EPOCH FROM now())::bigint \
-                      AND (c.next_attempt_at IS NULL OR c.next_attempt_at <= now() \
-                           OR (c.locked_at IS NOT NULL \
-                               AND c.locked_at < now() - interval '{LOCK_TIMEOUT_SECS} seconds'))) \
+                      AND (c.next_attempt_at IS NULL OR c.next_attempt_at <= now())) \
                   OR (c.status IN ('submitted', 'confirming') \
-                      AND (c.next_attempt_at IS NULL OR c.next_attempt_at <= now() \
-                           OR (c.locked_at IS NOT NULL \
-                               AND c.locked_at < now() - interval '{LOCK_TIMEOUT_SECS} seconds'))) \
+                      AND (c.next_attempt_at IS NULL OR c.next_attempt_at <= now())) \
                  ) \
-               AND NOT EXISTS ( \
-                     SELECT 1 FROM reviews r \
-                     WHERE r.state = 'open' AND r.first_tx_id = c.tx_id \
-                 ) \
+               AND (c.status <> 'held' \
+                    OR NOT EXISTS ( \
+                          SELECT 1 FROM reviews r \
+                          WHERE r.state = 'open' AND r.first_tx_id = c.tx_id \
+                      )) \
              ORDER BY c.held_until, c.tx_id \
              FOR UPDATE SKIP LOCKED \
              LIMIT 1 \
@@ -212,7 +230,7 @@ async fn process<C: ChainClient>(
     pool: &PgPool,
     client: &C,
     confirmations: u64,
-    claim: Claim,
+    claim: &Claim,
 ) -> Result<(), ChainError> {
     let Some(tx_state) = live_transaction(pool, &claim.tx_id).await? else {
         unlock_pool(pool, &claim.tx_id).await?;
@@ -232,13 +250,214 @@ async fn process<C: ChainClient>(
     }
 
     match claim.status.as_str() {
-        "held" => submit_new(pool, client, &claim).await,
-        "submitted" | "confirming" => poll_submitted(pool, client, confirmations, &claim).await,
+        "held" => {
+            // Re-check the payment's time bounds at submission time: the
+            // admission check ran when the claim entered the outbox, and the
+            // contest window or retry backoff can outlive it.
+            if let Some(reason) = stale_reason(pool, &claim.tx_id).await? {
+                return expire_stale(pool, &claim.tx_id, reason).await;
+            }
+            submit_new(pool, client, claim).await
+        }
+        "submitted" | "confirming" => poll_submitted(pool, client, confirmations, claim).await,
         _ => {
             unlock_pool(pool, &claim.tx_id).await?;
             Ok(())
         }
     }
+}
+
+/// Time-bound violation for a held payment at submission time, or `None` while
+/// it is still valid.
+async fn stale_reason(pool: &PgPool, tx_id: &str) -> Result<Option<&'static str>, ChainError> {
+    let row = sqlx_core::query::query(
+        "SELECT t.payment_expires_at, a.expires_at, a.not_before, \
+                EXTRACT(EPOCH FROM now())::bigint AS server_now \
+         FROM transactions t \
+         JOIN offline_allowances a ON a.allowance_id = t.allowance_id \
+         WHERE t.tx_id = $1",
+    )
+    .bind(tx_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let payment_expires_at: i64 = row.try_get("payment_expires_at")?;
+    let allowance_expires_at: i64 = row.try_get("expires_at")?;
+    let not_before: i64 = row.try_get("not_before")?;
+    let server_now: i64 = row.try_get("server_now")?;
+    Ok(time_bound_error(
+        server_now,
+        payment_expires_at,
+        allowance_expires_at,
+        not_before,
+    ))
+}
+
+fn time_bound_error(
+    server_now: i64,
+    payment_expires_at: i64,
+    allowance_expires_at: i64,
+    not_before: i64,
+) -> Option<&'static str> {
+    if server_now >= payment_expires_at || server_now >= allowance_expires_at {
+        Some("EXPIRED")
+    } else if server_now < not_before {
+        Some("NOT_YET_VALID")
+    } else {
+        None
+    }
+}
+
+/// Marks a held payment that is past its time bounds `EXPIRED` without touching
+/// the chain, returning its allowance consumption so the reserve is not held
+/// for a payment that can never settle.
+async fn expire_stale(pool: &PgPool, tx_id: &str, reason: &str) -> Result<(), ChainError> {
+    // Lock allowance → transaction → outbox, matching the sync and
+    // review-decision paths (B4).
+    let allowance_id: Option<Uuid> =
+        sqlx_core::query::query("SELECT allowance_id FROM transactions WHERE tx_id = $1")
+            .bind(tx_id)
+            .fetch_optional(pool)
+            .await?
+            .and_then(|row| row.try_get("allowance_id").ok());
+
+    let Some(allowance_id) = allowance_id else {
+        unlock_pool(pool, tx_id).await?;
+        return Ok(());
+    };
+
+    let mut transaction = pool.begin().await?;
+    let allowance = sqlx_core::query::query(
+        "SELECT status, consumed_minor, wallet_id, expires_at, not_before \
+         FROM offline_allowances WHERE allowance_id = $1 FOR UPDATE",
+    )
+    .bind(allowance_id)
+    .fetch_optional(&mut *transaction)
+    .await?;
+    let tx_state = lock_transaction(&mut transaction, tx_id).await?;
+    let outbox_status = lock_outbox(&mut transaction, tx_id).await?;
+
+    let Some(allowance) = allowance else {
+        unlock(&mut transaction, tx_id).await?;
+        transaction.commit().await?;
+        return Ok(());
+    };
+    let allowance_status: String = allowance.try_get("status")?;
+    let allowance_expires_at: i64 = allowance.try_get("expires_at")?;
+    let not_before: i64 = allowance.try_get("not_before")?;
+    let wallet_id: Uuid = allowance.try_get("wallet_id")?;
+
+    let row = sqlx_core::query::query(
+        "SELECT amount_minor, payment_expires_at, \
+                EXTRACT(EPOCH FROM now())::bigint AS server_now \
+         FROM transactions WHERE tx_id = $1",
+    )
+    .bind(tx_id)
+    .fetch_one(&mut *transaction)
+    .await?;
+    let amount_minor: i64 = row.try_get("amount_minor")?;
+    let payment_expires_at: i64 = row.try_get("payment_expires_at")?;
+    let server_now: i64 = row.try_get("server_now")?;
+
+    // Re-check the state and the clock under lock: a decision or another tick
+    // may have closed the row.
+    if tx_state != "BLOCKCHAIN_SUBMISSION"
+        || outbox_status != "held"
+        || time_bound_error(
+            server_now,
+            payment_expires_at,
+            allowance_expires_at,
+            not_before,
+        )
+        .is_none()
+    {
+        unlock(&mut transaction, tx_id).await?;
+        transaction.commit().await?;
+        return Ok(());
+    }
+
+    let reversed = sqlx_core::query::query(
+        "UPDATE offline_allowances \
+         SET consumed_minor = consumed_minor - $2, \
+             status = CASE WHEN status = 'exhausted' \
+                                AND consumed_minor - $2 < max_amount_minor \
+                           THEN 'active' ELSE status END \
+         WHERE allowance_id = $1 AND consumed_minor >= $2",
+    )
+    .bind(allowance_id)
+    .bind(amount_minor)
+    .execute(&mut *transaction)
+    .await?;
+    if reversed.rows_affected() != 1 {
+        tracing::warn!(
+            tx_id,
+            allowance_id = %allowance_id,
+            amount_minor,
+            "expired payment could not return its allowance consumption"
+        );
+    }
+
+    // The release job already returned the allowance's unused reserve but kept
+    // the consumed part reserved for a settlement that will now never happen.
+    if allowance_status == "released" {
+        let refunded = sqlx_core::query::query(
+            "UPDATE wallets \
+             SET reserved_minor = reserved_minor - $2, \
+                 available_minor = available_minor + $2, \
+                 version = version + 1 \
+             WHERE id = $1 AND reserved_minor >= $2",
+        )
+        .bind(wallet_id)
+        .bind(amount_minor)
+        .execute(&mut *transaction)
+        .await?;
+        if refunded.rows_affected() != 1 {
+            tracing::warn!(
+                tx_id,
+                wallet_id = %wallet_id,
+                amount_minor,
+                "expired payment could not refund the released reserve"
+            );
+        }
+    }
+
+    sqlx_core::query::query(
+        "UPDATE transactions SET state = 'EXPIRED', failure_code = $2 \
+         WHERE tx_id = $1 AND state = 'BLOCKCHAIN_SUBMISSION'",
+    )
+    .bind(tx_id)
+    .bind(reason)
+    .execute(&mut *transaction)
+    .await?;
+
+    sqlx_core::query::query(
+        "UPDATE blockchain_outbox \
+         SET status = 'failed', locked_at = NULL, next_attempt_at = NULL, \
+             updated_at = now() \
+         WHERE tx_id = $1",
+    )
+    .bind(tx_id)
+    .execute(&mut *transaction)
+    .await?;
+
+    append_event(
+        &mut transaction,
+        tx_id,
+        "chain_submission_expired",
+        Some("BLOCKCHAIN_SUBMISSION"),
+        Some("EXPIRED"),
+        json!({
+            "reason": reason,
+            "allowance_id": allowance_id,
+            "amount_minor": amount_minor,
+        }),
+    )
+    .await?;
+
+    transaction.commit().await?;
+    Ok(())
 }
 
 async fn submit_new<C: ChainClient>(
@@ -466,6 +685,19 @@ async fn settle(
             amount: amount_minor,
         });
     }
+
+    // Lock both wallets in id order so settlements in opposite directions
+    // cannot deadlock with each other or with the allowance release job.
+    let (first_wallet, second_wallet) = if sender_wallet_id < recipient_wallet_id {
+        (sender_wallet_id, recipient_wallet_id)
+    } else {
+        (recipient_wallet_id, sender_wallet_id)
+    };
+    sqlx_core::query::query("SELECT id FROM wallets WHERE id IN ($1, $2) ORDER BY id FOR UPDATE")
+        .bind(first_wallet)
+        .bind(second_wallet)
+        .fetch_all(&mut *transaction)
+        .await?;
 
     let deducted = sqlx_core::query::query(
         "UPDATE wallets \
