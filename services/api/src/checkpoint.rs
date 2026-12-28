@@ -158,14 +158,15 @@ async fn run_locked<C: ChainClient>(pool: &PgPool, client: &C) -> Result<u64, Ch
             // submitted (so the next pass waits) or failed again; retrying the
             // same snapshot is always preferable to skipping it.
             "failed" if row.anchor_tx_hash.is_none() => return Ok(changed),
-            // A mined revert is terminal. Retrying the same epoch would revert
-            // again, and the same snapshot would keep piling up failed epochs.
+            // A mined revert is terminal for this epoch. Keep the failed row for
+            // the audit, but do not wedge the worker: fall through and open the
+            // next epoch with the current confirmed set.
             "failed" => {
-                tracing::error!(
+                tracing::warn!(
                     epoch = row.epoch,
-                    "checkpoint anchor failed terminally; leaving it for the audit"
+                    anchor_tx_hash = row.anchor_tx_hash.as_deref(),
+                    "checkpoint anchor failed terminally; opening a new epoch"
                 );
-                return Ok(changed);
             }
             // The committed set did not change, so there is nothing new to
             // anchor. A changed root, a superseded/old row, or no row all fall
