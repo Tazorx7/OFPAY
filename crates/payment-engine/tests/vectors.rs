@@ -179,12 +179,13 @@ fn wallet_id_qr_round_trips_and_binds_the_key() {
     let payload = payment_engine::decode_wallet_id_qr(&qr).expect("decode wallet id");
     assert_eq!(payload.wallet, sample.wallet_id);
     assert_eq!(payload.signature, sample.wallet_id_signature);
-    payment_engine::verify_wallet_id_qr(&payload, &recipient_public).expect("verify wallet id");
+    payment_engine::verify_wallet_id_qr(&payload, &recipient_public, 1_700_000_000)
+        .expect("verify wallet id");
 
     let mut tampered = payload.clone();
     tampered.wallet.expires_at += 1;
     assert_eq!(
-        payment_engine::verify_wallet_id_qr(&tampered, &recipient_public)
+        payment_engine::verify_wallet_id_qr(&tampered, &recipient_public, 1_700_000_000)
             .unwrap_err()
             .api_code(),
         "SIGNATURE_INVALID"
@@ -197,5 +198,175 @@ fn wallet_id_qr_round_trips_and_binds_the_key() {
             .unwrap_err()
             .api_code(),
         "PAYLOAD_MALFORMED"
+    );
+}
+
+#[test]
+fn wallet_id_qr_enforces_expiry_boundary() {
+    let sample = vectors::sample_without_qr();
+    let recipient_public = payment_engine::public_key_from_seed(&vectors::RECIPIENT_SEED);
+    let qr = payment_engine::encode_wallet_id_qr(&sample.wallet_id, &sample.wallet_id_signature)
+        .expect("encode wallet id");
+    let payload = payment_engine::decode_wallet_id_qr(&qr).expect("decode wallet id");
+    let expires_at = payload.wallet.expires_at;
+
+    payment_engine::verify_wallet_id_qr(&payload, &recipient_public, expires_at - 1)
+        .expect("card valid one second before expiry");
+    assert_eq!(
+        payment_engine::verify_wallet_id_qr(&payload, &recipient_public, expires_at).unwrap_err(),
+        payment_engine::EngineError::Expired
+    );
+    assert_eq!(
+        payment_engine::verify_wallet_id_qr(&payload, &recipient_public, expires_at + 1)
+            .unwrap_err(),
+        payment_engine::EngineError::Expired
+    );
+}
+
+#[test]
+fn validate_payment_rejects_wrong_sender_bindings() {
+    let sample = vectors::sample();
+    let mutations: [fn(&mut payment_engine::Payment); 3] = [
+        |p| p.sender_wallet_id = vec![0xaa; 16],
+        |p| p.sender_device_id = vec![0xaa; 16],
+        |p| p.sender_key_id = vec![0xaa; 8],
+    ];
+    for mutate in mutations {
+        let mut payment = sample.payment.clone();
+        mutate(&mut payment);
+        assert_eq!(
+            payment_engine::validate_payment(&payment, &sample.allowance, 1_700_000_000, 0, 0)
+                .unwrap_err(),
+            payment_engine::EngineError::AllowanceMismatch
+        );
+    }
+}
+
+#[test]
+fn validate_payment_and_verify_qr_enforce_not_before() {
+    let sample = vectors::sample();
+    let early = sample.allowance.not_before - 1;
+
+    assert_eq!(
+        payment_engine::validate_payment(&sample.payment, &sample.allowance, early, 0, 0)
+            .unwrap_err(),
+        payment_engine::EngineError::Expired
+    );
+    assert!(payment_engine::validate_payment(
+        &sample.payment,
+        &sample.allowance,
+        sample.allowance.not_before,
+        0,
+        0
+    )
+    .is_ok());
+
+    let qr = payment_engine::decode_qr(&sample.qr).unwrap();
+    assert_eq!(
+        payment_engine::verify_qr(
+            &qr,
+            &vectors::issuer_public(),
+            &vectors::device_public(),
+            early,
+            "ofpay-devnet",
+        )
+        .unwrap_err(),
+        payment_engine::EngineError::Expired
+    );
+    assert!(payment_engine::verify_qr(
+        &qr,
+        &vectors::issuer_public(),
+        &vectors::device_public(),
+        sample.allowance.not_before,
+        "ofpay-devnet",
+    )
+    .is_ok());
+}
+
+#[test]
+fn verify_qr_binds_allowance_issuer_key_id() {
+    let sample = vectors::sample_without_qr();
+    let issuer_public = vectors::issuer_public();
+    let device_public = vectors::device_public();
+
+    let mut allowance = sample.allowance.clone();
+    allowance.issuer_key_id = payment_engine::key_id(&device_public).to_vec();
+    let allowance_signature =
+        payment_engine::sign_with_seed(&vectors::ISSUER_SEED, &allowance).unwrap();
+
+    let mut payment = sample.payment.clone();
+    payment.allowance_hash = payment_engine::allowance_hash(&allowance).unwrap().to_vec();
+    let payment_signature =
+        payment_engine::sign_with_seed(&vectors::DEVICE_SEED, &payment).unwrap();
+
+    let encoded = payment_engine::encode_qr(
+        &payment,
+        &payment_signature,
+        &allowance,
+        &allowance_signature,
+    )
+    .unwrap();
+    let qr = payment_engine::decode_qr(&encoded).unwrap();
+    assert_eq!(
+        payment_engine::verify_qr(
+            &qr,
+            &issuer_public,
+            &device_public,
+            1_700_000_000,
+            "ofpay-devnet",
+        )
+        .unwrap_err(),
+        payment_engine::EngineError::AllowanceMismatch
+    );
+}
+
+#[test]
+fn qr_decoders_reject_trailing_bytes() {
+    let sample = vectors::sample();
+    let mut payment_qr = sample.qr.clone();
+    payment_qr.push(0x00);
+    assert_eq!(
+        payment_engine::decode_qr(&payment_qr).unwrap_err(),
+        payment_engine::EngineError::PayloadMalformed
+    );
+
+    let wallet_qr =
+        payment_engine::encode_wallet_id_qr(&sample.wallet_id, &sample.wallet_id_signature)
+            .expect("encode wallet id");
+    let mut trailing = wallet_qr.clone();
+    trailing.push(0x00);
+    assert_eq!(
+        payment_engine::decode_wallet_id_qr(&trailing).unwrap_err(),
+        payment_engine::EngineError::PayloadMalformed
+    );
+}
+
+#[test]
+fn wallet_id_qr_encoding_rejects_oversized_cards() {
+    let sample = vectors::sample_without_qr();
+    let mut oversized = sample.wallet_id.clone();
+    oversized.wallet_id = vec![0xaa; payment_engine::QR_HARD_CAP];
+    assert_eq!(
+        payment_engine::encode_wallet_id_qr(&oversized, &sample.wallet_id_signature).unwrap_err(),
+        payment_engine::EngineError::PayloadMalformed
+    );
+}
+
+#[test]
+fn signing_rejects_16_byte_nonces() {
+    let sample = vectors::sample_without_qr();
+
+    let mut allowance = sample.allowance.clone();
+    allowance.nonce = vec![0xb2; 16];
+    assert_eq!(
+        payment_engine::signing_bytes(&allowance).unwrap_err(),
+        payment_engine::EngineError::PayloadMalformed
+    );
+
+    let mut payment = sample.payment.clone();
+    payment.allowance_nonce = vec![0xb2; 16];
+    assert_eq!(
+        payment_engine::signing_bytes(&payment).unwrap_err(),
+        payment_engine::EngineError::PayloadMalformed
     );
 }

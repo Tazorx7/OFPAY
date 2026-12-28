@@ -123,10 +123,12 @@ final class PayEngine {
   Map<String, dynamic> verifyWalletIdQr({
     required String qrHex,
     required String publicKeyHex,
+    required int serverNow,
   }) =>
       _json(_b.verifyWalletIdQr, {
         'qr_hex': qrHex,
         'public_key_hex': publicKeyHex,
+        'server_now': serverNow,
       });
 
   // ---- hex conveniences ----------------------------------------------------
