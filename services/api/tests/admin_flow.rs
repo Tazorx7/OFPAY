@@ -213,8 +213,9 @@ async fn bootstrap_admin_can_list_add_and_remove() {
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert_eq!(body["data"]["status"], "active");
+    assert_eq!(body["data"]["github_login"], "asarepok");
 
-    // idempotent add
+    // idempotent add returns the persisted admin row, including its login
     let (status, _, body) = call(
         &app,
         "POST",
@@ -224,6 +225,7 @@ async fn bootstrap_admin_can_list_add_and_remove() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["github_login"], "asarepok");
 
     // remove member
     let (status, _, body) = call(
@@ -236,6 +238,30 @@ async fn bootstrap_admin_can_list_add_and_remove() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"]["status"], "removed");
+    assert_eq!(body["data"]["github_login"], "asarepok");
+
+    // A later bootstrap run does not resurrect a removed admin or overwrite
+    // its recorded metadata: removal stays an explicit admin action.
+    ofpay_api::db::bootstrap_admins(
+        &pool,
+        &[InitialAdmin {
+            user_id: Some(member_id),
+            phone_e164: None,
+            github_login: Some("changed".to_owned()),
+        }],
+    )
+    .await
+    .expect("re-bootstrap admins");
+    let row = sqlx_core::query::query("SELECT status, github_login FROM admins WHERE user_id = $1")
+        .bind(member_id)
+        .fetch_one(&pool)
+        .await
+        .expect("member admin row");
+    assert_eq!(row.get::<String, _>("status"), "removed");
+    assert_eq!(
+        row.get::<Option<String>, _>("github_login").as_deref(),
+        Some("asarepok")
+    );
 }
 
 #[tokio::test]
@@ -259,6 +285,74 @@ async fn non_admin_cannot_manage_admins_or_revoke() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}
+
+#[tokio::test]
+async fn concurrent_removals_cannot_remove_both_last_admins() {
+    let _guard = admin_guard().await;
+    let pool = pool().await;
+    let phone_a = phone();
+    let phone_b = phone();
+    let config = test_config(vec![
+        InitialAdmin {
+            user_id: None,
+            phone_e164: Some(phone_a.clone()),
+            github_login: None,
+        },
+        InitialAdmin {
+            user_id: None,
+            phone_e164: Some(phone_b.clone()),
+            github_login: None,
+        },
+    ]);
+    let app = app(AppState::new(pool.clone(), config.clone()));
+    let (id_a, token_a) = register(&app, &phone_a).await;
+    let (id_b, token_b) = register(&app, &phone_b).await;
+    ofpay_api::db::bootstrap_admins(&pool, &config.initial_admins)
+        .await
+        .expect("bootstrap admins");
+    // The last-admin rule counts the whole table, so isolate these two rows.
+    sqlx_core::query::query("DELETE FROM admins WHERE user_id NOT IN ($1, $2)")
+        .bind(id_a)
+        .bind(id_b)
+        .execute(&pool)
+        .await
+        .expect("isolate admin rows");
+
+    let path_b = format!("/admins/{id_b}");
+    let path_a = format!("/admins/{id_a}");
+    let (remove_b, remove_a) = tokio::join!(
+        call(&app, "DELETE", &path_b, Some(&token_a), None),
+        call(&app, "DELETE", &path_a, Some(&token_b), None),
+    );
+
+    let statuses = [remove_b.0, remove_a.0];
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|status| **status == StatusCode::OK)
+            .count(),
+        1,
+        "exactly one removal may succeed: {remove_b:?} {remove_a:?}"
+    );
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|status| matches!(**status, StatusCode::CONFLICT | StatusCode::FORBIDDEN))
+            .count(),
+        1,
+        "the loser must be refused: {remove_b:?} {remove_a:?}"
+    );
+
+    let active = sqlx_core::query::query(
+        "SELECT user_id FROM admins WHERE user_id IN ($1, $2) AND status = 'active'",
+    )
+    .bind(id_a)
+    .bind(id_b)
+    .fetch_all(&pool)
+    .await
+    .expect("active admins");
+    assert_eq!(active.len(), 1, "one of the two admins must remain active");
 }
 
 #[tokio::test]

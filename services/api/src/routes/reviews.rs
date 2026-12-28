@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 
-use axum::extract::rejection::JsonRejection;
+use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::response::Response;
 use axum::Json;
@@ -30,7 +30,7 @@ use crate::envelope::ok;
 use crate::error::{ApiError, ErrorCode};
 use crate::state::AppState;
 
-use super::json_body;
+use super::{json_body, query_params};
 
 /// How many matching admin votes resolve a review (2 of 3 by default).
 const DECISION_THRESHOLD: i64 = 2;
@@ -120,8 +120,9 @@ pub struct ReviewView {
 pub async fn list(
     State(state): State<AppState>,
     _admin: AppAdmin,
-    Query(query): Query<ListQuery>,
+    query: Result<Query<ListQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
+    let Query(query) = query_params(query)?;
     let filter = match query.state.as_deref().map(str::trim) {
         None | Some("") => None,
         Some(state @ ("open" | "resolved")) => Some(state),

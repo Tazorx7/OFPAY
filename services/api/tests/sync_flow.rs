@@ -767,6 +767,54 @@ async fn verify_preflights_without_writing_and_reports_engine_codes() {
 }
 
 #[tokio::test]
+async fn verify_is_scoped_to_the_callers_device_and_rate_limited() {
+    let pool = pool().await;
+    let app = app(AppState::new(pool.clone(), test_config(100)));
+    let (user_id, wallet_id, token) = register(&app, &phone()).await;
+    let (_, recipient_wallet_id, _) = register(&app, &phone()).await;
+    let (_, _, other_token) = register(&app, &phone()).await;
+    let (device_id, device_seed) = enrol_device(&app, user_id, &token).await;
+    let allowance = issue_allowance(&app, &token, device_id, wallet_id, device_seed, 5_000).await;
+    let payment = payment_for(
+        &allowance,
+        recipient_wallet_id,
+        3_000,
+        1,
+        allowance.expires_at - 1,
+    );
+    let (tx_id, qr_b64) = signed_qr(&allowance, device_seed, &payment);
+
+    let (status, body) = verify(&app, Some(&token), &tx_id, &qr_b64).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["valid"], true, "{body}");
+
+    // Another account cannot use verify to probe the owner's payment or
+    // allowance: foreign IDs collapse to the same invalid result.
+    let (status, body) = verify(&app, Some(&other_token), &tx_id, &qr_b64).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["valid"], false, "{body}");
+    assert_eq!(body["data"]["code"], "DEVICE_NOT_REGISTERED", "{body}");
+
+    // Preflight has a per-user budget: 60 requests per 15 minutes. The probe
+    // above used one slot, so 59 more succeed and the next is rate-limited.
+    let malformed_qr = STANDARD.encode(b"not-an-ofpay-qr");
+    for attempt in 1..=59 {
+        let (status, body) = verify(&app, Some(&other_token), "aa", &malformed_qr).await;
+        assert_eq!(status, StatusCode::OK, "attempt {attempt}: {body}");
+        assert_eq!(body["data"]["valid"], false, "attempt {attempt}: {body}");
+    }
+    let (status, body) = verify(&app, Some(&other_token), "aa", &malformed_qr).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(body["error"]["code"], "RATE_LIMITED");
+    assert!(
+        body["error"]["details"]["retry_after_secs"]
+            .as_u64()
+            .is_some_and(|seconds| seconds > 0),
+        "{body}"
+    );
+}
+
+#[tokio::test]
 async fn history_and_detail_are_scoped_to_participants_and_paginate() {
     let pool = pool().await;
     let app = app(AppState::new(pool.clone(), test_config(100)));

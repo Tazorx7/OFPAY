@@ -14,19 +14,17 @@
 //! process memory while the worker signs; it is zeroed on drop and that is the
 //! documented limit of this control (`docs/threat-model.md`).
 //!
-//! Transport is plain HTTP. Vault must be reached over loopback or through a
-//! Vault Agent sidecar (which also terminates TLS and writes the token file);
-//! the API itself does not carry a TLS client for Vault.
+//! Transport uses HTTPS with certificate validation. Plain HTTP is only allowed
+//! to loopback (a local Vault or Vault Agent sidecar) unless the operator sets
+//! `OFPAY_VAULT_ALLOW_INSECURE_HTTP=true` for a remote host. Requests have a
+//! connect/read deadline and responses are capped in size.
 
 use std::time::Duration;
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::Full;
 use hyper::header::HeaderValue;
 use hyper::{Method, Request, StatusCode, Uri};
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::client::legacy::Client;
-use hyper_util::rt::TokioExecutor;
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
@@ -35,7 +33,11 @@ use crate::config::VaultSignerConfig;
 /// A hung Vault must not hang worker startup forever.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
-type HttpClient = Client<HttpConnector, Full<Bytes>>;
+/// Vault secrets and errors are small JSON payloads; anything larger is
+/// refused rather than buffered without bound.
+const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+
+type HttpClient = crate::transport::HttpClient;
 
 #[derive(Debug, thiserror::Error)]
 pub enum VaultError {
@@ -72,15 +74,11 @@ impl VaultError {
 /// The caller owns the zeroizing buffer; Vault remains the system of record.
 pub async fn load_signer(config: &VaultSignerConfig) -> Result<Zeroizing<[u8; 32]>, VaultError> {
     let base = config.addr.trim().trim_end_matches('/');
-    if !base.starts_with("http://") {
-        return Err(VaultError::Config(
-            "OFPAY_VAULT_ADDR must be an http:// URL; reach Vault through an agent or \
-             proxy that terminates TLS"
-                .to_owned(),
-        ));
-    }
-
-    let http = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    validate_endpoint(base, config.allow_insecure_http)?;
+    let http =
+        crate::transport::build_client(crate::transport::CONNECT_TIMEOUT).map_err(|error| {
+            VaultError::Config(format!("could not initialise Vault HTTP client: {error}"))
+        })?;
     let token = token(&http, base, config).await?;
 
     let path = config.path.trim().trim_start_matches('/');
@@ -114,6 +112,31 @@ pub async fn load_signer(config: &VaultSignerConfig) -> Result<Zeroizing<[u8; 32
         field: config.field.clone(),
     })?;
     parse_key(raw)
+}
+
+/// Validates `OFPAY_VAULT_ADDR`: HTTPS anywhere, plain HTTP only on loopback
+/// or with the explicit insecure opt-in.
+fn validate_endpoint(base: &str, allow_insecure_http: bool) -> Result<(), VaultError> {
+    let uri: Uri = base
+        .parse()
+        .map_err(|_| VaultError::Config("OFPAY_VAULT_ADDR is not a valid URL".to_owned()))?;
+    if uri.authority().is_none() || uri.host().is_none() {
+        return Err(VaultError::Config(
+            "OFPAY_VAULT_ADDR must be an absolute URL with a host".to_owned(),
+        ));
+    }
+    match uri.scheme_str() {
+        Some("https") => Ok(()),
+        Some("http") if crate::transport::is_loopback(&uri) || allow_insecure_http => Ok(()),
+        Some("http") => Err(VaultError::Config(
+            "OFPAY_VAULT_ADDR must use https:// or loopback http://; set \
+             OFPAY_VAULT_ALLOW_INSECURE_HTTP=true to opt in to plaintext HTTP to a remote Vault"
+                .to_owned(),
+        )),
+        _ => Err(VaultError::Config(
+            "OFPAY_VAULT_ADDR must be an http:// or https:// URL".to_owned(),
+        )),
+    }
 }
 
 /// Resolves the Vault token from the token itself or an AppRole login.
@@ -165,22 +188,14 @@ async fn token(
     Ok(Zeroizing::new(token.to_owned()))
 }
 
-/// Sends one request with a deadline, returning the status and body.
+/// Sends one request with a deadline and response-size cap.
 async fn send(
     http: &HttpClient,
     request: Request<Full<Bytes>>,
 ) -> Result<(StatusCode, Bytes), VaultError> {
-    let response = tokio::time::timeout(REQUEST_TIMEOUT, http.request(request))
+    crate::transport::send(http, request, REQUEST_TIMEOUT, MAX_RESPONSE_BYTES)
         .await
-        .map_err(|_| VaultError::Transport("request timed out".to_owned()))?
-        .map_err(|error| VaultError::Transport(error.to_string()))?;
-    let status = response.status();
-    let body = tokio::time::timeout(REQUEST_TIMEOUT, response.into_body().collect())
-        .await
-        .map_err(|_| VaultError::Transport("response timed out".to_owned()))?
-        .map_err(|error| VaultError::Transport(error.to_string()))?
-        .to_bytes();
-    Ok((status, body))
+        .map_err(VaultError::Transport)
 }
 
 /// Pulls `field` out of a KV v1 (`data.field`) or KV v2 (`data.data.field`)
@@ -250,6 +265,7 @@ mod tests {
             secret_id: None,
             path: DEFAULT_VAULT_SIGNER_PATH.to_owned(),
             field: "private_key".to_owned(),
+            allow_insecure_http: false,
         }
     }
 
@@ -415,14 +431,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn https_addresses_are_refused_with_a_pointer_to_the_agent() {
-        let error = load_signer(&config(
-            "https://vault.example:8200".to_owned(),
-            Some("s.t"),
-        ))
-        .await
-        .expect_err("https unsupported");
+    async fn remote_http_is_refused_unless_explicitly_opted_in() {
+        let error = load_signer(&config("http://vault.example:8200".to_owned(), Some("s.t")))
+            .await
+            .expect_err("remote plaintext vault");
         assert!(matches!(error, VaultError::Config(_)), "{error}");
-        assert!(error.to_string().contains("agent"));
+        assert!(
+            error
+                .to_string()
+                .contains("OFPAY_VAULT_ALLOW_INSECURE_HTTP"),
+            "{error}"
+        );
+
+        assert!(validate_endpoint("http://vault.example:8200", true).is_ok());
+        assert!(validate_endpoint("http://127.0.0.1:8200", false).is_ok());
+        assert!(validate_endpoint("http://[::1]:8200", false).is_ok());
+        assert!(validate_endpoint("https://vault.example:8200", false).is_ok());
+        assert!(validate_endpoint("http://vault.example:8200", false).is_err());
+
+        let bad_scheme = load_signer(&config("ftp://127.0.0.1:8200".to_owned(), Some("s.t")))
+            .await
+            .expect_err("bad scheme");
+        assert!(matches!(bad_scheme, VaultError::Config(_)), "{bad_scheme}");
+
+        let missing_host = load_signer(&config("https://".to_owned(), Some("s.t")))
+            .await
+            .expect_err("missing host");
+        assert!(
+            matches!(missing_host, VaultError::Config(_)),
+            "{missing_host}"
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_responses_are_refused() {
+        async fn huge() -> String {
+            "x".repeat(MAX_RESPONSE_BYTES + 1)
+        }
+        let addr =
+            serve(Router::new().route("/v1/secret/data/ofpay/backend-signer", get(huge))).await;
+        let error = load_signer(&config(addr, Some("s.t")))
+            .await
+            .expect_err("oversized response");
+        assert!(matches!(error, VaultError::Transport(_)), "{error}");
+        assert!(error.to_string().contains("exceeds"), "{error}");
     }
 }

@@ -20,21 +20,26 @@ pub async fn migrate(pool: &PgPool) -> Result<(), MigrateError> {
 }
 
 /// Seeds configured initial app admins. Idempotent: it only inserts when the
-/// referenced user exists and is not already an active admin row.
+/// referenced user exists and has no admin row yet. Existing rows are never
+/// modified, so a removed admin is not silently restored; clearing a removal
+/// stays an explicit `/admins` action. The admin inserts and their audit events
+/// are applied in a single transaction, so a failed run leaves no partial
+/// bootstrap state to reconcile.
 pub async fn bootstrap_admins(
     pool: &PgPool,
     admins: &[crate::config::InitialAdmin],
 ) -> Result<(), sqlx_core::Error> {
+    let mut transaction = pool.begin().await?;
     for admin in admins {
         let row = if let Some(user_id) = admin.user_id {
             sqlx_core::query::query("SELECT id FROM users WHERE id = $1")
                 .bind(user_id)
-                .fetch_optional(pool)
+                .fetch_optional(&mut *transaction)
                 .await?
         } else if let Some(phone) = &admin.phone_e164 {
             sqlx_core::query::query("SELECT id FROM users WHERE phone_e164 = $1")
                 .bind(phone)
-                .fetch_optional(pool)
+                .fetch_optional(&mut *transaction)
                 .await?
         } else {
             continue;
@@ -51,7 +56,7 @@ pub async fn bootstrap_admins(
         )
         .bind(user_id)
         .bind(github_login)
-        .execute(pool)
+        .execute(&mut *transaction)
         .await?
         .rows_affected()
             == 1;
@@ -63,9 +68,10 @@ pub async fn bootstrap_admins(
             .bind(uuid::Uuid::new_v4())
             .bind(user_id)
             .bind(github_login)
-            .execute(pool)
+            .execute(&mut *transaction)
             .await?;
         }
     }
+    transaction.commit().await?;
     Ok(())
 }

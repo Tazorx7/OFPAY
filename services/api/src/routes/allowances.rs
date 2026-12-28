@@ -25,7 +25,7 @@ use crate::idempotency;
 use crate::state::AppState;
 
 use super::devices::parse_device_id;
-use super::json_body;
+use super::{json_body, query_params};
 
 const IDEMPOTENCY_SCOPE: &str = "POST /allowances";
 const NOT_BEFORE_GRACE_SECS: i64 = 60;
@@ -72,8 +72,10 @@ pub async fn issue(
     body: Result<Json<Value>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(body) = json_body(body)?;
-    let request: AllowanceRequest = serde_json::from_value(body.clone())
-        .map_err(|error| ApiError::new(ErrorCode::PayloadMalformed, error.to_string()))?;
+    let request: AllowanceRequest = serde_json::from_value(body.clone()).map_err(|error| {
+        tracing::warn!(%error, "invalid allowance request body");
+        ApiError::new(ErrorCode::PayloadMalformed, "request body is malformed")
+    })?;
     let device_id = parse_device_id(&request.device_id)?;
     let idempotency_key = idempotency::parse_key(&headers)?;
     let request_hash = idempotency::request_hash(&body);
@@ -309,8 +311,7 @@ pub async fn active(
     user: AuthenticatedUser,
     query: Result<Query<ActiveQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
-    let Query(query) = query
-        .map_err(|rejection| ApiError::new(ErrorCode::PayloadMalformed, rejection.body_text()))?;
+    let Query(query) = query_params(query)?;
     let device_id = match query.device_id.as_deref() {
         Some(raw) if !raw.trim().is_empty() => Some(parse_device_id(raw)?),
         _ => None,

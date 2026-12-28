@@ -289,6 +289,7 @@ struct MockChain {
     receipts: Mutex<VecDeque<Option<Receipt>>>,
     heads: Mutex<VecDeque<u64>>,
     registered: Mutex<VecDeque<bool>>,
+    registered_error: Mutex<Option<String>>,
     registrations: Mutex<VecDeque<Vec<Registration>>>,
     anchors: Mutex<VecDeque<AnchorStep>>,
     /// Anchored checkpoints by epoch; shared by `checkpoint_at`,
@@ -311,6 +312,11 @@ impl MockChain {
 
     fn with_heads(mut self, heads: Vec<u64>) -> Self {
         self.heads = Mutex::new(heads.into());
+        self
+    }
+
+    fn with_registered_error(mut self, message: &str) -> Self {
+        self.registered_error = Mutex::new(Some(message.to_owned()));
         self
     }
 
@@ -382,6 +388,14 @@ impl ChainClient for MockChain {
     }
 
     async fn is_registered(&self, _tx_id: &str) -> Result<bool, ChainError> {
+        if let Some(message) = self
+            .registered_error
+            .lock()
+            .expect("mock registered error")
+            .take()
+        {
+            return Err(ChainError::Transport(message));
+        }
         Ok(self
             .registered
             .lock()
@@ -643,7 +657,40 @@ async fn already_registered_is_final_and_settles() {
 }
 
 #[tokio::test]
-async fn open_review_blocks_submission_and_reserve_release_until_resolved() {
+async fn revert_lookup_error_reschedules_instead_of_recording_failure() {
+    let _guard = chain_guard().await;
+    let pool = pool().await;
+    let (sender_user, sender_wallet) = seed_actor(&pool, 495_000, 5_000).await;
+    let (_, recipient_wallet) = seed_actor(&pool, 500_000, 0).await;
+    let tx_id = seed_transaction(&pool, sender_user, sender_wallet, recipient_wallet, 3_000).await;
+
+    let submit = MockChain::new(vec![SubmitStep::Ok(hash_for(&tx_id))]);
+    ofpay_api::chain::run_once(&pool, &submit, 1, 10)
+        .await
+        .expect("submit tick");
+    assert_eq!(outbox(&pool, &tx_id).await.0, "submitted");
+
+    force_due(&pool, &tx_id).await;
+    let reverting = MockChain::new(Vec::new())
+        .with_receipts(vec![Some(receipt(false, 7))])
+        .with_registered_error("eth_call returned a malformed bool");
+    ofpay_api::chain::run_once(&pool, &reverting, 1, 10)
+        .await
+        .expect("revert with lookup error tick");
+
+    // A failed/malformed isRegistered lookup is a transport problem, not proof
+    // that the payment reverted: keep the row submitted for a later poll
+    // without recording another failed submission attempt.
+    assert_eq!(outbox(&pool, &tx_id).await, ("submitted".to_owned(), 1));
+    assert_eq!(
+        transaction_state(&pool, &tx_id).await,
+        ("BLOCKCHAIN_SUBMISSION".to_owned(), None)
+    );
+    assert_eq!(event_count(&pool, &tx_id, "chain_submit_failed").await, 0);
+}
+
+#[tokio::test]
+async fn open_review_blocks_submission_and_release_until_resolved() {
     let _guard = chain_guard().await;
     let pool = pool().await;
     let (sender_user, sender_wallet) = seed_actor(&pool, 495_000, 5_000).await;
