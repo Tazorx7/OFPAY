@@ -35,12 +35,13 @@ PR #57). They are kept here because the fixes are only proven by the device case
 QR. The API had always returned `meta.server_time` on every response
 (`services/api/src/envelope.rs:25/39`, `API.md` §1).
 
-Now `lib/services/server_clock.dart` anchors `meta.server_time` against a monotonic reference,
-persists it in the SQLite `meta` table (keys `server_time*`), and exposes
-`effectiveServerNow`. Payment creation and offline verification **refuse** when the anchor is
-unknown or stale (`wallet_state.dart:661` and `:795` throw/return with "Server time
-unavailable; connect to the network once"). Pinned by `test/server_clock_test.dart` (5 cases,
-including a rolled-back device clock).
+Now `lib/services/server_clock.dart` anchors `meta.server_time` against a monotonic reference
+and exposes `effectiveServerNow`. A persisted anchor is discarded after a process relaunch:
+the device wall clock is never trusted to advance it, so a fresh `meta.server_time` is required
+before creating or verifying payments offline. Payment creation and offline verification
+**refuse** when the anchor is unknown or stale (`wallet_state.dart:955` and `:1116` throw/return
+with "Server time unavailable; connect to the network once"). Pinned by
+`test/server_clock_test.dart` (5 cases, including a relaunch and clock tamper).
 
 ### 1.2 (fixed) The payment QR was rendered as hex text — A5 + C5
 
