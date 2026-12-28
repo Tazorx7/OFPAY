@@ -180,10 +180,15 @@ Rules:
   `review_id`, and replaying it returns the same review. Once a review resolves
   against the claim, replaying it returns `REJECTED` with `code = "CONFLICT"` and
   the `review_id`.
+- A conflict whose accepted `first` claim is already chain-bound (`submitted`,
+  `confirming` or `confirmed` on the outbox) is **not** turned into a review:
+  the chain registration is final, so the item is `REJECTED` with
+  `code = "CHAIN_BOUND"`. Expired transactions have already returned their
+  consumption and are never chosen as the `first` claim.
 - `DUPLICATE_TX_DIFFERENT_PAYLOAD` is reported but not turned into a review, and
   conflicts with no accepted transaction on the allowance stay unpersisted.
 
-`chain_status` values: `held`, `submitted`, `confirming`, `confirmed`, `failed`.
+`chain_status` values: `held`, `submitted`, `confirming`, `confirmed`, `failed`, `review`.
 Internal attempt counts and errors are never exposed.
 
 ### 3.3.1 Verify and history
@@ -269,7 +274,18 @@ time (see §4.7 of [`architecture.md`](architecture.md)):
   transaction to `REVIEW_REQUIRED` with `failure_code = "CHAIN_RETRY_EXHAUSTED"`,
   and leaves the reserve in place. An app admin can re-arm the row with
   `POST /blockchain/transaction/{tx_id}/retry` (see below).
-- An open review keeps its first claim out of the chain until it is decided.
+- Before submitting a held row, the worker re-checks the payment and allowance
+  `expires_at` and the allowance `not_before` against server time. A payment
+  that went stale while it waited becomes `EXPIRED` (`failure_code = "EXPIRED"`),
+  its outbox row `failed`, its allowance consumption returned, and nothing is
+  sent to the chain; when the allowance was already `released`, the consumed
+  part of the reserve is refunded to `available`.
+- An open review keeps a `held` first claim out of the chain until it is
+  decided. A row already `submitted`/`confirming` keeps polling and settles
+  even while a review is open.
+- A claimed row is processed by one worker at a time: a fresh `locked_at` is
+  not reclaimed until the 120 s lock timeout. A row that fails processing
+  records a failure (backoff/attempts) and does not abort the rest of the batch.
 
 `POST /blockchain/transaction/{tx_id}/retry` is app-admin only. It accepts a
 transaction parked after `CHAIN_RETRY_EXHAUSTED` only: the outbox moves
@@ -323,7 +339,10 @@ notary. A checkpoint is only created when the root changes, and each anchor
 links to the previous one through `previous_hash`, forming a hash chain. One
 anchor is in flight at a time; a submit is recovered from `checkpointAt` if the
 process dies between the node accepting it and the database update. Epochs are
-strictly increasing and each is written once on-chain.
+strictly increasing and each is written once on-chain. A transport failure
+without a transaction hash retries the same epoch; a terminal mined revert keeps
+its `failed` row for the audit and the worker opens the next epoch instead of
+wedging.
 
 The audit recomputes the root and hash from the stored `registrations`, checks
 that `checkpointAt(epoch)` returns the same hash, verifies the chain link, and
@@ -372,7 +391,7 @@ Three layers, all active:
 
 Locked P1 behaviour:
 
-- **Retention: 7 days.** An hourly sweep in the service binary deletes expired rows (the same worker family also sweeps expired sessions and device challenges); `reconciliation_events` remain append-only and untouched. Domain-level uniqueness still prevents double effects after the window — retention controls response replay convenience, not money safety.
+- **Retention: 7 days.** An hourly sweep in the service binary deletes expired idempotency records (the same worker family also sweeps expired sessions and device challenges in bounded batches); `reconciliation_events` remain append-only and untouched. An expired row is treated as absent even before the sweep: reusing its key starts a fresh claim and replaces the expired record (new id, request hash, expiry and response), so expired keys cannot outlive the window. Domain-level uniqueness still prevents double effects after the window — retention controls response replay convenience, not money safety.
 - **Replay body:** the stored hash detects a replay; `/transactions/sync`, `/transactions/{id}` and `/blockchain/transaction/{id}` regenerate the domain payload from current DB state (fresh `meta.server_time`) so a delayed client never sees a stale status. Non-status mutations such as `POST /allowances` return the stored response verbatim — re-running issuance would reserve funds twice.
 - **Hash input:** canonicalised JSON body only (sorted keys, no `meta`); headers other than the key itself are excluded. Deterministic across client retries.
 
@@ -412,7 +431,9 @@ Implementation (`services/api/src/routes/reviews.rs`):
 - `CONFIRM_FIRST` keeps the first transaction and its outbox row and marks the other claim `rejected`.
 - `AWARD_OTHER` reverses the first claim's `consumed_minor`, marks it `CONFLICT`/`AWARDED_OTHER`, fails its outbox row, inserts the other claim as `BLOCKCHAIN_SUBMISSION` with a fresh held outbox row, and charges its allowance.
 - `REJECT_BOTH` reverses the first claim's `consumed_minor`, marks it `CONFLICT`/`REJECTED_BOTH`, fails its outbox row, and rejects the other claim without inserting a transaction.
-- Reviews whose first claim already reached the chain (`submitted`/`confirming`/`confirmed`) are refused with `CONFLICT`; late conflicts are documented, not reversed.
+- Once the first claim is chain-bound (`submitted`/`confirming`/`confirmed`), `AWARD_OTHER` and `REJECT_BOTH` are refused with `CONFLICT`; `CONFIRM_FIRST` is still allowed and only rejects the other claim. No new review is opened against a chain-bound first claim (`CHAIN_BOUND`, §3.3), and only live claims (`BLOCKCHAIN_SUBMISSION`/`REVIEW_REQUIRED`) can be closed by a reversal.
+- A reversal of a held first claim whose outbox row is currently claimed by the chain worker (`locked_at` younger than 120 s) is refused with `CONFLICT` and can be retried, so a submission in flight is not orphaned mid-RPC.
+- `AWARD_OTHER` re-validates the awarded claim under lock: a past `payment_expires_at` or an expired allowance returns `EXPIRED` (422), an allowance whose `not_before` is still in the future returns `CONFLICT`, and the awarded claim's counter advances `devices.last_counter` to at least its own value.
 - Every decision appends `reconciliation_events` for the review and each claim.
 - **Settlement happens on chain confirmation, not at decision time.** A decision only corrects `consumed_minor`, transaction states and outbox rows; `reserved_minor` moves when the notary confirms the surviving claim (§3.3.2). Because `consumed_minor` is corrected, the §4.8 release job also returns the right unused reserve at `expires_at + contest_window` for rejected or awarded-away claims.
 - Partial unique indexes on `transactions` cover only live states, so a resolved `CONFLICT` claim can coexist with the awarded claim.
@@ -469,7 +490,7 @@ Locked values (P1 confirmations; see PRD §21):
 
 - QR encodes **raw binary CBOR** in byte mode with a small `OFPAY1` magic/version header; base64url text is only for logs and golden vectors. The exact encoding, decode/verify and creation calls Dart uses are in [`FFI.md`](FFI.md).
 - Budget: **600 bytes target / 800 bytes hard cap** at ECC level **M**; the golden-vector CI check fails above target. Compact 8-byte `key_id` is the first mitigation. No animated/multi-frame QR in MVP.
-- The notary is implemented as `OfpayTransactionNotary` in `blockchain/contracts/` (Foundry tests and deploy script; local deployment guide in `blockchain/README.md`). It stores **`bytes32 txId` only** (the P0-03 SHA-256 hash), emits `TransactionRegistered(txId indexed, submitter indexed, timestamp)`, and rejects duplicates with `AlreadyRegistered` (backend maps a matching-hash revert to success). `registerTransaction` is restricted to an **immutable** `backendSigner` (constructor rejects the zero address; no pause/admin/rotation function in MVP); `isRegistered(bytes32)` is a view helper. No amounts, wallet IDs or identities on-chain.
+- The notary is implemented as `OfpayTransactionNotary` in `blockchain/contracts/` (Foundry tests and deploy script; local deployment guide in `blockchain/README.md`). It stores **`bytes32 txId` only** (the P0-03 SHA-256 hash), emits `TransactionRegistered(txId indexed, submitter indexed, timestamp)`, and rejects duplicates with `AlreadyRegistered` (backend maps a matching-hash revert to success) and the zero ID with `InvalidTransactionId`. `registerTransaction` is restricted to an **immutable** `backendSigner` (constructor rejects the zero address; no pause/admin/rotation function in MVP); `isRegistered(bytes32)` is a view helper. No amounts, wallet IDs or identities on-chain.
 
 ## 6. Implementation status
 

@@ -192,10 +192,61 @@ impl EngineError {
 pub trait Signable: Serialize {
     fn schema_version(&self) -> u16;
     fn domain(&self) -> &'static str;
+    /// Validates the fixed-width fields of types with a fixed wire layout.
+    fn validate(&self) -> Result<(), EngineError> {
+        Ok(())
+    }
+}
+
+fn require_len(value: &[u8], expected: usize) -> Result<(), EngineError> {
+    if value.len() != expected {
+        return Err(EngineError::PayloadMalformed);
+    }
+    Ok(())
+}
+
+fn validate_allowance_layout(allowance: &Allowance) -> Result<(), EngineError> {
+    require_len(&allowance.issuer_key_id, 8)?;
+    require_len(&allowance.allowance_id, 16)?;
+    require_len(&allowance.nonce, 32)?;
+    require_len(&allowance.wallet_id, 16)?;
+    require_len(&allowance.device_id, 16)?;
+    require_len(&allowance.key_id, 8)
+}
+
+fn validate_payment_layout(payment: &Payment) -> Result<(), EngineError> {
+    require_len(&payment.allowance_id, 16)?;
+    require_len(&payment.allowance_nonce, 32)?;
+    require_len(&payment.allowance_hash, 32)?;
+    require_len(&payment.sender_wallet_id, 16)?;
+    require_len(&payment.sender_device_id, 16)?;
+    require_len(&payment.sender_key_id, 8)?;
+    require_len(&payment.recipient_wallet_id, 16)
+}
+
+fn validate_wallet_id_layout(wallet: &WalletIdQr) -> Result<(), EngineError> {
+    require_len(&wallet.wallet_id, 16)?;
+    require_len(&wallet.device_id, 16)?;
+    require_len(&wallet.key_id, 8)
+}
+
+fn validate_challenge_layout(challenge: &Challenge) -> Result<(), EngineError> {
+    require_len(&challenge.user_id, 16)?;
+    require_len(&challenge.device_id, 16)?;
+    require_len(&challenge.public_key, 32)?;
+    require_len(&challenge.challenge, 32)
+}
+
+fn validate_checkpoint_layout(checkpoint: &Checkpoint) -> Result<(), EngineError> {
+    hex_32(&checkpoint.root)?;
+    if let Some(previous) = &checkpoint.previous {
+        hex_32(previous)?;
+    }
+    Ok(())
 }
 
 macro_rules! impl_signable {
-    ($type:ty, $domain:expr) => {
+    ($type:ty, $domain:expr, $validate:path) => {
         impl Signable for $type {
             fn schema_version(&self) -> u16 {
                 self.schema_version
@@ -203,15 +254,18 @@ macro_rules! impl_signable {
             fn domain(&self) -> &'static str {
                 $domain
             }
+            fn validate(&self) -> Result<(), EngineError> {
+                $validate(self)
+            }
         }
     };
 }
 
-impl_signable!(Allowance, ALLOWANCE_DOMAIN);
-impl_signable!(Payment, PAYMENT_DOMAIN);
-impl_signable!(WalletIdQr, WALLET_ID_DOMAIN);
-impl_signable!(Challenge, CHALLENGE_DOMAIN);
-impl_signable!(Checkpoint, CHECKPOINT_DOMAIN);
+impl_signable!(Allowance, ALLOWANCE_DOMAIN, validate_allowance_layout);
+impl_signable!(Payment, PAYMENT_DOMAIN, validate_payment_layout);
+impl_signable!(WalletIdQr, WALLET_ID_DOMAIN, validate_wallet_id_layout);
+impl_signable!(Challenge, CHALLENGE_DOMAIN, validate_challenge_layout);
+impl_signable!(Checkpoint, CHECKPOINT_DOMAIN, validate_checkpoint_layout);
 
 /// Sorts CBOR map keys by their canonical encoding (RFC 8949 §4.2.3).
 fn canonicalize(value: &mut Value) {
@@ -238,6 +292,7 @@ pub fn signing_bytes<T: Signable>(value: &T) -> Result<Vec<u8>, EngineError> {
     if value.schema_version() != SCHEMA_VERSION {
         return Err(EngineError::SchemaUnsupported);
     }
+    value.validate()?;
     let mut dynamic = Value::serialized(value).map_err(|_| EngineError::PayloadMalformed)?;
     canonicalize(&mut dynamic);
     let mut bytes = value.domain().as_bytes().to_vec();
@@ -382,6 +437,9 @@ pub fn validate_payment(
     }
     if payment.allowance_id != allowance.allowance_id
         || payment.allowance_nonce != allowance.nonce
+        || payment.sender_wallet_id != allowance.wallet_id
+        || payment.sender_device_id != allowance.device_id
+        || payment.sender_key_id != allowance.key_id
         || payment.allowance_hash != allowance_hash(allowance)?.to_vec()
     {
         return Err(EngineError::AllowanceMismatch);
@@ -389,7 +447,10 @@ pub fn validate_payment(
     if payment.counter <= last_counter {
         return Err(EngineError::CounterReplay);
     }
-    if server_now >= payment.expires_at || server_now >= allowance.expires_at {
+    if server_now < allowance.not_before
+        || server_now >= payment.expires_at
+        || server_now >= allowance.expires_at
+    {
         return Err(EngineError::Expired);
     }
     let remaining = allowance
@@ -472,8 +533,12 @@ pub fn decode_qr(bytes: &[u8]) -> Result<QrPayload, EngineError> {
     if !bytes.starts_with(QR_HEADER) {
         return Err(EngineError::PayloadMalformed);
     }
-    let value: Value = ciborium::de::from_reader(&mut &bytes[QR_HEADER.len()..])
-        .map_err(|_| EngineError::PayloadMalformed)?;
+    let mut rest = &bytes[QR_HEADER.len()..];
+    let value: Value =
+        ciborium::de::from_reader(&mut rest).map_err(|_| EngineError::PayloadMalformed)?;
+    if !rest.is_empty() {
+        return Err(EngineError::PayloadMalformed);
+    }
     let items = value.as_array().ok_or(EngineError::PayloadMalformed)?;
     if items.len() != 4 {
         return Err(EngineError::PayloadMalformed);
@@ -513,6 +578,9 @@ pub fn encode_wallet_id_qr(
     ]);
     let mut bytes = WALLET_QR_HEADER.to_vec();
     ciborium::ser::into_writer(&envelope, &mut bytes).map_err(|_| EngineError::PayloadMalformed)?;
+    if bytes.len() > QR_HARD_CAP {
+        return Err(EngineError::PayloadMalformed);
+    }
     Ok(bytes)
 }
 
@@ -523,8 +591,12 @@ pub fn decode_wallet_id_qr(bytes: &[u8]) -> Result<WalletIdPayload, EngineError>
     if !bytes.starts_with(WALLET_QR_HEADER) {
         return Err(EngineError::PayloadMalformed);
     }
-    let value: Value = ciborium::de::from_reader(&mut &bytes[WALLET_QR_HEADER.len()..])
-        .map_err(|_| EngineError::PayloadMalformed)?;
+    let mut rest = &bytes[WALLET_QR_HEADER.len()..];
+    let value: Value =
+        ciborium::de::from_reader(&mut rest).map_err(|_| EngineError::PayloadMalformed)?;
+    if !rest.is_empty() {
+        return Err(EngineError::PayloadMalformed);
+    }
     let items = value.as_array().ok_or(EngineError::PayloadMalformed)?;
     if items.len() != 2 {
         return Err(EngineError::PayloadMalformed);
@@ -539,14 +611,19 @@ pub fn decode_wallet_id_qr(bytes: &[u8]) -> Result<WalletIdPayload, EngineError>
 }
 
 /// Verifies a wallet-identification QR against the recipient device's Ed25519
-/// key, including the `key_id` binding.
+/// key, including the `key_id` binding, and rejects cards at or past
+/// `expires_at` (`expires_at <= server_now`).
 pub fn verify_wallet_id_qr(
     payload: &WalletIdPayload,
     device_public: &[u8; 32],
+    server_now: i64,
 ) -> Result<(), EngineError> {
     verify_with_public(device_public, &payload.wallet, &payload.signature)?;
     if payload.wallet.key_id != key_id(device_public).to_vec() {
         return Err(EngineError::AllowanceMismatch);
+    }
+    if payload.wallet.expires_at <= server_now {
+        return Err(EngineError::Expired);
     }
     Ok(())
 }
@@ -564,7 +641,10 @@ pub fn verify_qr(
     verify_with_public(sender_public, &qr.payment, &qr.payment_signature)?;
 
     let expected_key = key_id(sender_public).to_vec();
-    if qr.allowance.key_id != expected_key || qr.payment.sender_key_id != expected_key {
+    if qr.allowance.issuer_key_id != key_id(issuer_public).to_vec()
+        || qr.allowance.key_id != expected_key
+        || qr.payment.sender_key_id != expected_key
+    {
         return Err(EngineError::AllowanceMismatch);
     }
     if qr.payment.sender_device_id != qr.allowance.device_id
@@ -587,6 +667,11 @@ pub fn verify_qr(
     }
     if qr.payment.chain_context != chain_context {
         return Err(EngineError::PayloadMalformed);
+    }
+    // `local_now == 0` disables the advisory local-clock window check for
+    // callers that authenticate before consulting server state (`sync.rs`).
+    if local_now != 0 && local_now < qr.allowance.not_before {
+        return Err(EngineError::Expired);
     }
     if local_now >= qr.payment.expires_at || local_now >= qr.allowance.expires_at {
         return Err(EngineError::Expired);

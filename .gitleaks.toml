@@ -1,0 +1,13 @@
+title = "OFPAY gitleaks configuration"
+
+# Keep the upstream rules and make the repository's intentional local-only
+# fixtures explicit. Any other finding must be fixed or added here with a
+# reason and an expiry in the same PR.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Intentional demo credentials in the local seed file; never used outside local development."
+paths = [
+  '''database/seeds/0001_demo_users\.sql''',
+]

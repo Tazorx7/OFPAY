@@ -175,6 +175,7 @@ Set these values in `.env` with your local account details:
 ```dotenv
 BESU_RPC_URL=http://127.0.0.1:8545
 DEPLOYER_PRIVATE_KEY=0x<deployer-private-key>
+EXPECTED_CHAIN_ID=<1337>
 BACKEND_SIGNER_ADDRESS=0x<backend-signer-address>
 BACKEND_SIGNER_PRIVATE_KEY=0x<backend-signer-private-key>
 OFPAY_NOTARY_ADDRESS=
@@ -214,6 +215,12 @@ forge script script/Deploy.s.sol:Deploy \
   --slow
 ```
 
+The script refuses to broadcast unless `EXPECTED_CHAIN_ID` matches the RPC
+chain, `BACKEND_SIGNER_ADDRESS` is non-zero and `DEPLOYER_PRIVATE_KEY` is set.
+After deployment it re-checks that the contract has bytecode and that
+`backendSigner()` equals `BACKEND_SIGNER_ADDRESS`, so a bad deployment fails
+immediately instead of producing an unusable notary address.
+
 Foundry prints a `Deployed to:` address. Copy that value into
 `OFPAY_NOTARY_ADDRESS` in the root `.env`, then verify the deployed bytecode
 and configured backend signer:
@@ -231,7 +238,8 @@ The first command must return bytecode rather than `0x`; the second must return
 
 ### Smoke-test a transaction registration
 
-Use the backend signer to register one throwaway 32-byte transaction ID:
+Use the backend signer to register one throwaway 32-byte transaction ID
+(`registerTransaction` rejects `bytes32(0)`):
 
 ```bash
 TEST_TX_ID=0x1111111111111111111111111111111111111111111111111111111111111111

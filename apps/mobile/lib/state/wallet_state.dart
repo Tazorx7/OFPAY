@@ -510,6 +510,7 @@ class WalletState extends ChangeNotifier {
       final verified = engine.verifyWalletIdQr(
         qrHex: raw,
         publicKeyHex: publicKeyHex,
+        serverNow: now.millisecondsSinceEpoch ~/ 1000,
       );
       if (verified['valid'] != true) return null;
       final expiresAt = verified['expires_at'] as int;
@@ -527,6 +528,13 @@ class WalletState extends ChangeNotifier {
         // The signed card carries no display name; show a short wallet label.
         recipientName: 'Wallet ${_shortenId(walletId)}',
       );
+    } on PayEngineException catch (e) {
+      if (e.code == 'EXPIRED') {
+        _error = 'This wallet code has expired';
+      } else {
+        _error = e.toString();
+      }
+      return null;
     } catch (e) {
       _error = e.toString();
       return null;
