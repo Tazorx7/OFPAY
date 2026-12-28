@@ -160,12 +160,14 @@ third format. **Owner:** C (+ product). **Size:** S/M.
 
 ### 2.3 Device signing and key storage
 
-**Why:** the engine signs/verifies, but the ABI has **no sign function**, and
-`docs/threat-model.md` says "private key never in Dart". Passing a seed to
-`sign_with_seed` through FFI would violate that. Android Keystore's Ed25519
-support starts at API 33; StrongBox is EC/RSA, and the iOS Secure Enclave is
-P-256 only, so "StrongBox/Secure Enclave" cannot hold an Ed25519 key directly on
-all targets.
+**Why:** the engine signs/verifies, but the ABI has **no device-key sign
+function**: passing a seed to `sign_with_seed` over FFI would hand it to any
+caller of the engine boundary. Android Keystore's Ed25519 support starts at API
+33; StrongBox is EC/RSA, and the iOS Secure Enclave is P-256 only, so
+"StrongBox/Secure Enclave" cannot hold an Ed25519 key directly on all targets.
+The shipped client therefore signs on the Dart side with the seed kept in secure
+storage (see "What shipped now" below); the hardware-backed plugin is not
+implemented.
 
 **Recommended design:** a small Flutter plugin (`ofpay_device_signer`) that owns
 the key and exposes only:
@@ -839,9 +841,10 @@ endpoint and auth contract, not a mobile workaround.
   context, expired, replay).
 - Widget/state tests for every screen state: empty, loading, offline, verified,
   rejected, review, settled.
-- CI: add a job that cross-compiles the Rust library and runs
-  `flutter build apk --debug` (the current `flutter` job only formats, analyzes and
-  runs unit tests, so a broken native build is invisible).
+- CI: the `android-build` job cross-compiles the Rust library and runs
+  `flutter build apk --debug`; the `flutter` job builds the host
+  `payment-engine-ffi` library and runs `flutter test` with `OFPAY_ENGINE_LIB` so
+  the FFI-backed tests execute instead of skipping.
 - Two-device acceptance: payment over QR while both are in airplane mode →
   recipient shows `LOCALLY_VERIFIED` → sender syncs → status moves to
   `BLOCKCHAIN_SUBMISSION` → `RECONCILED`; double-spend simulation shows one

@@ -296,9 +296,8 @@ ofpay/
 │   ├── integration/
 │   ├── security/
 │   └── performance/
-├── infrastructure/
-│   ├── compose.yaml
-│   └── ci/
+├── infrastructure/                    # planned demo environment; CI lives in .github/workflows/
+│   └── compose.yaml
 ├── .github/
 │   └── workflows/
 ├── .gitignore
@@ -380,7 +379,7 @@ The following decisions complete the design contract. Full details are in docs/A
 ID Decision
 P1-01 Idempotency: records retained 7 days; replay detected by stored hash of the canonicalised body; status endpoints recompute current DB state; scope is (user_id, device_id, route, key); non-status mutations return the stored response.
 P1-02 QR: raw binary CBOR in byte mode with an OFPAY1 header; 600-byte target / 800-byte hard cap at ECC level M; compact 8-byte key_id; golden-vector CI size check; no multi-frame QR in MVP.
-P1-03 Keys: user-initiated rotation with new-key challenge proof plus admin revocation; bounded old-key overlap until min(24h, allowance.expires_at) with no new payments; device counter continues on same-device rotation; StrongBox preferred with a documented software fallback; key_id is an 8-byte hash of the public key.
+P1-03 Keys: user-initiated rotation with new-key challenge proof plus admin revocation; bounded old-key overlap until min(24h, allowance.expires_at) with no new payments; device counter continues on same-device rotation; StrongBox is preferred with a documented software fallback; key_id is an 8-byte hash of the public key. Implementation note: the shipped client is a pure-Dart app-process Ed25519 signer with the seed in `flutter_secure_storage`; a hardware-backed Keystore/StrongBox signer is not implemented yet (see `docs/MOBILE_INTEGRATION.md` §2.3).
 P1-04 Vectors: full canonical encoding/signature/hash set for allowance, payment, wallet-ID QR and enrolment challenge plus negative cases (tampering, wrong domain, unknown version, expiry, replayed counter) and a QR-size fixture; engine-generated files checked into tests/vectors/v1/; dedicated test-only keys and RFC 8032 primitives; required CI check (`ci-gate`, live in `.github/workflows/ci.yml`); v1 immutable with a new directory per schema bump.
 P1-05 Chain: contract stores tx_id only (bytes32); event is TransactionRegistered(txId indexed, submitter, timestamp); duplicate registration reverts AlreadyRegistered and the backend maps a matching-hash revert to success; allowlisted backend signer only; no pause or emergency admin function in MVP. Implemented as OfpayTransactionNotary in blockchain/contracts (immutable backendSigner, isRegistered view, Foundry tests and local Besu guide).
 

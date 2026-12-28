@@ -9,7 +9,7 @@ toolchain (Flutter 3.50.2 stable / Dart 3.14.2 locally; CI pins **Flutter 3.47.5
 ```
 dart format --output=none --set-exit-if-changed .   # clean
 flutter analyze                                     # No issues found
-flutter test                                        # 25/25 passed
+flutter test                                        # Dart suite (FFI tests run with OFPAY_ENGINE_LIB)
 ```
 
 The deferred Rust symbol in §F is implemented (`ofpay_verify_wallet_id_qr`), and §B now
@@ -23,7 +23,8 @@ Ground rules:
 - Money is integer **pesewas** (`amount_minor` / `max_amount_minor`), never floats.
 - RFC 3339 in JSON envelopes; `int64` Unix **seconds** inside signed payloads.
 - ABI stays **2**; `supportedAbi == 2` and the `ofpay_abi_version()` check already pass.
-- The private seed stays in native storage. It is never passed over FFI.
+- The private seed stays in device secure storage (`flutter_secure_storage`, app-process
+  signer). It is never passed over FFI or logged.
 
 ---
 
@@ -192,8 +193,10 @@ ids the payment could not be verified offline.
 ## H. How to verify
 
 - `flutter pub get && dart format --output=none --set-exit-if-changed . && flutter analyze
-  && flutter test` — this is exactly what the CI `flutter` job runs, and all four pass on
-  this tree (25 tests). `flutter test` needs no device and no engine `.so`.
+  && flutter test` — this is what the CI `flutter` job runs (the job also builds the host
+  engine first), and all four pass on this tree. `flutter test` needs no device; the
+  FFI-backed cases in `test/engine_ffi_test.dart` skip unless `OFPAY_ENGINE_LIB` points at a
+  host build, which CI sets so they execute.
 - `flutter test test/engine_vector_signature_test.dart` on its own is the cheap
   interoperability check: it fails if the Dart signer ever stops agreeing with the Rust
   engine's committed signatures.

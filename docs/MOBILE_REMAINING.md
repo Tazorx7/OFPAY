@@ -23,7 +23,7 @@ unclaimed row in a PR or issue first (`CONTRIBUTING.md`: claim only after group 
 | QR render / scan / clock | Done (#57): byte-mode QR (`lib/widgets/ofpay_qr_view.dart`), camera scanner (`lib/screens/scanner_screen.dart`), server clock (`lib/services/server_clock.dart`) |
 | Native packaging | CI cross-compiles three ABIs and uploads a debug APK (`android-build`, #58). **No local build script yet (A1)**, so a developer cannot produce the same APK without running `cargo ndk` by hand |
 | On a real phone | **Not verified**: no on-device acceptance run (E3). The CI APK is the only artifact anyone has built |
-| Tests | 31 Dart tests (RFC 8032 + engine vectors + server clock + widget + FFI engine + per-state widget states), full Rust suite |
+| Tests | Dart suite (RFC 8032 + engine vectors + server clock + widget + FFI engine + per-state widget states) and the full Rust suite; the FFI-backed tests run when `OFPAY_ENGINE_LIB` points at a host engine build (CI builds it) |
 
 Two P1 defects were found while reviewing the wiring. **Both are fixed** (commit `653c04a`,
 PR #57). They are kept here because the fixes are only proven by the device cases in E3.
@@ -58,7 +58,7 @@ The scanner reads `Barcode.rawDecodedBytes` (falling back to `rawBytes`), never 
 
 ## 2. Work items
 
-### A — Mobile application · ~1.75 d left
+### A — Mobile application · ~0.75 d left
 
 | ID | Deliverable | Acceptance | Days | Depends on |
 | --- | --- | --- | ---: | --- |
@@ -90,7 +90,7 @@ The scanner reads `Barcode.rawDecodedBytes` (falling back to `rawBytes`), never 
 | --- | --- | --- | ---: |
 | D-notary | Besu/QBFT network + notary deploy for the demo (`blockchain/network`, deploy script), chain worker running against it | A synced payment reaches `RECONCILED` with a real transaction hash; audit passes | 1.0 |
 
-### E — Integration, testing and documentation (QA) · ~6 d
+### E — Integration, testing and documentation (QA) · ~4 d
 
 | ID | Deliverable | Acceptance | Days |
 | --- | --- | --- | ---: |
@@ -106,47 +106,48 @@ The scanner reads `Barcode.rawDecodedBytes` (falling back to `rawBytes`), never 
 | --- | --- | --- | ---: |
 | D0 | Android SDK + NDK pinned and documented (`flutter config --android-sdk`), cache strategy. CI now installs NDK `26.3.11579264` and uses the runner's SDK, but nothing documents a developer setup — this still gates A1 and E3 | `flutter doctor` green on a clean machine following the docs | 0.75 |
 | D9 ✔ | CI job: cross-compile the `.so` for `arm64-v8a`/`armeabi-v7a`/`x86_64` + `flutter build apk --debug`, cache cargo/NDK/Gradle, upload the APK (`.github/workflows/ci.yml` `android-build`, #58). It is already in `ci-gate`'s `needs` | A PR that breaks the native build cannot merge green | 1.0 (done) |
-| D11 | Demo environment under `infrastructure/`: API + Postgres + Vault + Besu, `.env.example`, bring-up/tear-down runbook | One command up, one command down; no secrets in git (Vault signer path) | 2.0 |
+| D11 | Demo environment (create `infrastructure/` with the demo stack when implemented): API + Postgres + Vault + Besu, `.env.example`, bring-up/tear-down runbook | One command up, one command down; no secrets in git (Vault signer path) | 2.0 |
 | D-keep | Keep `ci-gate` strict; OSV allowlist and weekly audit current | Unchanged protection settings; audit job green | 0.5 |
 
 ### Owner · ~0.5 d — **@Tazorx7**
 
-Approve the milestone PRs (`.github/` and `infrastructure/` need `@Neequaye279` or
+Approve the milestone PRs (`.github/` needs `@Neequaye279` or
 `@Tazorx7`), close or rebase PR #50, record the iOS scope decision, sign off the demo. D9 is
 already a required check (it sits in `ci-gate`'s `needs`), so that decision is settled.
 
-**Total:** ≈18 person-days as scoped. Landed: C5 + C6 (0.75), A2/A4/A5 (2.75), D9 (1.0),
-B4/B-seed/B-support (1.0) — 5.5 of the ≈18. **≈13 person-days remain** (D0 drops to 0.75 now
-that CI pins the NDK), ≈8.5 elapsed if the tracks below run in parallel.
+**Total:** ≈18 person-days as scoped. Landed: C5 + C6 (0.75), A2/A4/A5 (2.75), A8 (1.0),
+D9 (1.0), B4/B-seed/B-support (1.0), E6/E7/E13 (2.5) — 9.0 of the ≈18. **≈9.5 person-days
+remain** (D0 drops to 0.75 now that CI pins the NDK).
 
 ---
 
 ## 3. Order of work
 
 ```text
-D9 ✔ CI native job ──────────────────────────────────────┐
+D0 toolchain ──► A1 build script ───────────────────────┐
+D9 ✔ CI native job ─────────────────────────────────────┤
 A5 ✔ render ──► A2 ✔ scanner ───────────────────────────┤
 A4 ✔ clock ──────────────────────────────────────────── ├──► E3 acceptance ──► E12
+A8 ✔ auto-sync + E6 ✔ FFI + E7 ✔ state + E13 ✔ docs ───┤
 B-seed ✔ + B-support ✔ + D-notary + D11 ───────────────┤
-D0 toolchain ──► A1 build script ───────────────────────┘
 C6 ✔ hermetic build ────────────────────────────────────┘
 ```
 
-1. **Now:** D0 + A1 (a developer must be able to reproduce CI's APK), D11/D-notary. B-seed and
-   B-support are done, so A8 and E3 have their fixtures and retry contract.
-2. **Then:** E3 on two phones with the CI artifact or a local A1 build; A8 (contract ready).
-3. **Last:** E6/E7, E12/E13, demo sign-off.
+1. **Now:** D0 + A1 (a developer must be able to reproduce CI's APK), D11/D-notary. B-seed,
+   B-support and A8 are done, so E3 has its fixtures and retry contract.
+2. **Then:** E3 on two phones with the CI artifact or a local A1 build.
+3. **Last:** E12 and demo sign-off. (E6/E7/E13 are done.)
 
 ## 4. Review and approval
 
 `REPOSITORY_LAYOUT.md` rule: write inside your own folder; cross-folder edits tag the owning
-workstream. `.github/` and `/infrastructure/` are only approvable by `@Neequaye279` or
+workstream. `.github/` is only approvable by `@Neequaye279` or
 `@Tazorx7`.
 
 | PR touches | Workstream | Approver requirement |
 | --- | --- | --- |
 | `apps/mobile/**` | A | any code owner; C for A4/A5 |
-| `.github/workflows/**`, `infrastructure/**` | DevOps | `@Neequaye279` or `@Tazorx7` only |
+| `.github/workflows/**` | DevOps | `@Neequaye279` or `@Tazorx7` only |
 | `crates/**`, `docs/FFI.md` | C | any code owner; vectors stay frozen |
 | `database/seeds/**`, `services/api/**` | B | any code owner |
 | `tests/**`, `docs/threat-model.md`, eval docs | E | any code owner |
@@ -156,7 +157,8 @@ workstream. `.github/` and `/infrastructure/` are only approvable by `@Neequaye2
 - A payment signed by a phone verifies offline on a second phone, in airplane mode, and both
   end up in the same state on the server after sync (E3 evidence).
 - Double-spend produces `REVIEW_REQUIRED`, not a second settlement (E3 evidence).
-- `flutter test` includes an FFI-backed test (E6) and per-state widget tests (E7).
+- `flutter test` includes an FFI-backed test (E6) — CI builds the host engine and sets
+  `OFPAY_ENGINE_LIB` so it executes instead of skipping — and per-state widget tests (E7).
 - CI builds the APK and fails if the native library or ABI breaks (D9).
 - Offline verify cannot be fooled by moving the device clock (A4 + E3 case).
 - The QR renders and scans reliably (C5 decision + A5 + A2).
