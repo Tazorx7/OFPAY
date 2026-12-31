@@ -167,7 +167,7 @@ jobs:
         working-directory: apps/mobile
         run: |
           flutter pub get
-          flutter build apk --debug
+          flutter build apk --debug --dart-define=OFPAY_API_BASE_URL=http://127.0.0.1:8080
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: app-debug-apk
