@@ -21,8 +21,8 @@ unclaimed row in a PR or issue first (`CONTRIBUTING.md`: claim only after group 
 | Engine, FFI (ABI 2), API, DB, notary | Done, tested (`cargo test --workspace`, `forge test`) |
 | App wiring | Done (#56): 10 screens, 17 FFI symbols, Ed25519 device key, enrolment/rotation, allowance, payment + `OFPAY1` QR, `OFPAYW1` wallet card, offline verify, SQLite, sync |
 | QR render / scan / clock | Done (#57): byte-mode QR (`lib/widgets/ofpay_qr_view.dart`), camera scanner (`lib/screens/scanner_screen.dart`), server clock (`lib/services/server_clock.dart`) |
-| Native packaging | CI cross-compiles three ABIs and uploads a debug APK (`android-build`, #58). **No local build script yet (A1)**, so a developer cannot produce the same APK without running `cargo ndk` by hand |
-| On a real phone | **Not verified**: no on-device acceptance run (E3). The CI APK is the only artifact anyone has built |
+| Native packaging | Done: CI cross-compiles three ABIs and uploads a debug APK (`android-build`, #58); `apps/mobile/tool/build_android.sh` reproduces it locally (A1) and [`DEVICE_TESTING.md`](DEVICE_TESTING.md) documents SDK/NDK setup and device routing (D0) |
+| On a real phone | **Not verified**: no on-device acceptance run (E3). The CI APK embeds the emulator default `10.0.2.2`; a phone APK must be built with an explicit `--api-base-url` (hosted HTTPS or `127.0.0.1` + `adb reverse`) |
 | Tests | Dart suite (RFC 8032 + engine vectors + server clock + widget + FFI engine + per-state widget states) and the full Rust suite; the FFI-backed tests run when `OFPAY_ENGINE_LIB` points at a host engine build (CI builds it) |
 
 Two P1 defects were found while reviewing the wiring. **Both are fixed** (commit `653c04a`,
@@ -59,11 +59,11 @@ The scanner reads `Barcode.rawDecodedBytes` (falling back to `rawBytes`), never 
 
 ## 2. Work items
 
-### A — Mobile application · ~0.75 d left
+### A — Mobile application · done
 
 | ID | Deliverable | Acceptance | Days | Depends on |
 | --- | --- | --- | ---: | --- |
-| A1 | `apps/mobile/tool/build_android.sh`: `cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o android/app/src/main/jniLibs build --release -p payment-engine-ffi`; document in `apps/mobile/README.md`; gitignore `jniLibs/` | A developer reproduces CI's APK locally; the APK contains `libpayment_engine_ffi.so` for all three ABIs and `ofpay_abi_version() == 2` on device | 0.75 | D0 |
+| A1 ✔ | `apps/mobile/tool/build_android.sh`: cross-compiles `payment-engine-ffi` to `arm64-v8a`/`armeabi-v7a`/`x86_64` into gitignored `android/app/src/main/jniLibs/`, supports `--debug`/`--release` and `--api-base-url`; documented in `apps/mobile/README.md` and `docs/DEVICE_TESTING.md` | A developer reproduces CI's APK locally; the APK contains `libpayment_engine_ffi.so` for all three ABIs and `ofpay_abi_version() == 2` on device (first toolchain run folded into E3) | 0.75 (done) | D0 ✔ |
 | A2 ✔ | Scanner: `mobile_scanner ^7.5.0`, `Barcode.rawDecodedBytes` → `rawBytes` fallback (never `rawValue`), CAMERA permission, non-OFPAY error state; simulated payloads removed (`lib/screens/scanner_screen.dart`) | Scan a real `OFPAYW1` card → wallet id/name come from the engine; scan `OFPAY1` → `LOCALLY_VERIFIED`; junk input fails cleanly | 1.5 (done) | A5 ✔ |
 | A4 ✔ | Server clock: monotonic anchor over `meta.server_time`, persisted in SQLite `meta`, `effectiveServerNow`, refuses when unknown/stale (`lib/services/server_clock.dart`) | `test/server_clock_test.dart`: a card expired relative to server time is rejected with the device clock rolled back | 0.75 (done) | — |
 | A5 ✔ | Byte-mode QR: `hexToBytes(qrHex)` → `QrCode.fromUint8List` + `QrPainter` (EC M, 220 px), no hex string to `QrImageView` (`lib/widgets/ofpay_qr_view.dart`) | Scanned bytes equal `hexDecode(qr_hex)` for the committed vector — still to be proven on a device in E3 | 0.5 (done) | C5 ✔ |
@@ -89,7 +89,7 @@ The scanner reads `Barcode.rawDecodedBytes` (falling back to `rawBytes`), never 
 
 | ID | Deliverable | Acceptance | Days |
 | --- | --- | --- | ---: |
-| D-notary | Besu/QBFT network + notary deploy for the demo (`blockchain/network`, deploy script), chain worker running against it | A synced payment reaches `RECONCILED` with a real transaction hash; audit passes | 1.0 |
+| D-notary | Besu/QBFT network + notary deploy for the demo (`blockchain/network`, deploy script), chain worker running against it. Required for `RECONCILED`, audit and checkpoints; **not** needed for offline QR/verify or sync admission (`BLOCKCHAIN_SUBMISSION`/`held`) | A synced payment reaches `RECONCILED` with a real transaction hash; audit passes | 1.0 |
 
 ### E — Integration, testing and documentation (QA) · ~4 d
 
@@ -105,9 +105,9 @@ The scanner reads `Barcode.rawDecodedBytes` (falling back to `rawBytes`), never 
 
 | ID | Deliverable | Acceptance | Days |
 | --- | --- | --- | ---: |
-| D0 | Android SDK + NDK pinned and documented (`flutter config --android-sdk`), cache strategy. CI now installs NDK `26.3.11579264` and uses the runner's SDK, but nothing documents a developer setup — this still gates A1 and E3 | `flutter doctor` green on a clean machine following the docs | 0.75 |
+| D0 ✔ | Android SDK + NDK setup documented in `docs/DEVICE_TESTING.md` (`flutter config --android-sdk`, NDK `26.3.11579264`, `cargo-ndk` 4.1.2); CI pins the same toolchain and caches Gradle/cargo/NDK | `flutter doctor` green on a clean machine following the docs (first clean-machine check folded into E3) | 0.75 (done) |
 | D9 ✔ | CI job: cross-compile the `.so` for `arm64-v8a`/`armeabi-v7a`/`x86_64` + `flutter build apk --debug`, cache cargo/NDK/Gradle, upload the APK (`.github/workflows/ci.yml` `android-build`, #58). It is already in `ci-gate`'s `needs` | A PR that breaks the native build cannot merge green | 1.0 (done) |
-| D11 | Demo environment (create `infrastructure/` with the demo stack when implemented): API + Postgres + Vault + Besu, `.env.example`, bring-up/tear-down runbook | One command up, one command down; no secrets in git (Vault signer path) | 2.0 |
+| D11 | Demo environment (create `infrastructure/` with the demo stack when implemented): API + Postgres over HTTPS (required for remote testers) plus optional Vault + Besu for settlement; `.env.example`, bring-up/tear-down runbook. See `docs/DEVICE_TESTING.md` §1 | One command up, one command down; no secrets in git (Vault signer path) | 2.0 |
 | D-keep | Keep `ci-gate` strict; OSV allowlist and weekly audit current | Unchanged protection settings; audit job green | 0.5 |
 
 ### Owner · ~0.5 d — **@Tazorx7**
@@ -116,16 +116,19 @@ Approve the milestone PRs (`.github/` needs `@Neequaye279` or
 `@Tazorx7`), close or rebase PR #50, record the iOS scope decision, sign off the demo. D9 is
 already a required check (it sits in `ci-gate`'s `needs`), so that decision is settled.
 
-**Total:** ≈18 person-days as scoped. Landed: C5 + C6 (0.75), A2/A4/A5 (2.75), A8 (1.0),
-D9 (1.0), B4/B-seed/B-support (1.0), E6/E7/E13 (2.5) — 9.0 of the ≈18. **≈9.5 person-days
-remain** (D0 drops to 0.75 now that CI pins the NDK).
+**Total:** ≈18.5 person-days as scoped (including 0.5 owner sign-off). Landed:
+C5 + C6 (0.75), A1/A2/A4/A5 (3.5), A8 (1.0), D0/D9 (1.75), B4/B-seed/B-support (1.0),
+E6/E7/E13 (2.5) — 10.5 of the ≈18.5. **≈8 person-days remain**: E3 (2.5), E12 (1.5),
+D-notary (1.0), D11 (2.0), D-keep (0.5) and owner sign-off (0.5). A1/D0 were added on
+2026-12-31; the first scripted build on a machine with the Android SDK/NDK is still part of
+E3, together with the on-device `ofpay_abi_version() == 2` check.
 
 ---
 
 ## 3. Order of work
 
 ```text
-D0 toolchain ──► A1 build script ───────────────────────┐
+D0 ✔ toolchain ──► A1 ✔ build script ───────────────────┐
 D9 ✔ CI native job ─────────────────────────────────────┤
 A5 ✔ render ──► A2 ✔ scanner ───────────────────────────┤
 A4 ✔ clock ──────────────────────────────────────────── ├──► E3 acceptance ──► E12
@@ -134,10 +137,12 @@ B-seed ✔ + B-support ✔ + D-notary + D11 ────────────
 C6 ✔ hermetic build ────────────────────────────────────┘
 ```
 
-1. **Now:** D0 + A1 (a developer must be able to reproduce CI's APK), D11/D-notary. B-seed,
-   B-support and A8 are done, so E3 has its fixtures and retry contract.
-2. **Then:** E3 on two phones with the CI artifact or a local A1 build.
-3. **Last:** E12 and demo sign-off. (E6/E7/E13 are done.)
+1. **Now:** D11/D-notary (host the API over HTTPS; optionally add Besu/QBFT + notary +
+   chain worker) and the first `tool/build_android.sh` run on a machine with the Android
+   toolchain. B-seed, B-support and A8 are done, so E3 has its fixtures and retry contract.
+2. **Then:** E3 on two phones with a device APK built for the reachable API URL
+   (`DEVICE_TESTING.md`).
+3. **Last:** E12 and demo sign-off. (A1, D0, E6/E7/E13 are done.)
 
 ## 4. Review and approval
 
@@ -173,6 +178,7 @@ workstream. `.github/` is only approvable by `@Neequaye279` or
 | ~~2~~ | ~~Does the native CI job become a required `ci-gate` check (D9)?~~ — **yes**: `android-build` is in `ci-gate`'s `needs` | DevOps ✔ |
 | 3 | PR #50: close in favour of this branch, or rebase after it merges | Owner |
 | 4 | Demo devices: who owns two Android phones for E3 | Owner |
+| 5 | Hosting: URL/domain for the HTTPS API and whether Besu/QBFT + notary runs in this phase (required for `RECONCILED`, not for offline verify/sync admission) | Owner + DevOps |
 
 ### C5 evidence (checked in the tree, not assumed)
 

@@ -15,6 +15,7 @@ with `CHECK >= 0`, timestamps are `timestamptz` (UTC).
 | `0007_reviews.sql` | `reviews`, `review_claims`, `review_votes`; live-state partial unique indexes on `transactions` |
 | `0008_chain_records.sql` | `blockchain_records`; one durable record per submitted `tx_id`, nullable hash for `AlreadyRegistered` |
 | `0009_chain_checkpoints.sql` | `chain_checkpoints`; monotonic epochs, committed `registrations` snapshot, `checkpoint_hash`/`previous_hash` anchor chain |
+| `0010_audit_hardening.sql` | release quarantine columns (`release_failed_at`, `release_error`) and `ON DELETE RESTRICT` audit FKs on admins, admin events, review votes and reconciliation events |
 
 ## Rules
 

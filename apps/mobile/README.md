@@ -33,19 +33,26 @@ Wired to the engine, the API and a real Ed25519 device key:
   86 execute; `dart format`, `flutter analyze --fatal-infos --fatal-warnings` and
   `flutter test` are the CI checks.
 
+**Android packaging (A1/D0):** `apps/mobile/tool/build_android.sh` cross-compiles
+`libpayment_engine_ffi.so` for `arm64-v8a`, `armeabi-v7a` and `x86_64` into the gitignored
+`android/app/src/main/jniLibs/`, then runs `flutter pub get` and `flutter build apk` (`--debug`
+or `--release`, optional `--api-base-url`). Setup prerequisites and the two-phone runbook are
+in [`docs/DEVICE_TESTING.md`](../../docs/DEVICE_TESTING.md); CI's `android-build` job runs the
+same steps and uploads `app-debug-apk`.
+
+`openEngineLibrary()` reads `OFPAY_ENGINE_LIB`, then falls back to the bundled library name.
+Without the library, signing, QR encoding and verification fail closed with an explicit error.
+iOS is out of scope for this milestone; the crate already builds a `staticlib` and the loader
+keeps its `Platform.isIOS` branch, so it can be picked up later without rework.
+
 **Remaining before a device demo** (tracked in `docs/MOBILE_REMAINING.md`):
 
-1. Local native packaging (Android only for this milestone): CI already cross-compiles the
-   `.so` for `arm64-v8a`/`armeabi-v7a`/`x86_64` and uploads a debug APK (`android-build` job,
-   #58), but there is no `tool/build_android.sh` and no `jniLibs` in the tree, so a developer
-   cannot reproduce that APK locally (A1) and no setup doc exists (D0). `openEngineLibrary()`
-   reads `OFPAY_ENGINE_LIB`, then falls back to the bundled library name. Without the library,
-   signing, QR encoding and verification fail closed with an explicit error. iOS is out of
-   scope for this milestone; the crate already builds a `staticlib` and the loader keeps its
-   `Platform.isIOS` branch, so it can be picked up later without rework.
-2. On-device acceptance: `lib/screens/scanner_screen.dart` is wired to `mobile_scanner`, but
-   nothing has run the two-phone airplane-mode matrix yet (E3); on-device QR density and
-   latency numbers (E12) are not measured yet.
+1. On-device acceptance (E3): `lib/screens/scanner_screen.dart` is wired to `mobile_scanner`,
+   but nothing has run the two-phone airplane-mode matrix yet.
+2. On-device QR density and latency numbers (E12) and the E3 evidence log.
+3. Hosting: testers need the API reachable over HTTPS and an APK built with that
+   `--api-base-url`; full `RECONCILED` settlement also needs the Besu/QBFT + notary + chain
+   worker (D-notary). See [`docs/DEVICE_TESTING.md`](../../docs/DEVICE_TESTING.md) §1.
 
 ## Layout
 
@@ -60,6 +67,9 @@ lib/
 ├── services/            auth, devices, wallets, SQLite database, device signer
 ├── state/               WalletState — the single state machine the screens read
 └── widgets/             shared cards, buttons, badges, alerts, navbar
+
+tool/
+└── build_android.sh     cross-compile FFI libraries and build an APK
 ```
 
 ## Run and test
@@ -84,19 +94,27 @@ verification fail closed with an explicit error (`WalletState.demoMode` defaults
 `false`). Unsigned demo payloads exist only when `WalletState` is constructed with
 `demoMode: true` (development/demo), never as a silent fallback.
 
-## API base URL and Android release builds
+## API base URL and Android builds
 
 - Debug builds default to the local backend (`10.0.2.2:8080` on the Android
   emulator, `127.0.0.1:8080` elsewhere) and only permit cleartext HTTP to those
-  loopback hosts.
-- Release builds require an HTTPS base URL at compile time:
+  loopback hosts. A **physical phone** must be built with a reachable URL:
+  `--api-base-url http://127.0.0.1:8080` together with
+  `adb reverse tcp:8080 tcp:8080`, or `--api-base-url https://api.example.com`
+  for a hosted backend.
+- Build with the checked-in script (see
+  [`docs/DEVICE_TESTING.md`](../../docs/DEVICE_TESTING.md)):
 
   ```bash
-  flutter build apk --release \
-    --dart-define=OFPAY_API_BASE_URL=https://api.ofpay.example
+  apps/mobile/tool/build_android.sh --debug \
+    --api-base-url http://127.0.0.1:8080
+
+  apps/mobile/tool/build_android.sh --release \
+    --api-base-url https://api.ofpay.example
   ```
 
-  Without it, startup shows a configuration error instead of falling back to a
-  local URL. Release APKs are signed with the gitignored
-  `android/key.properties`; builds without it fail closed (no debug-key
-  fallback). See `docs/MOBILE_INTEGRATION.md` §7.
+- Release builds require an HTTPS base URL at compile time; without it, startup
+  shows a configuration error instead of falling back to a local URL. Release
+  APKs are signed with the gitignored `android/key.properties`; builds without
+  it fail closed (no debug-key fallback). The script enforces both checks. See
+  `docs/MOBILE_INTEGRATION.md` §7.
