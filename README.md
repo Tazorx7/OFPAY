@@ -10,9 +10,9 @@ recipient verifies it offline. The chain is a notary, not a validator.
 | --- | --- |
 | Cryptographic engine (`crates/payment-engine`) | Implemented: canonical CBOR, domain separation, Ed25519, `tx_id`, offline verify, golden vectors |
 | Engine C ABI (`crates/payment-engine-ffi`) | Implemented: JSON-over-C decode/verify plus ABI v2 creation/preflight (signing bytes, allowance hash, encode QR, tx_id) |
-| Mobile app (`apps/mobile`) | Implemented: 10 screens, engine FFI (17 ABI-v2 symbols), Ed25519 device key, enrolment/payment/wallet-card flows, byte-mode QR rendering, camera scanner, server-anchored clock, SQLite + sync; CI cross-compiles the native library and builds a debug APK. Remaining: a local `tool/build_android.sh`, on-device acceptance — see [`apps/mobile/README.md`](apps/mobile/README.md#status) |
+| Mobile app (`apps/mobile`) | Implemented: 10 screens, engine FFI (17 ABI-v2 symbols), Ed25519 device key, enrolment/payment/wallet-card flows, byte-mode QR rendering, camera scanner, server-anchored clock, SQLite + sync; CI cross-compiles the native library and builds a debug APK, and `apps/mobile/tool/build_android.sh` reproduces the APK locally. Remaining: on-device acceptance and performance measurements — see [`docs/DEVICE_TESTING.md`](docs/DEVICE_TESTING.md) |
 | API (`services/api`) | Implemented: envelope + `x-request-id`, `/healthz`, `/auth/*`, device enrolment/rotation/revocation, allowance issuance/discovery, allowance reserve release, `POST /transactions/sync` (held outbox + frozen reviews + `Idempotency-Key`), verify/history reads, `GET /blockchain/transaction/{id}`, reconciliation history, chain-exhausted admin retry, `/reviews` and decisions, `/admins`, `GET /wallets/me`, `GET /config/keys`, chain worker + confirmation settlement, DB↔chain audit, periodic on-chain checkpoints, Vault-backed signer (inline key for local development), hourly idempotency-record cleanup |
-| Database (`database/`) | `0001_core_auth` … `0009_chain_checkpoints` |
+| Database (`database/`) | `0001_core_auth` … `0010_audit_hardening` |
 | Blockchain notary (`blockchain/contracts`) | Implemented: Solidity notary, Foundry tests, deploy script and local QBFT guide (`blockchain/README.md`) |
 
 `main` and `master` are protected: PR + code-owner review, strict required `ci-gate`.
@@ -25,7 +25,7 @@ apps/mobile/              Flutter app
 crates/payment-engine/    canonical bytes, crypto, validation, vector generator
 crates/payment-engine-ffi/ JSON-over-C ABI consumed by Dart
 services/api/             Rust/Axum HTTP service (auth + devices + allowances + sync/verify/history + reviews + chain worker + audit/checkpoints)
-database/                 PostgreSQL migrations (0001 core auth … 0009 chain checkpoints)
+database/                 PostgreSQL migrations (0001 core auth … 0010 audit hardening) and demo seeds
 blockchain/               Solidity notary + Foundry tests (local QBFT network generated, ignored)
 tests/vectors/v1/         frozen golden vectors
 docs/                     contracts and governance
@@ -78,6 +78,7 @@ repository root) so the FFI-backed tests execute instead of skipping; see
 - [`docs/architecture.md`](docs/architecture.md) — components, data model, flows, state machine
 - [`docs/FFI.md`](docs/FFI.md) — engine C ABI: envelopes, functions, JSON fields, flows
 - [`docs/MOBILE_INTEGRATION.md`](docs/MOBILE_INTEGRATION.md) — mobile work package: FFI binding, gaps, API shapes, acceptance
+- [`docs/DEVICE_TESTING.md`](docs/DEVICE_TESTING.md) — Android APK build, demo hosting requirements and two-phone acceptance runbook
 - [`docs/API.md`](docs/API.md) — HTTP contract (envelope, errors, endpoints)
 - [`docs/BRANCHING.md`](docs/BRANCHING.md) — branching, review and promotion rules
 - [`docs/threat-model.md`](docs/threat-model.md) — threats and mitigations

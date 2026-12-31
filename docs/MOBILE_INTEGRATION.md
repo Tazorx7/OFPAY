@@ -23,6 +23,13 @@ contract), [`threat-model.md`](threat-model.md) (limitations 1–10),
 > inventory in §1 and the WP tables in §4 are **historical** — read
 > [`MOBILE_DART_HANDOFF.md`](MOBILE_DART_HANDOFF.md) for the wiring and
 > [`MOBILE_REMAINING.md`](MOBILE_REMAINING.md) for what is actually left.
+>
+> **Update (2026-12-31, `master` + docs/testing-readiness).** A1/D0 landed:
+> `apps/mobile/tool/build_android.sh` cross-compiles the FFI library for the three Android
+> ABIs and builds an APK (debug or release, optional `--api-base-url`), and
+> [`DEVICE_TESTING.md`](DEVICE_TESTING.md) documents the SDK/NDK prerequisites, backend
+> hosting requirements and the two-phone E3 runbook. The first scripted build on a machine
+> with the Android toolchain and the device checks remain part of E3.
 
 ---
 
@@ -38,8 +45,8 @@ What is genuinely left is packaging, acceptance and evidence — not wiring:
 
 | Area | Today | Remaining |
 | --- | --- | --- |
-| Native build | CI cross-compiles 3 ABIs + debug APK (#58) | A local `tool/build_android.sh` (A1) and documented SDK/NDK setup (D0) |
-| Device run | One CI-built APK | Two-device airplane-mode acceptance (E3), on-device QR density + latency numbers (E12) |
+| Native build | CI cross-compiles 3 ABIs + debug APK (#58); local `apps/mobile/tool/build_android.sh` (A1) and SDK/NDK setup in `DEVICE_TESTING.md` (D0) | First scripted build + on-device ABI check folded into E3 |
+| Device run | CI debug APK (emulator default `10.0.2.2`); script builds a device APK with `--api-base-url` (loopback + `adb reverse`, or hosted HTTPS) | Two-device airplane-mode acceptance (E3), on-device QR density + latency numbers (E12); hosted API for remote testers (D11) |
 | Sync | Durable outgoing outbox with stable `Idempotency-Key`, backoff retry, per-item handling and chain polling | Two-device acceptance (E3) |
 | Tests | 86 Dart tests (80 run without the native engine; 6 FFI-backed skip unless `OFPAY_ENGINE_LIB` is set; CI builds the host engine and runs all 86) | E3 two-device acceptance evidence and E12 evaluation |
 | Hardening | Server-clock anchor, fail-closed signing/verification without the engine, no secret logging; pure-Dart signer with seed in secure storage | Hardware-backed Keystore/StrongBox signer upgrade (documented in §2.3) |
